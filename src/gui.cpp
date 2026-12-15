@@ -5722,7 +5722,8 @@ bool loadPreviewBitmap(const std::wstring& path, std::wstring* err) {
   g->pdfPassword.clear();
 
   IWICBitmapDecoder* decoder = nullptr;
-  HRESULT hr = g->wic->CreateDecoderFromFilename(path.c_str(), nullptr, GENERIC_READ,
+  const std::wstring winPath = tr::toWin32LongPath(path);
+  HRESULT hr = g->wic->CreateDecoderFromFilename(winPath.c_str(), nullptr, GENERIC_READ,
                                                  WICDecodeMetadataCacheOnDemand, &decoder);
   if (FAILED(hr)) {
     // CreateDecoderFromFilename surfaces the underlying CreateFile error, so the reason
@@ -5731,6 +5732,7 @@ bool loadPreviewBitmap(const std::wstring& path, std::wstring* err) {
       switch (hr & 0xFFFF) {
         case ERROR_FILE_NOT_FOUND:
         case ERROR_PATH_NOT_FOUND: *err = L"文件不存在或路径无效"; break;
+        case ERROR_FILENAME_EXCED_RANGE: *err = L"文件路径过长"; break;
         case ERROR_ACCESS_DENIED: *err = L"没有访问权限"; break;
         case ERROR_SHARING_VIOLATION:
         case ERROR_LOCK_VIOLATION: *err = L"文件正被其他程序占用"; break;
@@ -5789,7 +5791,8 @@ void reloadPreviewAfterDeviceReset() {
   IWICBitmapDecoder* decoder = nullptr;
   IWICBitmapFrameDecode* frame = nullptr;
   IWICFormatConverter* converter = nullptr;
-  if (SUCCEEDED(g->wic->CreateDecoderFromFilename(g->imagePath.c_str(), nullptr, GENERIC_READ,
+  const std::wstring winPath = tr::toWin32LongPath(g->imagePath);
+  if (SUCCEEDED(g->wic->CreateDecoderFromFilename(winPath.c_str(), nullptr, GENERIC_READ,
                                                   WICDecodeMetadataCacheOnDemand, &decoder)) &&
       SUCCEEDED(decoder->GetFrame(0, &frame))) {
     UINT w = 0, h = 0;
@@ -5947,8 +5950,9 @@ bool saveHBitmapToPng(HBITMAP hBmp, const std::wstring& outPath) {
   IWICBitmapEncoder* encoder = nullptr;
   IWICBitmapFrameEncode* frame = nullptr;
   bool ok = false;
+  const std::wstring winOutPath = tr::toWin32LongPath(outPath);
   if (SUCCEEDED(g->wic->CreateStream(&stream)) &&
-      SUCCEEDED(stream->InitializeFromFilename(outPath.c_str(), GENERIC_WRITE)) &&
+      SUCCEEDED(stream->InitializeFromFilename(winOutPath.c_str(), GENERIC_WRITE)) &&
       SUCCEEDED(g->wic->CreateEncoder(GUID_ContainerFormatPng, nullptr, &encoder)) &&
       SUCCEEDED(encoder->Initialize(stream, WICBitmapEncoderNoCache)) &&
       SUCCEEDED(encoder->CreateNewFrame(&frame, nullptr)) &&

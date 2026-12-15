@@ -42,6 +42,38 @@ inline std::string narrowUtf8(const std::wstring& w) {
   return s;
 }
 
+// Adds the Win32 extended-length prefix (\\?\ or \\?\UNC\) when `path` approaches or
+// exceeds MAX_PATH (260), so CreateFileW / WIC / GetFileAttributesW succeed even on
+// Windows machines where the registry LongPathsEnabled policy is off.
+inline std::wstring toWin32LongPath(const std::wstring& path) {
+  if (path.size() < 248) return path;
+  if (path.rfind(L"\\\\?\\", 0) == 0 || path.rfind(L"\\\\.\\", 0) == 0) return path;
+
+  std::wstring norm = path;
+  const DWORD need = GetFullPathNameW(path.c_str(), 0, nullptr, nullptr);
+  if (need > 0) {
+    std::wstring full(need, L'\0');
+    const DWORD got = GetFullPathNameW(path.c_str(), need, full.data(), nullptr);
+    if (got > 0 && got < need) {
+      full.resize(got);
+      norm = std::move(full);
+    }
+  } else {
+    std::replace(norm.begin(), norm.end(), L'/', L'\\');
+  }
+
+  if (norm.rfind(L"\\\\?\\", 0) == 0 || norm.rfind(L"\\\\.\\", 0) == 0) return norm;
+  if (norm.size() >= 2 && norm[0] == L'\\' && norm[1] == L'\\') {
+    return L"\\\\?\\UNC\\" + norm.substr(2);
+  }
+  if (norm.size() >= 3 &&
+      ((norm[0] >= L'A' && norm[0] <= L'Z') || (norm[0] >= L'a' && norm[0] <= L'z')) &&
+      norm[1] == L':' && norm[2] == L'\\') {
+    return L"\\\\?\\" + norm;
+  }
+  return norm;
+}
+
 // Reads the whole file into `out`. False when it cannot be opened or read; `why`, when
 // given, receives a short Chinese reason suitable for an error message (the caller's
 // boundary knows the path, so the reason is produced here rather than re-probed there).
@@ -52,12 +84,14 @@ inline bool readFileBytes(const std::wstring& path, std::string& out,
     out.clear();
     return false;
   };
-  HANDLE h = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING,
+  const std::wstring winPath = toWin32LongPath(path);
+  HANDLE h = CreateFileW(winPath.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING,
                          FILE_ATTRIBUTE_NORMAL, nullptr);
   if (h == INVALID_HANDLE_VALUE) {
     const DWORD e = GetLastError();
     if (e == ERROR_FILE_NOT_FOUND || e == ERROR_PATH_NOT_FOUND)
       return fail(L"文件不存在或路径无效");
+    if (e == ERROR_FILENAME_EXCED_RANGE) return fail(L"文件路径过长");
     if (e == ERROR_ACCESS_DENIED) return fail(L"没有访问权限");
     if (e == ERROR_SHARING_VIOLATION || e == ERROR_LOCK_VIOLATION)
       return fail(L"文件正被其他程序占用");
@@ -93,12 +127,14 @@ inline bool writeFileBytes(const std::wstring& path, const void* data, size_t si
     if (why) *why = reason;
     return false;
   };
-  HANDLE h = CreateFileW(path.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS,
+  const std::wstring winPath = toWin32LongPath(path);
+  HANDLE h = CreateFileW(winPath.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS,
                          FILE_ATTRIBUTE_NORMAL, nullptr);
   if (h == INVALID_HANDLE_VALUE) {
     const DWORD e = GetLastError();
     if (e == ERROR_ACCESS_DENIED) return fail(L"没有写入权限");
     if (e == ERROR_PATH_NOT_FOUND || e == ERROR_FILE_NOT_FOUND) return fail(L"路径不存在");
+    if (e == ERROR_FILENAME_EXCED_RANGE) return fail(L"文件路径过长");
     if (e == ERROR_SHARING_VIOLATION || e == ERROR_LOCK_VIOLATION)
       return fail(L"文件正被其他程序占用");
     if (e == ERROR_DISK_FULL || e == ERROR_HANDLE_DISK_FULL) return fail(L"磁盘空间不足");

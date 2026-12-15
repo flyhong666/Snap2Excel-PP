@@ -150,7 +150,7 @@ std::string pathStem(const std::string& p) {
 
 bool ensureDir(const std::string& dir) {
   if (dir.empty()) return true;
-  const std::wstring w = tr::widenUtf8(dir);
+  const std::wstring w = tr::toWin32LongPath(tr::widenUtf8(dir));
   if (CreateDirectoryW(w.c_str(), nullptr)) return true;
   if (GetLastError() != ERROR_ALREADY_EXISTS) return false;
   const DWORD attr = GetFileAttributesW(w.c_str());
