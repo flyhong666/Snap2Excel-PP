@@ -122,7 +122,7 @@ inline double measureLineWidth(const std::string& s, size_t start, size_t end,
       ++i;
     } else {
       int len = (c >> 5) == 0x6 ? 2 : (c >> 4) == 0xE ? 3 : (c >> 3) == 0x1E ? 4 : 1;
-      w += (len == 2) ? 1.15 : 2.15;
+      w += (len == 2) ? 1.15 : 2.25;
       i += (size_t)len;
     }
   }
@@ -149,7 +149,7 @@ inline int displayWidth(const std::string& s) {
 // Visual line count when `s` is wrapped inside a cell spanning `colWidthUnits` Excel chars.
 inline int countWrappedLines(const std::string& s, double colWidthUnits, bool bold = false) {
   if (s.empty()) return 1;
-  const double usableW = std::max(4.0, colWidthUnits - 2.0);
+  const double usableW = std::max(4.0, colWidthUnits - 2.5);
   int lines = 0;
   size_t pos = 0;
   while (pos <= s.size()) {
@@ -196,16 +196,25 @@ struct SheetLayout {
 
   // Content-aware auto-fit: sizes columns from text (respecting colspan merges and a
   // readable max width), then sizes rows from wrapped line count (respecting rowspan merges).
+  // Content- and geometry-aware auto-fit: preserves original image column/row
+  // proportions when `colPx`/`rowPx` are available while guaranteeing short labels fit
+  // on one line and wrapped paragraphs never clip.
   static SheetLayout autoFit(const std::vector<std::vector<std::string>>& rows,
                              const std::vector<std::vector<CellSpan>>* spans = nullptr,
-                             bool boldHeader = false) {
+                             bool boldHeader = false,
+                             const std::vector<double>* colPx = nullptr,
+                             const std::vector<double>* rowPx = nullptr) {
     constexpr double kMinColW = 8.0;
     constexpr double kMaxColW = 48.0;
+    constexpr double kMaxGeomColW = 56.0;
+    constexpr double kMergedMaxColW = 24.0;
+    constexpr double kShortLabelCap = 18.0;
     constexpr double kColPad = 3.0;
-    constexpr double kMinRowH = 20.0;
+    constexpr double kMinRowH = 22.0;
     constexpr double kMaxRowH = 409.0;
-    constexpr double kLineH = 16.0;
-    constexpr double kRowPad = 6.0;
+    constexpr double kMaxGeomRowH = 120.0;
+    constexpr double kLineH = 16.5;
+    constexpr double kRowPad = 8.0;
 
     SheetLayout out;
     int maxCols = 0;
@@ -217,9 +226,8 @@ struct SheetLayout {
       return (*spans)[r][c];
     };
 
-    out.colWidth.assign((size_t)maxCols, kMinColW);
-
-    // Pass 1: unmerged (colspan == 1) cells determine base column widths.
+    // Pass 1: unmerged (colspan == 1) cells determine base text widths.
+    std::vector<double> textColW((size_t)maxCols, 0.0);
     for (size_t r = 0; r < rows.size(); ++r) {
       const bool bold = boldHeader && r == 0;
       for (size_t c = 0; c < rows[r].size(); ++c) {
@@ -227,11 +235,53 @@ struct SheetLayout {
         CellSpan sp = spanAt(r, c);
         if (sp.anchorRow >= 0 || sp.colspan > 1) continue;
         double need = xlsx_detail::maxLineWidth(rows[r][c], bold) + kColPad;
-        out.colWidth[c] = std::max(out.colWidth[c], std::clamp(need, kMinColW, kMaxColW));
+        textColW[c] = std::max(textColW[c], std::clamp(need, kMinColW, kMaxColW));
       }
     }
 
-    // Pass 2: horizontally merged cells gently widen spanned columns if needed (capped at kMaxColW).
+    bool useGeomCols = colPx && (int)colPx->size() == maxCols;
+    double totalColPx = 0.0;
+    if (useGeomCols) {
+      for (double px : *colPx) {
+        if (px <= 0.0) {
+          useGeomCols = false;
+          break;
+        }
+        totalColPx += px;
+      }
+    }
+
+    out.colWidth.assign((size_t)maxCols, kMinColW);
+    if (useGeomCols && totalColPx > 0.0) {
+      std::vector<double> ratios;
+      ratios.reserve((size_t)maxCols);
+      double sumBase = 0.0;
+      for (int c = 0; c < maxCols; ++c) {
+        double bw = textColW[(size_t)c] > 0.0 ? textColW[(size_t)c] : kMinColW;
+        sumBase += bw;
+        if (textColW[(size_t)c] > 0.0) ratios.push_back((*colPx)[(size_t)c] / textColW[(size_t)c]);
+      }
+      double pxPerChar = 7.5;
+      if (!ratios.empty()) {
+        std::sort(ratios.begin(), ratios.end());
+        pxPerChar = ratios[ratios.size() / 2];
+      } else {
+        pxPerChar = totalColPx / std::clamp(sumBase, 40.0, 120.0);
+      }
+      pxPerChar = std::max(2.0, pxPerChar);
+      for (int c = 0; c < maxCols; ++c) {
+        double geomW = std::clamp((*colPx)[(size_t)c] / pxPerChar, kMinColW, kMaxGeomColW);
+        double shortNeed = std::min(textColW[(size_t)c], kShortLabelCap);
+        out.colWidth[(size_t)c] = std::max(geomW, shortNeed);
+      }
+    } else {
+      for (int c = 0; c < maxCols; ++c) {
+        out.colWidth[(size_t)c] = std::max(kMinColW, textColW[(size_t)c]);
+      }
+    }
+
+    // Pass 2: horizontally merged cells gently widen spanned columns for short values
+    // (capped at kMergedMaxColW per column so long paragraphs wrap instead of stretching).
     for (size_t r = 0; r < rows.size(); ++r) {
       const bool bold = boldHeader && r == 0;
       for (size_t c = 0; c < rows[r].size(); ++c) {
@@ -241,19 +291,20 @@ struct SheetLayout {
         int cEnd = std::min(maxCols, (int)c + sp.colspan);
         if (cEnd - (int)c <= 1) continue;
         double need = xlsx_detail::maxLineWidth(rows[r][c], bold) + kColPad;
+        if (need > 40.0) continue;  // long merged paragraphs should wrap cleanly
         double sumW = 0.0;
         for (int cc = (int)c; cc < cEnd; ++cc) sumW += out.colWidth[(size_t)cc];
         double deficit = need - sumW;
         while (deficit > 0.25) {
           int growable = 0;
           for (int cc = (int)c; cc < cEnd; ++cc) {
-            if (out.colWidth[(size_t)cc] < kMaxColW - 0.01) ++growable;
+            if (out.colWidth[(size_t)cc] < kMergedMaxColW - 0.01) ++growable;
           }
           if (growable == 0) break;
           double share = deficit / (double)growable;
           double added = 0.0;
           for (int cc = (int)c; cc < cEnd; ++cc) {
-            double room = kMaxColW - out.colWidth[(size_t)cc];
+            double room = kMergedMaxColW - out.colWidth[(size_t)cc];
             if (room <= 0.01) continue;
             double delta = std::min(room, share);
             out.colWidth[(size_t)cc] += delta;
@@ -301,6 +352,24 @@ struct SheetLayout {
           double extra = (needH - spanH) / (double)(rEnd - (int)r);
           for (int rr = (int)r; rr < rEnd; ++rr)
             out.rowHeight[(size_t)rr] = std::min(kMaxRowH, out.rowHeight[(size_t)rr] + extra);
+        }
+      }
+    }
+
+    // Pass 4: preserve proportional tall rows from original image geometry (e.g. signature boxes)
+    // as a minimum floor so form rows keep their visual spacing.
+    if (rowPx && rowPx->size() == rows.size()) {
+      std::vector<double> posRows;
+      posRows.reserve(rowPx->size());
+      for (double px : *rowPx) {
+        if (px > 0.0) posRows.push_back(px);
+      }
+      if (posRows.size() == rows.size()) {
+        std::sort(posRows.begin(), posRows.end());
+        const double baseRowPx = std::max(8.0, posRows[posRows.size() / 4]);
+        for (size_t r = 0; r < rows.size(); ++r) {
+          double geomH = std::clamp(((*rowPx)[r] / baseRowPx) * 24.0, kMinRowH, kMaxGeomRowH);
+          out.rowHeight[r] = std::max(out.rowHeight[r], geomH);
         }
       }
     }
@@ -416,13 +485,12 @@ inline std::string buildStylesXml() {
          "<borders count=\"2\">"
          "<border><left/><right/><top/><bottom/><diagonal/></border>"
          "<border>"
-         "<left style=\"thin\"><color rgb=\"FFD0D7DE\"/></left>"
-         "<right style=\"thin\"><color rgb=\"FFD0D7DE\"/></right>"
-         "<top style=\"thin\"><color rgb=\"FFD0D7DE\"/></top>"
-         "<bottom style=\"thin\"><color rgb=\"FFD0D7DE\"/></bottom>"
+         "<left style=\"thin\"><color rgb=\"FF000000\"/></left>"
+         "<right style=\"thin\"><color rgb=\"FF000000\"/></right>"
+         "<top style=\"thin\"><color rgb=\"FF000000\"/></top>"
+         "<bottom style=\"thin\"><color rgb=\"FF000000\"/></bottom>"
          "<diagonal/></border>"
          "</borders>"
-         "<cellStyleXfs count=\"1\"><xf numFmtId=\"0\" fontId=\"0\" fillId=\"0\" borderId=\"0\"/></cellStyleXfs>"
          "<cellXfs count=\"7\">"
          "<xf numFmtId=\"0\" fontId=\"0\" fillId=\"0\" borderId=\"0\" xfId=\"0\"/>"
          "<xf numFmtId=\"0\" fontId=\"0\" fillId=\"0\" borderId=\"0\" xfId=\"0\" applyAlignment=\"1\">"
@@ -483,52 +551,26 @@ inline std::string buildWorksheetXml(const std::vector<std::vector<std::string>>
       sheet += " ht=\"" + fmtMetric(h) + "\" customHeight=\"1\"";
     }
     sheet += ">";
-    for (size_t c = 0; c < rows[r].size(); ++c) {
-      if (isCovered(r, c)) {
-        if (opt.visualStyle) {
-          const int st = (r == 0) ? 3 : 2;
-          sheet += "<c r=\"" + colName((int)c) + std::to_string(r + 1) + "\" s=\"" +
-                   std::to_string(st) + "\"/>";
-        }
-        continue;
-      }
-      if (rows[r][c].empty()) {
-        if (opt.visualStyle) {
-          const int st = (r == 0) ? 3 : 2;
-          sheet += "<c r=\"" + colName((int)c) + std::to_string(r + 1) + "\" s=\"" +
-                   std::to_string(st) + "\"/>";
-        }
-        continue;
-      }
+    for (size_t c = 0; c < (size_t)maxCols; ++c) {
+      const int baseSt = (opt.visualStyle && r == 0) ? 3 : 2;
       const std::string ref = colName((int)c) + std::to_string(r + 1);
+      if (isCovered(r, c) || c >= rows[r].size() || rows[r][c].empty()) {
+        sheet += "<c r=\"" + ref + "\" s=\"" + std::to_string(baseSt) + "\"/>";
+        continue;
+      }
       if (opt.smartTypes && r > 0) {
         const ParsedNumber pn = tryParseExcelNumber(rows[r][c]);
         if (pn.ok) {
-          int st = 0;
-          if (opt.visualStyle)
-            st = pn.isPercent ? 5 : (pn.hasCommaOrCurrency ? 6 : 4);
-          else if (pn.isPercent)
-            st = 5;
+          const int st = pn.isPercent ? 5 : (pn.hasCommaOrCurrency ? 6 : 4);
           char numBuf[64];
           std::snprintf(numBuf, sizeof(numBuf), "%.15g", pn.value);
-          sheet += "<c r=\"" + ref + "\"" +
-                   (st > 0 ? (" s=\"" + std::to_string(st) + "\"") : "") +
-                   "><v>" + numBuf + "</v></c>";
+          sheet += "<c r=\"" + ref + "\" s=\"" + std::to_string(st) + "\"><v>" + numBuf +
+                   "</v></c>";
           continue;
         }
       }
-      // Multi-line or long wrapped text needs wrapText so Excel/WPS wraps inside
-      // the auto-fitted column width instead of clipping or overflowing.
-      const CellSpan sp = spanAt(r, c);
-      int cEnd = std::min(maxCols, (int)c + std::max(1, sp.colspan));
-      double spanW = 0.0;
-      for (int cc = (int)c; cc < cEnd; ++cc) spanW += eff.colWidth[(size_t)cc];
-      const bool needsWrap = cellNeedsWrap(rows[r][c], spanW, opt.visualStyle && r == 0);
-      int st = needsWrap ? 1 : 0;
-      if (opt.visualStyle) st = (r == 0) ? 3 : 2;
-      sheet += "<c r=\"" + ref + "\"" +
-               (st > 0 ? (" s=\"" + std::to_string(st) + "\"") : "") +
-               " t=\"inlineStr\"><is><t xml:space=\"preserve\">";
+      sheet += "<c r=\"" + ref + "\" s=\"" + std::to_string(baseSt) +
+               "\" t=\"inlineStr\"><is><t xml:space=\"preserve\">";
       sheet += xmlEscape(rows[r][c]);
       sheet += "</t></is></c>";
     }

@@ -514,8 +514,9 @@ int main(int argc, char** argv) {
       std::vector<tr::SheetSpec> sheets;
       sheets.reserve(results.size());
       for (size_t ti = 0; ti < results.size(); ++ti) {
-        layouts.push_back(
-            tr::SheetLayout::autoFit(results[ti].grid, &results[ti].spans, xlsxOpt.visualStyle));
+        layouts.push_back(tr::SheetLayout::autoFit(results[ti].grid, &results[ti].spans,
+                                                   xlsxOpt.visualStyle, &results[ti].colPx,
+                                                   &results[ti].rowPx));
         const std::string name =
             !results[ti].sheetName.empty()
                 ? results[ti].sheetName
