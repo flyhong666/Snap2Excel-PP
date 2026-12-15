@@ -379,6 +379,7 @@ constexpr int kCtrlEditToggle = 164;           // toggle interactive image clean
 constexpr int kCtrlEditModeSmart = 165;        // smart erase brush mode (default)
 constexpr int kCtrlEditModeErase = 166;        // hard paper-fill eraser mode
 constexpr int kCtrlEditModeCrop = 167;         // crop & rotate mode
+constexpr int kCtrlEditModePickWm = 168;       // user watermark sampler ("选水印") mode
 constexpr int kCtrlEditAutoRed = 170;          // 1-click channel-recovery red stamp removal
 constexpr int kCtrlEditAutoWm = 171;           // 1-click light/gray watermark removal
 constexpr int kCtrlEditRotate = 172;           // rotate image 90 deg clockwise
@@ -878,6 +879,7 @@ enum class IconKind {
   Undo,
   Stamp,
   Compare,
+  Eyedropper,
 };
 
 struct ExportOptionMeta {
@@ -1095,12 +1097,12 @@ struct AppState {
   bool previewVThumbDown = false;
   float previewVThumbDragOff = 0.0f;
 
-  // Interactive Image Cleanup & Live Preview
   enum class EditTool {
     Pan = 0,
     SmartBrush = 1,
-    EraseBrush = 2,
-    Crop = 3,
+    PickWatermark = 2,
+    EraseBrush = 3,
+    Crop = 4,
   };
   enum class CropDragMode { None = 0, NewBox, Move, TL, TR, BL, BR, Left, Right, Top, Bottom };
   bool editBarOpen = false;
@@ -1121,6 +1123,7 @@ struct AppState {
   enum class SmartBannerKind { None = 0, AutoDetected, RedStamp, ColorSample, Watermark };
   SmartBannerKind smartBannerKind = SmartBannerKind::None;
   tr::ColorSample smartBannerSample{};
+  tr::WatermarkSample smartBannerWmSample{};
   std::wstring smartBannerText;
   bool smartBannerApplyHot = false;
   bool smartBannerCloseHot = false;
@@ -2556,6 +2559,19 @@ void drawIcon(IconKind kind, float cx, float cy, float size, const D2D1_COLOR_F&
       setBrush(color);
       break;
     }
+    case IconKind::Eyedropper: {
+      // Crisp 45-deg Fluent pipette / eyedropper for watermark sampling ("选水印").
+      g->dc->DrawLine(D2D1::Point2F(cx - h * 0.72f, cy + h * 0.72f),
+                      D2D1::Point2F(cx + h * 0.18f, cy - h * 0.18f), g->brush, sw * 1.15f, st);
+      g->dc->DrawLine(D2D1::Point2F(cx - h * 0.06f, cy - h * 0.42f),
+                      D2D1::Point2F(cx + h * 0.42f, cy + h * 0.06f), g->brush, sw * 1.25f, st);
+      g->dc->DrawLine(D2D1::Point2F(cx + h * 0.18f, cy - h * 0.18f),
+                      D2D1::Point2F(cx + h * 0.66f, cy - h * 0.66f), g->brush, sw * 1.8f, st);
+      g->dc->FillEllipse(
+          D2D1::Ellipse(D2D1::Point2F(cx - h * 0.76f, cy + h * 0.76f), h * 0.14f, h * 0.14f),
+          g->brush);
+      break;
+    }
     default:
       break;
   }
@@ -2940,15 +2956,18 @@ void initControls() {
   addChip(kCtrlEditModeSmart, L"智能消除",
           L"[1] 涂抹水印或红/蓝章即可自动识别消除并保护黑字；右键涂抹可恢复原图");
   if (Ctrl* c = findCtrl(kCtrlEditModeSmart)) c->icon = IconKind::Sparkles;
+  addChip(kCtrlEditModePickWm, L"选水印",
+          L"[2] 在任意水印笔画/字样上点击或涂抹，提取水印颜色吸收特征并全图精确反混；滑块可实时调强度");
+  if (Ctrl* c = findCtrl(kCtrlEditModePickWm)) c->icon = IconKind::Eyedropper;
   addChip(kCtrlEditModeErase, L"橡皮擦",
-          L"[2] 直接用周围纸色涂抹擦除杂物、批注或页码；右键涂抹可恢复原图");
+          L"[3] 直接用周围纸色涂抹擦除杂物、批注或页码；右键涂抹可恢复原图");
   if (Ctrl* c = findCtrl(kCtrlEditModeErase)) c->icon = IconKind::Eraser;
   addChip(kCtrlEditModeCrop, L"裁剪",
-          L"[3] 拖拽边角调整识别区域或旋转 90°，点「应用裁剪」立即生效");
+          L"[4] 拖拽边角调整识别区域或旋转 90°，点「应用裁剪」立即生效");
   if (Ctrl* c = findCtrl(kCtrlEditModeCrop)) c->icon = IconKind::Crop;
   addChip(kCtrlEditAutoRed, L"去红章", L"一键智能去红章（红通道还原被印章压住的黑字）");
   if (Ctrl* c = findCtrl(kCtrlEditAutoRed)) c->icon = IconKind::Stamp;
-  addChip(kCtrlEditAutoWm, L"去水印", L"一键智能去除浅色/灰阶水印（保护正文和表格线）");
+  addChip(kCtrlEditAutoWm, L"去水印", L"一键开启高召回全图去水印（保护正文和表格线，可在「选水印」下调强度）");
   if (Ctrl* c = findCtrl(kCtrlEditAutoWm)) c->icon = IconKind::Sparkles;
   addBtn(kCtrlEditRotate, L"旋转 90°", BtnVariant::Standard, IconKind::RotateCw);
   setTip(kCtrlEditRotate, L"顺时针旋转 90°");
@@ -3131,6 +3150,7 @@ void syncControlStates() {
   const bool showEditBar = hasImg && g->editBarOpen;
   const bool hasEdits = g->imageCleanup.isActive();
   const bool inSmart = showEditBar && g->editTool == AppState::EditTool::SmartBrush;
+  const bool inPickWm = showEditBar && g->editTool == AppState::EditTool::PickWatermark;
   const bool inCrop = showEditBar && g->editTool == AppState::EditTool::Crop;
   setState(kCtrlEditToggle, !g->busy && hasImg, hasImg);
   if (Ctrl* et = findCtrl(kCtrlEditToggle)) {
@@ -3140,16 +3160,17 @@ void syncControlStates() {
     et->label = g->editBarOpen ? L"完成编辑" : L"清理";
   }
   setState(kCtrlEditModeSmart, !g->busy && showEditBar, showEditBar);
+  setState(kCtrlEditModePickWm, !g->busy && showEditBar, showEditBar);
   setState(kCtrlEditModeErase, !g->busy && showEditBar, showEditBar);
   setState(kCtrlEditModeCrop, !g->busy && showEditBar, showEditBar);
   if (Ctrl* c = findCtrl(kCtrlEditModeSmart)) c->checked = (g->editTool == AppState::EditTool::SmartBrush);
+  if (Ctrl* c = findCtrl(kCtrlEditModePickWm)) c->checked = (g->editTool == AppState::EditTool::PickWatermark);
   if (Ctrl* c = findCtrl(kCtrlEditModeErase)) c->checked = (g->editTool == AppState::EditTool::EraseBrush);
   if (Ctrl* c = findCtrl(kCtrlEditModeCrop)) c->checked = (g->editTool == AppState::EditTool::Crop);
   setState(kCtrlEditAutoRed, !g->busy && inSmart, inSmart);
   if (Ctrl* c = findCtrl(kCtrlEditAutoRed)) c->checked = g->imageCleanup.autoRedStamp;
-  setState(kCtrlEditAutoWm, !g->busy && inSmart, inSmart);
+  setState(kCtrlEditAutoWm, !g->busy && (inSmart || inPickWm), inSmart || inPickWm);
   if (Ctrl* c = findCtrl(kCtrlEditAutoWm)) c->checked = g->imageCleanup.autoWatermark;
-  setState(kCtrlEditRotate, !g->busy && inCrop, inCrop);
   setState(kCtrlEditCropApply, !g->busy && inCrop, inCrop);
   setState(kCtrlEditCropCancel, !g->busy && inCrop, inCrop);
   setState(kCtrlEditUndo, !g->busy && showEditBar && !g->editUndoStack.empty(), showEditBar);
@@ -3547,22 +3568,23 @@ void layoutUI() {
     const float ebL = midL + 12.0f;
     const float ebR = midR - 12.0f;
     const float ebAvailW = std::max(220.0f, ebR - ebL);
-    const bool singleRow = (ebAvailW >= 680.0f);
-    const bool compact = (ebAvailW < 450.0f);
+    const bool singleRow = (ebAvailW >= 740.0f);
+    const bool compact = (ebAvailW < 480.0f);
     editBarH = singleRow ? 46.0f : 76.0f;
     g->layout.previewEditBar = D2D1::RectF(midL + 1.0f, ebTop, midR - 1.0f, ebTop + editBarH);
 
-    // Segmented mode track: [ SmartBrush | EraseBrush | Crop ]
+    // Segmented mode track: [ SmartBrush | PickWatermark | EraseBrush | Crop ]
     const float segTrackH = 30.0f;
     const float r1MidY = singleRow ? (ebTop + editBarH * 0.5f) : (ebTop + 21.0f);
     const float r1T = r1MidY - 13.0f;
     const float r1B = r1MidY + 13.0f;
     const float segPad = 3.0f;
     const float segGap = 2.0f;
-    const float wSmart = compact ? 62.0f : 82.0f;
-    const float wErase = compact ? 58.0f : 72.0f;
-    const float wCrop = compact ? 52.0f : 62.0f;
-    const float trackW = segPad * 2.0f + wSmart + wErase + wCrop + segGap * 2.0f;
+    const float wSmart = compact ? 54.0f : 78.0f;
+    const float wPickWm = compact ? 50.0f : 68.0f;
+    const float wErase = compact ? 50.0f : 68.0f;
+    const float wCrop = compact ? 48.0f : 58.0f;
+    const float trackW = segPad * 2.0f + wSmart + wPickWm + wErase + wCrop + segGap * 3.0f;
     g->layout.previewEditModeTrack =
         D2D1::RectF(ebL, r1MidY - segTrackH * 0.5f, ebL + trackW, r1MidY + segTrackH * 0.5f);
     float sx = ebL + segPad;
@@ -3576,6 +3598,7 @@ void layoutUI() {
       }
     };
     placeModeSeg(kCtrlEditModeSmart, L"智能消除", L"消除", wSmart);
+    placeModeSeg(kCtrlEditModePickWm, L"选水印", L"选印", wPickWm);
     placeModeSeg(kCtrlEditModeErase, L"橡皮擦", L"橡皮", wErase);
     placeModeSeg(kCtrlEditModeCrop, L"裁剪", L"裁剪", wCrop);
 
@@ -3627,20 +3650,23 @@ void layoutUI() {
       } else {
         g->layout.previewEditTolLabel = D2D1::RectF(x, r1T, x + 30.0f, r1B);
         x += 34.0f;
-        const float sliderW = std::clamp(ebAvailW * 0.14f, 88.0f, 132.0f);
+        const float sliderW = std::clamp(ebAvailW * 0.13f, 84.0f, 128.0f);
         g->layout.previewEditSlider = D2D1::RectF(x, r1T, x + sliderW, r1B);
         x += sliderW + 6.0f;
         g->layout.previewEditBrushBadge = D2D1::RectF(x, r1MidY - 10.0f, x + 28.0f, r1MidY + 10.0f);
         x += 28.0f + 10.0f;
-        if (g->editTool == AppState::EditTool::SmartBrush) {
+        if (g->editTool == AppState::EditTool::SmartBrush ||
+            g->editTool == AppState::EditTool::PickWatermark) {
           g->layout.previewEditDiv2X = x;
           x += 11.0f;
-          const float autoW = (ebAvailW >= 820.0f) ? 88.0f : 72.0f;
-          const bool longAuto = (ebAvailW >= 820.0f);
-          if (Ctrl* c = findCtrl(kCtrlEditAutoRed)) {
-            c->label = longAuto ? L"一键去红章" : L"去红章";
-            c->rect = D2D1::RectF(x, r1T, x + autoW, r1B);
-            x += autoW + gap;
+          const bool longAuto = (ebAvailW >= 890.0f);
+          const float autoW = longAuto ? 88.0f : 72.0f;
+          if (g->editTool == AppState::EditTool::SmartBrush) {
+            if (Ctrl* c = findCtrl(kCtrlEditAutoRed)) {
+              c->label = longAuto ? L"一键去红章" : L"去红章";
+              c->rect = D2D1::RectF(x, r1T, x + autoW, r1B);
+              x += autoW + gap;
+            }
           }
           if (Ctrl* c = findCtrl(kCtrlEditAutoWm)) {
             c->label = longAuto ? L"一键去水印" : L"去水印";
@@ -3702,17 +3728,20 @@ void layoutUI() {
         g->layout.previewEditBrushBadge = D2D1::RectF(x2, r2MidY - 10.0f, x2 + 28.0f, r2MidY + 10.0f);
         x2 += 28.0f + 10.0f;
         float rx2 = ebR;
-        if (g->editTool == AppState::EditTool::SmartBrush) {
+        if (g->editTool == AppState::EditTool::SmartBrush ||
+            g->editTool == AppState::EditTool::PickWatermark) {
           const float wAuto = compact ? 68.0f : 86.0f;
           if (Ctrl* c = findCtrl(kCtrlEditAutoWm)) {
             c->label = compact ? L"去水印" : L"一键去水印";
             c->rect = D2D1::RectF(rx2 - wAuto, r2T, rx2, r2B);
             rx2 -= (wAuto + gap);
           }
-          if (Ctrl* c = findCtrl(kCtrlEditAutoRed)) {
-            c->label = compact ? L"去红章" : L"一键去红章";
-            c->rect = D2D1::RectF(rx2 - wAuto, r2T, rx2, r2B);
-            rx2 -= (wAuto + gap);
+          if (g->editTool == AppState::EditTool::SmartBrush) {
+            if (Ctrl* c = findCtrl(kCtrlEditAutoRed)) {
+              c->label = compact ? L"去红章" : L"一键去红章";
+              c->rect = D2D1::RectF(rx2 - wAuto, r2T, rx2, r2B);
+              rx2 -= (wAuto + gap);
+            }
           }
         }
         if (rx2 - x2 >= 80.0f) {
@@ -5184,6 +5213,7 @@ void rebuildEditedPreviewBitmap() {
 
 bool isEditBrushTool() {
   return g->editTool == AppState::EditTool::SmartBrush ||
+         g->editTool == AppState::EditTool::PickWatermark ||
          g->editTool == AppState::EditTool::EraseBrush;
 }
 
@@ -5193,7 +5223,17 @@ void applyEditSliderAtX(float x) {
   const float trackL = sr.left + pad;
   const float trackR = std::max(trackL + 1.0f, sr.right - pad);
   const float t = std::clamp((x - trackL) / (trackR - trackL), 0.0f, 1.0f);
-  g->editBrushRadiusNorm = 0.008f + t * (0.072f - 0.008f);
+  if (g->editTool == AppState::EditTool::PickWatermark) {
+    const float newTol = 10.0f + t * (80.0f - 10.0f);
+    if (std::fabs(newTol - g->imageCleanup.tolerance) >= 0.35f) {
+      g->imageCleanup.tolerance = newTol;
+      if (g->imageCleanup.autoWatermark || !g->imageCleanup.watermarkSamples.empty()) {
+        rebuildEditedPreviewBitmap();
+      }
+    }
+  } else {
+    g->editBrushRadiusNorm = 0.008f + t * (0.072f - 0.008f);
+  }
 }
 
 void pushEditUndo() {
@@ -5209,14 +5249,22 @@ void applySmartBannerToAll() {
   pushEditUndo();
   if (g->smartBannerKind == AppState::SmartBannerKind::AutoDetected) {
     if (g->smartHint.foundRedStamp) g->imageCleanup.autoRedStamp = true;
-    if (g->smartHint.foundWatermark) g->imageCleanup.autoWatermark = true;
+    if (g->smartHint.foundWatermark) {
+      g->imageCleanup.autoWatermark = true;
+      g->imageCleanup.userExplicitWatermark = false;
+    }
     if (g->smartHint.foundBlueStamp) {
       g->imageCleanup.colorSamples.push_back(g->smartHint.blueStampSample);
     }
   } else if (g->smartBannerKind == AppState::SmartBannerKind::RedStamp) {
     g->imageCleanup.autoRedStamp = true;
   } else if (g->smartBannerKind == AppState::SmartBannerKind::Watermark) {
-    g->imageCleanup.autoWatermark = true;
+    if (g->smartBannerWmSample.valid) {
+      g->imageCleanup.watermarkSamples.push_back(g->smartBannerWmSample);
+    } else {
+      g->imageCleanup.autoWatermark = true;
+      g->imageCleanup.userExplicitWatermark = true;
+    }
   } else if (g->smartBannerKind == AppState::SmartBannerKind::ColorSample) {
     g->imageCleanup.colorSamples.push_back(g->smartBannerSample);
   }
@@ -6783,10 +6831,12 @@ void paintPreviewCard() {
       g->dc->DrawLine(D2D1::Point2F(g->layout.previewEditDiv2X, divMidY - 9.0f),
                       D2D1::Point2F(g->layout.previewEditDiv2X, divMidY + 9.0f), g->brush, 1.0f);
     }
+    const bool inPickWm = (g->editTool == AppState::EditTool::PickWatermark);
     if (g->layout.previewEditTolLabel.right > g->layout.previewEditTolLabel.left) {
-      drawText(L"笔刷", g->fmtCaption, g->layout.previewEditTolLabel, g->theme.textSecondary);
+      drawText(inPickWm ? L"强度" : L"笔刷", g->fmtCaption, g->layout.previewEditTolLabel,
+               g->theme.textSecondary);
     }
-    // Continuous Fluent Slider for brush radius.
+    // Continuous Fluent Slider for brush radius (Smart/Erase) or watermark strength (PickWatermark).
     if (g->layout.previewEditSlider.right > g->layout.previewEditSlider.left) {
       const D2D1_RECT_F& sr = g->layout.previewEditSlider;
       const float cy = (sr.top + sr.bottom) * 0.5f;
@@ -6794,7 +6844,9 @@ void paintPreviewCard() {
       const float trackL = sr.left + pad;
       const float trackR = std::max(trackL + 1.0f, sr.right - pad);
       const float frac =
-          std::clamp((g->editBrushRadiusNorm - 0.008f) / (0.072f - 0.008f), 0.0f, 1.0f);
+          inPickWm
+              ? std::clamp((g->imageCleanup.tolerance - 10.0f) / (80.0f - 10.0f), 0.0f, 1.0f)
+              : std::clamp((g->editBrushRadiusNorm - 0.008f) / (0.072f - 0.008f), 0.0f, 1.0f);
       const float thumbX = trackL + frac * (trackR - trackL);
       fillRound(D2D1::RectF(trackL, cy - 2.0f, trackR, cy + 2.0f), 2.0f,
                 g->dark ? rgba(255, 255, 255, 0.16f) : rgba(0, 0, 0, 0.14f));
@@ -6812,12 +6864,15 @@ void paintPreviewCard() {
     if (g->layout.previewEditBrushBadge.right > g->layout.previewEditBrushBadge.left) {
       fillRound(g->layout.previewEditBrushBadge, 4.0f, g->theme.ctrlFill);
       strokeRound(g->layout.previewEditBrushBadge, 4.0f, 1.0f, g->theme.cardStroke);
-      const std::wstring valStr = std::to_wstring((int)std::lround(g->editBrushRadiusNorm * 1000.0f));
-      drawText(valStr, g->fmtMicro, g->layout.previewEditBrushBadge, g->theme.textSecondary);
+      const int badgeVal = inPickWm ? (int)std::lround(g->imageCleanup.tolerance)
+                                    : (int)std::lround(g->editBrushRadiusNorm * 1000.0f);
+      drawText(std::to_wstring(badgeVal), g->fmtMicro, g->layout.previewEditBrushBadge,
+               g->theme.textSecondary);
     }
     if (g->layout.previewEditHint.right > g->layout.previewEditHint.left) {
       std::wstring hint;
       if (g->editTool == AppState::EditTool::SmartBrush) hint = L"左键涂抹消除 · 右键恢复";
+      else if (g->editTool == AppState::EditTool::PickWatermark) hint = L"点击/涂抹水印样本即全图去除 · 右键恢复";
       else if (g->editTool == AppState::EditTool::EraseBrush) hint = L"左键擦除 · 右键恢复原图";
       else if (g->editTool == AppState::EditTool::Crop) hint = L"拖拽边角调整 · Enter 应用";
       drawText(hint, g->fmtCaption, g->layout.previewEditHint, g->theme.textTertiary);
@@ -6943,7 +6998,8 @@ void paintPreviewCard() {
         if (!st.pts.empty()) {
           const float rad = std::max(3.0f, st.radiusNorm * minDimDip);
           D2D1_COLOR_F stCol = rgba(0, 120, 215, 0.36f);  // SmartBrush: cool blue magic highlight
-          if (st.kind == tr::CleanupStrokeKind::Erase) stCol = rgba(255, 255, 255, 0.72f);
+          if (st.kind == tr::CleanupStrokeKind::PickWatermark) stCol = rgba(138, 76, 242, 0.38f);
+          else if (st.kind == tr::CleanupStrokeKind::Erase) stCol = rgba(255, 255, 255, 0.72f);
           else if (st.kind == tr::CleanupStrokeKind::Protect) stCol = rgba(28, 175, 90, 0.38f);
           setBrush(stCol);
           if (st.pts.size() == 1) {
@@ -7004,14 +7060,22 @@ void paintPreviewCard() {
         }
       }
 
-      // 3) Live brush cursor ring (blue = SmartBrush, red/white = Eraser, green = Right-drag restore).
+      // 3) Live brush/sampler cursor ring (blue = SmartBrush, violet = PickWatermark,
+      //    orange-red = Eraser, green = Right-drag restore).
       if (g->previewHoverInImg && !g->spacePanActive && isEditBrushTool()) {
-        const float rad = std::max(3.0f, g->editBrushRadiusNorm * minDimDip);
-        D2D1_COLOR_F ringCol =
-            g->rightRestoringStroke
-                ? rgba(28, 175, 90, 0.95f)
-                : (g->editTool == AppState::EditTool::SmartBrush ? g->theme.accent
-                                                                 : rgba(235, 78, 60, 0.92f));
+        const float effNorm =
+            (g->editTool == AppState::EditTool::PickWatermark && !g->rightRestoringStroke)
+                ? 0.016f
+                : g->editBrushRadiusNorm;
+        const float rad = std::max(3.0f, effNorm * minDimDip);
+        D2D1_COLOR_F ringCol = rgba(235, 78, 60, 0.92f);
+        if (g->rightRestoringStroke) {
+          ringCol = rgba(28, 175, 90, 0.95f);
+        } else if (g->editTool == AppState::EditTool::PickWatermark) {
+          ringCol = rgba(138, 76, 242, 0.94f);
+        } else if (g->editTool == AppState::EditTool::SmartBrush) {
+          ringCol = g->theme.accent;
+        }
         setBrush(rgba(255, 255, 255, 0.85f));
         g->dc->DrawEllipse(D2D1::Ellipse(g->previewHoverDip, rad + 1.0f, rad + 1.0f), g->brush, 1.2f);
         setBrush(ringCol);
@@ -7925,8 +7989,8 @@ void paintControls() {
     if (r.right <= r.left || r.bottom <= r.top) return;
 
     if (c.kind == CtrlKind::Chip) {
-      const bool isModeSeg = (c.id == kCtrlEditModeSmart || c.id == kCtrlEditModeErase ||
-                              c.id == kCtrlEditModeCrop);
+      const bool isModeSeg = (c.id == kCtrlEditModeSmart || c.id == kCtrlEditModePickWm ||
+                              c.id == kCtrlEditModeErase || c.id == kCtrlEditModeCrop);
       const float rad = isModeSeg ? (kRadiusCtrl - 1.5f) : 5.0f;
       D2D1_COLOR_F fg = g->theme.textSecondary;
       if (!c.enabled) {
@@ -11582,6 +11646,14 @@ void onCommand(int id) {
       layoutUI();
       InvalidateRect(g->hwnd, nullptr, FALSE);
       break;
+    case kCtrlEditModePickWm:
+      if (g->editTool == AppState::EditTool::Crop) applyCropMode();
+      g->editTool = AppState::EditTool::PickWatermark;
+      g->editCompareHolding = false;
+      syncControlStates();
+      layoutUI();
+      InvalidateRect(g->hwnd, nullptr, FALSE);
+      break;
     case kCtrlEditModeErase:
       if (g->editTool == AppState::EditTool::Crop) applyCropMode();
       g->editTool = AppState::EditTool::EraseBrush;
@@ -11612,6 +11684,7 @@ void onCommand(int id) {
     case kCtrlEditAutoWm:
       pushEditUndo();
       g->imageCleanup.autoWatermark = !g->imageCleanup.autoWatermark;
+      g->imageCleanup.userExplicitWatermark = g->imageCleanup.autoWatermark;
       g->editCompareHolding = false;
       g->smartBannerKind = AppState::SmartBannerKind::None;
       rebuildEditedPreviewBitmap();
@@ -13132,10 +13205,16 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
               if (isEditBrushTool()) {
                 pushEditUndo();
                 tr::CleanupStroke st;
-                st.kind = (g->editTool == AppState::EditTool::SmartBrush)
-                              ? tr::CleanupStrokeKind::SmartErase
-                              : tr::CleanupStrokeKind::Erase;
-                st.radiusNorm = g->editBrushRadiusNorm;
+                if (g->editTool == AppState::EditTool::PickWatermark) {
+                  st.kind = tr::CleanupStrokeKind::PickWatermark;
+                  st.radiusNorm = 0.016f;
+                } else if (g->editTool == AppState::EditTool::SmartBrush) {
+                  st.kind = tr::CleanupStrokeKind::SmartErase;
+                  st.radiusNorm = g->editBrushRadiusNorm;
+                } else {
+                  st.kind = tr::CleanupStrokeKind::Erase;
+                  st.radiusNorm = g->editBrushRadiusNorm;
+                }
                 st.pts.emplace_back(nx, ny);
                 g->imageCleanup.strokes.push_back(std::move(st));
                 g->editingStroke = true;
@@ -13488,11 +13567,28 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
       if (wasAuxDrag) {
         if (finishedPersistedDrag) saveHotkeySettings();
         if (finishedStroke) {
-          // If the stroke was a SmartErase brush stroke, classify what was under it and offer
-          // a contextual 1-click "应用到全图" banner when a stamp or watermark was detected.
           if (!g->imageCleanup.strokes.empty() &&
-              g->imageCleanup.strokes.back().kind == tr::CleanupStrokeKind::SmartErase &&
-              ensurePreviewCleanupCache()) {
+              g->imageCleanup.strokes.back().kind == tr::CleanupStrokeKind::PickWatermark) {
+            const tr::CleanupStroke pickSt = g->imageCleanup.strokes.back();
+            g->imageCleanup.strokes.pop_back();
+            tr::WatermarkSample wmSample;
+            if (ensurePreviewCleanupCache() &&
+                tr::extractWatermarkSampleFromStroke(g->previewCleanupCache, pickSt, &wmSample) &&
+                wmSample.valid) {
+              g->imageCleanup.watermarkSamples.push_back(wmSample);
+              g->smartBannerKind = AppState::SmartBannerKind::None;
+              g->smartBannerText.clear();
+              setInfoBar(InfoSeverity::Success,
+                         L"已提取所选水印特征并应用全图消除（可拖动「强度」微调，或右键涂抹恢复局部）。");
+            } else {
+              if (!g->editUndoStack.empty()) g->editUndoStack.pop_back();
+              setInfoBar(InfoSeverity::Info,
+                         L"未在所选位置检测到明显水印笔画，请直接在水印字样或图案上点击/涂抹。");
+            }
+          } else if (!g->imageCleanup.strokes.empty() &&
+                     g->imageCleanup.strokes.back().kind == tr::CleanupStrokeKind::SmartErase &&
+                     ensurePreviewCleanupCache()) {
+            // Classify SmartErase stroke and offer a 1-click "应用到全图" banner using its sample.
             auto& st = g->imageCleanup.strokes.back();
             const tr::SmartStrokeType stType = tr::analyzeSmartStroke(g->previewCleanupCache, &st);
             if (stType == tr::SmartStrokeType::RedStamp && !g->imageCleanup.autoRedStamp) {
@@ -13501,10 +13597,12 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
             } else if (stType == tr::SmartStrokeType::ColorSample) {
               g->smartBannerKind = AppState::SmartBannerKind::ColorSample;
               g->smartBannerSample = st.smartSample;
-              g->smartBannerText = L"已消除局部彩色印章";
-            } else if (stType == tr::SmartStrokeType::Watermark && !g->imageCleanup.autoWatermark) {
+              g->smartBannerWmSample = st.smartWmSample;
+              g->smartBannerText = L"已消除局部彩色印章/水印";
+            } else if (stType == tr::SmartStrokeType::Watermark) {
               g->smartBannerKind = AppState::SmartBannerKind::Watermark;
-              g->smartBannerText = L"已消除局部浅色水印";
+              g->smartBannerWmSample = st.smartWmSample;
+              g->smartBannerText = L"已消除局部水印";
             }
           }
           rebuildEditedPreviewBitmap();
@@ -14057,16 +14155,25 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
             return 0;
           }
         }
-        if (vk >= '1' && vk <= '3') {
-          static constexpr int kToolCmds[3] = {kCtrlEditModeSmart, kCtrlEditModeErase,
-                                               kCtrlEditModeCrop};
+        if (vk >= '1' && vk <= '4') {
+          static constexpr int kToolCmds[4] = {kCtrlEditModeSmart, kCtrlEditModePickWm,
+                                               kCtrlEditModeErase, kCtrlEditModeCrop};
           onCommand(kToolCmds[vk - '1']);
           return 0;
         }
         if ((vk == VK_OEM_4 || vk == VK_OEM_6) && isEditBrushTool()) {
-          g->editBrushRadiusNorm =
-              std::clamp(g->editBrushRadiusNorm + (vk == VK_OEM_6 ? 0.005f : -0.005f), 0.008f,
-                         0.072f);
+          if (g->editTool == AppState::EditTool::PickWatermark) {
+            g->imageCleanup.tolerance =
+                std::clamp(g->imageCleanup.tolerance + (vk == VK_OEM_6 ? 4.0f : -4.0f), 10.0f,
+                           80.0f);
+            if (g->imageCleanup.autoWatermark || !g->imageCleanup.watermarkSamples.empty()) {
+              rebuildEditedPreviewBitmap();
+            }
+          } else {
+            g->editBrushRadiusNorm =
+                std::clamp(g->editBrushRadiusNorm + (vk == VK_OEM_6 ? 0.005f : -0.005f), 0.008f,
+                           0.072f);
+          }
           saveHotkeySettings();
           InvalidateRect(hwnd, nullptr, FALSE);
           return 0;

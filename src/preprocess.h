@@ -32,6 +32,7 @@ struct PreprocessOptions {
   bool stripWindowChrome = false;
   bool dewarpPerspective = false;
   bool cropTableRoi = false;
+  bool userExplicitWatermark = false;
   bool any() const {
     return cropMargins || invertDarkMode || deskew || removeWatermark ||
            removeRedStamp || normalizeScan || denoiseSpeckle || boostFadedInk ||
@@ -212,7 +213,8 @@ inline cv::Mat maybeInvertDarkMode(const cv::Mat& bgr, PreprocessInfo* info) {
 // Removes non-periodic large translucent watermarks/logos (e.g. centered "DRAFT", hollow
 // outline text, corporate logos, "第1页") and wide security wave / hatch underprints using
 // row-preserving clean background interpolation so zebra rows and dark text stay crisp.
-inline cv::Mat maybeRemoveWatermark(const cv::Mat& bgr, PreprocessInfo* info) {
+inline cv::Mat maybeRemoveWatermark(const cv::Mat& bgr, PreprocessInfo* info,
+                                    bool userExplicit = false) {
   const int h = bgr.rows, w = bgr.cols;
   if (bgr.empty() || h < 140 || w < 140) return bgr;
   cv::Mat gray;
@@ -297,7 +299,8 @@ inline cv::Mat maybeRemoveWatermark(const cv::Mat& bgr, PreprocessInfo* info) {
   cv::Mat out = bgr.clone();
   const cv::Mat guard = editor_detail::buildTextAndGridGuard(out, gray);
   if (editor_detail::detectAndRemoveNonPeriodicWatermark(out, gray, guard, cv::Mat(),
-                                                         /*probeOnly=*/false, wavesOnly)) {
+                                                         /*probeOnly=*/false, wavesOnly,
+                                                         userExplicit)) {
     if (info) info->watermarkRemoved = true;
     return out;
   }
@@ -720,13 +723,15 @@ inline cv::Mat maybeNormalizeScannedPage(const cv::Mat& bgr, PreprocessInfo* inf
 // colored, gradient, multiply, dual-polarity, dark-mode, and scroll-stitched fixed strips)
 // using exact sub-pixel 2D Bravais lattice autocorrelation & alpha decompositing, leaving
 // clean non-watermarked tables byte-for-byte untouched.
-inline cv::Mat maybeRemoveDiagonalWatermark(const cv::Mat& bgr, PreprocessInfo* info) {
+inline cv::Mat maybeRemoveDiagonalWatermark(const cv::Mat& bgr, PreprocessInfo* info,
+                                            bool userExplicit = false) {
   if (bgr.empty() || bgr.rows < 180 || bgr.cols < 180) return bgr;
   cv::Mat gray;
   cv::cvtColor(bgr, gray, cv::COLOR_BGR2GRAY);
   cv::Mat out = bgr.clone();
   const cv::Mat guard = editor_detail::buildTextAndGridGuard(out, gray);
-  if (editor_detail::detectAndRemovePeriodicWatermark(out, cv::Mat(), gray, cv::Mat(), guard)) {
+  if (editor_detail::detectAndRemovePeriodicWatermark(out, cv::Mat(), gray, cv::Mat(), guard,
+                                                      /*probeOnly=*/false, userExplicit)) {
     if (info) info->watermarkRemoved = true;
     return out;
   }
@@ -1757,6 +1762,7 @@ inline PreprocessDetectionResult resolvePresetPreprocess(PreprocessMode mode,
       break;
     case PreprocessMode::Interference:
       res.preprocessOpt = {!isPdfPage, false, false, true, true, false};
+      res.preprocessOpt.userExplicitWatermark = true;
       res.enableRefineLowConf = true;
       res.enableColorRules = false;
       res.reasonZh = "干扰清理：去水印 + 去红章 + 低置信度精识";
@@ -1965,8 +1971,18 @@ inline cv::Mat preprocessTableImage(const cv::Mat& bgr, const PreprocessOptions&
   if (opt.dewarpPerspective) cur = preprocess_detail::maybeDewarpPerspective(cur, eff);
   if (opt.deskew) cur = preprocess_detail::maybeDeskew(cur, eff);
   if (opt.removeWatermark) {
-    cur = preprocess_detail::maybeRemoveDiagonalWatermark(cur, eff);
-    cur = preprocess_detail::maybeRemoveWatermark(cur, eff);
+    cur = preprocess_detail::maybeRemoveDiagonalWatermark(cur, eff, opt.userExplicitWatermark);
+    cur = preprocess_detail::maybeRemoveWatermark(cur, eff, opt.userExplicitWatermark);
+    if (opt.userExplicitWatermark && !eff->watermarkRemoved && cur.rows < 3200 && cur.cols < 3200) {
+      cv::Mat tmp = cur.clone();
+      cv::Mat gray;
+      cv::cvtColor(tmp, gray, cv::COLOR_BGR2GRAY);
+      const cv::Mat guard = editor_detail::buildTextAndGridGuard(tmp, gray);
+      if (editor_detail::removeDominantResidualWatermark(tmp, gray, guard)) {
+        cur = tmp;
+        eff->watermarkRemoved = true;
+      }
+    }
   }
   if (opt.removeRedStamp) cur = preprocess_detail::maybeRemoveRedStamp(cur, eff);
   if (opt.normalizeScan) cur = preprocess_detail::maybeNormalizeScannedPage(cur, eff);

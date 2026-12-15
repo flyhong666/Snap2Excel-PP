@@ -2279,6 +2279,7 @@ AppliedPreprocess applyConfiguredPreprocessing(const cv::Mat& bgrIn, const Enhan
   ppOpt.deskew = !isPdfPage && enhance.deskew;
   ppOpt.invertDarkMode = enhance.invertDarkMode;
   ppOpt.removeWatermark = !isPdfPage && enhance.removeWatermark;
+  ppOpt.userExplicitWatermark = ppOpt.removeWatermark;
   ppOpt.removeRedStamp = !isPdfPage && enhance.removeRedStamp;
   ppOpt.normalizeScan = !isPdfPage && enhance.normalizeScan;
   ppOpt.denoiseSpeckle = enhance.denoiseSpeckle;
@@ -2309,8 +2310,10 @@ std::vector<TableResult> Recognizer::Impl::runImageMinerU(const cv::Mat& bgrIn,
   const bool effColorRules = applied.colorRules;
   const GridSensitivity effGridSens =
       (dirs.gridSensitivity == GridSensitivity::Auto) ? applied.gridSensitivity : dirs.gridSensitivity;
-  const cv::Mat bgr = applied.image;
-
+  const cv::Mat bgr =
+      (dirs.enhance.mode == PreprocessMode::RawModel)
+          ? applied.image
+          : suppressTableInterference(applied.image, nullptr, applied.info.watermarkRemoved);
   if (vlmEngine) {
     vlmEngine->release();
     vlmEngine.reset();
