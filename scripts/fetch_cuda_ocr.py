@@ -1,7 +1,7 @@
 """Fetch the CUDA 12 OCR runtime used by the optional CUDA OCR / full release packs.
 
 Downloads ONNX Runtime 1.24.4 Windows x64 GPU (for onnxruntime_providers_cuda.dll),
-CUDA 12.8 runtime components (cudart, cuBLAS, cuFFT, cuRAND), and cuDNN 9.8 DLLs,
+CUDA 12.8 runtime components (cudart, cuBLAS, cuFFT, cuRAND), and cuDNN 9.11 DLLs,
 then prepares:
 
   out/cuda_ort/ort-gpu-lib/   onnxruntime_providers_cuda.dll
@@ -26,7 +26,9 @@ RUNTIME = WORK / "runtime"
 GPU_LIB = WORK / "ort-gpu-lib"
 
 ORT_VER = "1.24.4"
-CUDNN_PYPI_VER = "9.8.0.87"
+# cuDNN 9.8.0 has a regression with asymmetric padding (Conv.2 2x2 SAME_UPPER in
+# HGNetV2 models -> CUDNN_FE failure 8: HEURISTIC_QUERY_FAILED); fixed in 9.10/9.11+.
+CUDNN_PYPI_VER = "9.11.1.4"
 
 ORT_GPU_URL = (
     f"https://github.com/microsoft/onnxruntime/releases/download/"
@@ -127,7 +129,7 @@ def main() -> int:
             if not extract_member(archive, name, RUNTIME / name):
                 raise SystemExit(f"missing {name} in {archive.name}")
 
-    # 3. cuDNN 9.8 runtime DLLs (extract every cudnn*.dll from the wheel).
+    # 3. cuDNN 9.11 runtime DLLs (extract every cudnn*.dll from the wheel).
     cudnn_name, cudnn_url = resolve_cudnn_wheel_url()
     cudnn_whl = DL / cudnn_name
     curl(cudnn_url, cudnn_whl)
