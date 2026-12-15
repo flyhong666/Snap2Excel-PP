@@ -42,7 +42,7 @@
 #### 便携化、更新与协议
 - 配置和快捷键从注册表（`HKCU\Software\PPTableOCR`）迁至程序目录 `settings.json`（云端密钥用 Windows DPAPI 加密）；日志写入 `logs/`；移除卸载脚本，删目录即可卸载。
 - 移除启动时远端拉取 `config.json` / `models.json`，改为随版本内置；新增 S2ED 二进制差分更新，更新器按当前安装变体优先走增量包。
-- 许可证由 AGPL-3.0 变更为 MinerU Open Source License（Apache-2.0 附加条款），补充 `NOTICE`。
+- 许可证由 AGPL-3.0 调整为分层许可：主项目自研代码采用 Apache License 2.0，移植自 MinerU v4.4.1 的 4 个文件（及包含它们的发布包）遵循 `LICENSES/MinerU-Open-Source-License.txt`，并更新 `NOTICE` 补齐全部第三方运行时声明。
 
 ### 已知限制
 

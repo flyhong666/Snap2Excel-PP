@@ -109,4 +109,6 @@ Snap2Excel-PP.exe --models models --config profile.json --image table.png --run 
 
 ## 许可证
 
-采用 [MinerU Open Source License](LICENSE)（Apache License 2.0 + MinerU 附加条款）。第三方组件声明见 [NOTICE](NOTICE)。
+- 主项目自研代码采用 [Apache License 2.0](LICENSE)。
+- `src/mineru_table.h/.cpp` 与 `src/mineru_vlm.h/.cpp` 移植自 MinerU v4.4.1，遵循 [MinerU Open Source License](LICENSES/MinerU-Open-Source-License.txt)（Apache-2.0 附加商业门槛与在线服务标识条款）。预编译发布包包含上述模块，因此二进制分发整体同样受该附加条款约束。
+- 第三方组件版权与许可声明见 [NOTICE](NOTICE)。

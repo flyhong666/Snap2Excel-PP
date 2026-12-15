@@ -1,13 +1,15 @@
 Snap2Excel-PP
 Copyright (c) 2026 the Snap2Excel-PP authors
 
-This product includes software developed by third parties. The notices below
-are provided in accordance with the terms of the respective licenses. Full
-license texts are in the LICENSE file and in the third_party/ directories
-named under each component.
+Original code in Snap2Excel-PP is licensed under the Apache License, Version 2.0
+(see the LICENSE file).
+
+This product also includes code ported from MinerU and third-party libraries or
+runtime binaries. The notices below are provided in accordance with the terms of
+their respective licenses.
 
 ================================================================================
-MinerU
+MinerU (additional terms apply to the ported files and binaries containing them)
 ================================================================================
 
 MinerU v4.4.1 (tag mineru-4.4.1-released)
@@ -17,22 +19,78 @@ Copyright OpenDataLab (Shanghai Artificial Intelligence Laboratory) and
 contributors.
 
 Licensed under the MinerU Open Source License (Apache License 2.0 plus
-additional terms), reproduced in full in the LICENSE file.
+additional terms). The full text of the additional terms is in:
+
+  LICENSES/MinerU-Open-Source-License.txt
 
 The following files are C++17 ports of MinerU source code, modified for
-Snap2Excel-PP:
+Snap2Excel-PP, and remain subject to the MinerU Open Source License:
 
   src/mineru_table.h
   src/mineru_table.cpp
   src/mineru_vlm.h
   src/mineru_vlm.cpp
 
+Prebuilt release binaries of Snap2Excel-PP compile and link these files, so
+distribution and use of those binaries are subject to the MinerU Open Source
+License in addition to Apache License 2.0.
+
 ================================================================================
-PaddleOCR, Paddle Inference and PaddlePaddle
+ONNX Runtime
+================================================================================
+
+https://github.com/microsoft/onnxruntime
+
+Copyright (c) Microsoft Corporation.
+
+Licensed under the MIT License.
+
+================================================================================
+DirectML
+================================================================================
+
+https://github.com/microsoft/DirectML
+
+Copyright (c) Microsoft Corporation.
+
+Redistributed under the Microsoft DirectML redistributable license terms.
+
+================================================================================
+OpenVINO and oneTBB
+================================================================================
+
+https://github.com/openvinotoolkit/openvino
+https://github.com/oneapi-src/oneTBB
+
+Copyright (c) Intel Corporation and contributors.
+
+Licensed under the Apache License, Version 2.0.
+
+================================================================================
+OpenCL ICD Loader
+================================================================================
+
+https://github.com/KhronosGroup/OpenCL-ICD-Loader
+
+Copyright (c) The Khronos Group Inc.
+
+Licensed under the Apache License, Version 2.0.
+
+================================================================================
+LLVM OpenMP (libomp)
+================================================================================
+
+https://github.com/llvm/llvm-project
+
+Copyright (c) LLVM Project contributors.
+
+Licensed under the Apache License, Version 2.0 with LLVM Exceptions.
+
+================================================================================
+PaddleOCR
 ================================================================================
 
 https://github.com/PaddlePaddle/PaddleOCR
-https://github.com/PaddlePaddle/Paddle
 
 Copyright (c) PaddlePaddle Authors. All Rights Reserved.
 
@@ -114,6 +172,24 @@ microtar
 Copyright (c) 2017 rxi
 
 Licensed under the MIT License. Full text: third_party/microtar/LICENSE.
+
+================================================================================
+Microsoft Visual C++ Runtime (bundled in Windows release packages)
+================================================================================
+
+MSVCP140.dll, MSVCP140_1.dll, VCRUNTIME140.dll, VCRUNTIME140_1.dll
+
+Copyright (c) Microsoft Corporation. Redistributed under the Microsoft Visual
+Studio redistributable license terms.
+
+================================================================================
+NVIDIA CUDA 12 / cuDNN 9 Runtime (bundled in optional CUDA release packages)
+================================================================================
+
+cudart64_12.dll, cublas64_12.dll, cublasLt64_12.dll, cudnn*.dll
+
+Copyright (c) NVIDIA Corporation. Redistributed under the NVIDIA CUDA Toolkit
+and cuDNN EULA terms.
 
 ================================================================================
 Model weights
