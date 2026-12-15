@@ -196,7 +196,8 @@ inline WiredGridConfig makeAdaptiveConfig(const WiredGridConfig& base,
 //   closing so dashed and dotted table borders connect without merging text lines.
 inline void extractGridLineMasksAdaptive(const cv::Mat& bgr, cv::Mat* hMask, cv::Mat* vMask,
                                          bool colorRules, MaskTier tier,
-                                         GridContrastProfile* profileOut = nullptr) {
+                                         GridContrastProfile* profileOut = nullptr,
+                                         bool suppressDarkHalo = false) {
   const int h = bgr.rows, w = bgr.cols;
   cv::Mat gray;
   cv::cvtColor(bgr, gray, cv::COLOR_BGR2GRAY);
@@ -260,6 +261,11 @@ inline void extractGridLineMasksAdaptive(const cv::Mat& bgr, cv::Mat* hMask, cv:
     cv::blur(gray, blurred, cv::Size(15, 15));
     cv::threshold(blurred, dark, 139, 255, cv::THRESH_BINARY_INV);
     cv::bitwise_and(adaptLight, dark, adaptLight);
+    if (suppressDarkHalo) {
+      cv::Mat lightBg;
+      cv::bitwise_not(dark, lightBg);
+      cv::bitwise_and(adaptDark, lightBg, adaptDark);
+    }
 
     cv::Mat cand;
     cv::bitwise_or(neutral, adaptDark, cand);
@@ -361,6 +367,12 @@ inline void extractGridLineMasksAdaptive(const cv::Mat& bgr, cv::Mat* hMask, cv:
   cv::threshold(blurred, dark, 139, 255, cv::THRESH_BINARY_INV);
   cv::bitwise_and(adaptLightH, dark, adaptLightH);
   cv::bitwise_and(adaptLightV, dark, adaptLightV);
+  if (suppressDarkHalo) {
+    cv::Mat lightBg;
+    cv::bitwise_not(dark, lightBg);
+    cv::bitwise_and(adaptDarkH, lightBg, adaptDarkH);
+    cv::bitwise_and(adaptDarkV, lightBg, adaptDarkV);
+  }
 
   // 1D directional BlackHat / TopHat perpendicular to the rule direction isolates thin
   // dark/light rules even under strong illumination gradients.
@@ -597,7 +609,7 @@ inline bool detectGridCoordinates(const cv::Mat& hMask, const cv::Mat& vMask,
     *xs = std::move(filteredXs);
   }
 
-  if (ys->size() < 2 || xs->size() < 4) return false;  // < 3 columns: a three-line table
+  if (ys->size() < 2 || xs->size() < 2) return false;  // < 2 vertical rules: cannot form a wired grid
   const double margin = std::max(10.0, medH * 0.5);
   if (!ocrBoxes.empty()) {
     if (ys->front() > (int)(medH * 0.5) && ocrMinY < ys->front() - margin)
@@ -1229,7 +1241,8 @@ inline bool reconstructWiredTableFromGridLines(
   auto tryTier = [&](wired_detail::MaskTier tier) -> bool {
     cv::Mat hMask, vMask;
     wired_detail::GridContrastProfile prof;
-    wired_detail::extractGridLineMasksAdaptive(bgr, &hMask, &vMask, colorRules, tier, &prof);
+    wired_detail::extractGridLineMasksAdaptive(bgr, &hMask, &vMask, colorRules, tier, &prof,
+                                               /*suppressDarkHalo=*/true);
     const WiredGridConfig tierCfg = wired_detail::makeAdaptiveConfig(cfg, prof, tier);
 
     std::vector<int> xs, ys;
