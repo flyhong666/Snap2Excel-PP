@@ -2957,7 +2957,7 @@ void initControls() {
           L"[1] 涂抹水印或红/蓝章即可自动识别消除并保护黑字；右键涂抹可恢复原图");
   if (Ctrl* c = findCtrl(kCtrlEditModeSmart)) c->icon = IconKind::Sparkles;
   addChip(kCtrlEditModePickWm, L"选水印",
-          L"[2] 在任意水印笔画/字样上点击或涂抹，提取水印颜色吸收特征并全图精确反混；滑块可实时调强度");
+          L"[2] 点选或划过水印，读取该点 RGB 并连续去除相连水印块（保护文字和表格线）；可一键应用到全图，滑块实时调容差");
   if (Ctrl* c = findCtrl(kCtrlEditModePickWm)) c->icon = IconKind::Eyedropper;
   addChip(kCtrlEditModeErase, L"橡皮擦",
           L"[3] 直接用周围纸色涂抹擦除杂物、批注或页码；右键涂抹可恢复原图");
@@ -5260,7 +5260,15 @@ void applySmartBannerToAll() {
     g->imageCleanup.autoRedStamp = true;
   } else if (g->smartBannerKind == AppState::SmartBannerKind::Watermark) {
     if (g->smartBannerWmSample.valid) {
-      g->imageCleanup.watermarkSamples.push_back(g->smartBannerWmSample);
+      if (!g->imageCleanup.watermarkSamples.empty() &&
+          g->imageCleanup.watermarkSamples.back().connectedOnly &&
+          g->imageCleanup.watermarkSamples.back() == g->smartBannerWmSample) {
+        g->imageCleanup.watermarkSamples.back().connectedOnly = false;
+      } else {
+        tr::WatermarkSample globalWm = g->smartBannerWmSample;
+        globalWm.connectedOnly = false;
+        g->imageCleanup.watermarkSamples.push_back(std::move(globalWm));
+      }
     } else {
       g->imageCleanup.autoWatermark = true;
       g->imageCleanup.userExplicitWatermark = true;
@@ -6833,7 +6841,7 @@ void paintPreviewCard() {
     }
     const bool inPickWm = (g->editTool == AppState::EditTool::PickWatermark);
     if (g->layout.previewEditTolLabel.right > g->layout.previewEditTolLabel.left) {
-      drawText(inPickWm ? L"强度" : L"笔刷", g->fmtCaption, g->layout.previewEditTolLabel,
+      drawText(inPickWm ? L"容差" : L"笔刷", g->fmtCaption, g->layout.previewEditTolLabel,
                g->theme.textSecondary);
     }
     // Continuous Fluent Slider for brush radius (Smart/Erase) or watermark strength (PickWatermark).
@@ -6872,7 +6880,7 @@ void paintPreviewCard() {
     if (g->layout.previewEditHint.right > g->layout.previewEditHint.left) {
       std::wstring hint;
       if (g->editTool == AppState::EditTool::SmartBrush) hint = L"左键涂抹消除 · 右键恢复";
-      else if (g->editTool == AppState::EditTool::PickWatermark) hint = L"点击/涂抹水印样本即全图去除 · 右键恢复";
+      else if (g->editTool == AppState::EditTool::PickWatermark) hint = L"点选水印按RGB连续去除 · 滑块调容差 · 右键恢复";
       else if (g->editTool == AppState::EditTool::EraseBrush) hint = L"左键擦除 · 右键恢复原图";
       else if (g->editTool == AppState::EditTool::Crop) hint = L"拖拽边角调整 · Enter 应用";
       drawText(hint, g->fmtCaption, g->layout.previewEditHint, g->theme.textTertiary);
@@ -7060,26 +7068,62 @@ void paintPreviewCard() {
         }
       }
 
-      // 3) Live brush/sampler cursor ring (blue = SmartBrush, violet = PickWatermark,
-      //    orange-red = Eraser, green = Right-drag restore).
+      // 3) Live brush/sampler cursor: precision crosshair + live RGB pill for PickWatermark;
+      //    brush ring for SmartBrush (blue), Eraser (orange-red), and Right-drag restore (green).
       if (g->previewHoverInImg && !g->spacePanActive && isEditBrushTool()) {
-        const float effNorm =
-            (g->editTool == AppState::EditTool::PickWatermark && !g->rightRestoringStroke)
-                ? 0.016f
-                : g->editBrushRadiusNorm;
-        const float rad = std::max(3.0f, effNorm * minDimDip);
-        D2D1_COLOR_F ringCol = rgba(235, 78, 60, 0.92f);
-        if (g->rightRestoringStroke) {
-          ringCol = rgba(28, 175, 90, 0.95f);
-        } else if (g->editTool == AppState::EditTool::PickWatermark) {
-          ringCol = rgba(138, 76, 242, 0.94f);
-        } else if (g->editTool == AppState::EditTool::SmartBrush) {
-          ringCol = g->theme.accent;
+        if (g->editTool == AppState::EditTool::PickWatermark && !g->rightRestoringStroke) {
+          const float hx = g->previewHoverDip.x;
+          const float hy = g->previewHoverDip.y;
+          const float arm = 8.0f, gap = 2.5f;
+          setBrush(rgba(255, 255, 255, 0.90f));
+          g->dc->DrawLine(D2D1::Point2F(hx - arm - 1.0f, hy), D2D1::Point2F(hx - gap, hy), g->brush, 2.8f);
+          g->dc->DrawLine(D2D1::Point2F(hx + gap, hy), D2D1::Point2F(hx + arm + 1.0f, hy), g->brush, 2.8f);
+          g->dc->DrawLine(D2D1::Point2F(hx, hy - arm - 1.0f), D2D1::Point2F(hx, hy - gap), g->brush, 2.8f);
+          g->dc->DrawLine(D2D1::Point2F(hx, hy + gap), D2D1::Point2F(hx, hy + arm + 1.0f), g->brush, 2.8f);
+          setBrush(rgba(138, 76, 242, 0.96f));
+          g->dc->DrawLine(D2D1::Point2F(hx - arm, hy), D2D1::Point2F(hx - gap, hy), g->brush, 1.5f);
+          g->dc->DrawLine(D2D1::Point2F(hx + gap, hy), D2D1::Point2F(hx + arm, hy), g->brush, 1.5f);
+          g->dc->DrawLine(D2D1::Point2F(hx, hy - arm), D2D1::Point2F(hx, hy - gap), g->brush, 1.5f);
+          g->dc->DrawLine(D2D1::Point2F(hx, hy + gap), D2D1::Point2F(hx, hy + arm), g->brush, 1.5f);
+
+          float hnx = 0.0f, hny = 0.0f;
+          if (g->previewCleanupCache.valid() &&
+              dipToPreviewNorm(g->previewHoverDip, &hnx, &hny, false)) {
+            const cv::Mat& wb = g->previewCleanupCache.workBgr;
+            const int px = std::clamp((int)std::lround(hnx * (float)(wb.cols - 1)), 0, wb.cols - 1);
+            const int py = std::clamp((int)std::lround(hny * (float)(wb.rows - 1)), 0, wb.rows - 1);
+            const cv::Vec3b bgr = wb.at<cv::Vec3b>(py, px);
+            const std::wstring rgbLbl = L"RGB(" + std::to_wstring((int)bgr[2]) + L"," +
+                                        std::to_wstring((int)bgr[1]) + L"," +
+                                        std::to_wstring((int)bgr[0]) + L")";
+            const float pillW = textWidth(rgbLbl, g->fmtMicro) + 26.0f;
+            const float pillH = 20.0f;
+            float px0 = hx + 14.0f;
+            float py0 = hy - pillH - 10.0f;
+            if (px0 + pillW > canvas.right - 6.0f) px0 = hx - pillW - 14.0f;
+            if (py0 < canvas.top + 6.0f) py0 = hy + 14.0f;
+            const D2D1_RECT_F pr = D2D1::RectF(px0, py0, px0 + pillW, py0 + pillH);
+            fillRound(pr, 6.0f, rgba(20, 22, 28, 0.84f));
+            strokeRound(pr, 6.0f, 1.0f, rgba(255, 255, 255, 0.22f));
+            const D2D1_RECT_F sw = D2D1::RectF(px0 + 5.0f, py0 + 5.0f, px0 + 15.0f, py0 + 15.0f);
+            fillRound(sw, 3.0f, rgba((int)bgr[2], (int)bgr[1], (int)bgr[0], 1.0f));
+            strokeRound(sw, 3.0f, 0.8f, rgba(255, 255, 255, 0.65f));
+            drawText(rgbLbl, g->fmtMicro, D2D1::RectF(px0 + 18.0f, py0, pr.right - 4.0f, pr.bottom),
+                     rgba(255, 255, 255, 0.96f));
+          }
+        } else {
+          const float rad = std::max(3.0f, g->editBrushRadiusNorm * minDimDip);
+          D2D1_COLOR_F ringCol = rgba(235, 78, 60, 0.92f);
+          if (g->rightRestoringStroke) {
+            ringCol = rgba(28, 175, 90, 0.95f);
+          } else if (g->editTool == AppState::EditTool::SmartBrush) {
+            ringCol = g->theme.accent;
+          }
+          setBrush(rgba(255, 255, 255, 0.85f));
+          g->dc->DrawEllipse(D2D1::Ellipse(g->previewHoverDip, rad + 1.0f, rad + 1.0f), g->brush, 1.2f);
+          setBrush(ringCol);
+          g->dc->DrawEllipse(D2D1::Ellipse(g->previewHoverDip, rad, rad), g->brush, 1.6f);
         }
-        setBrush(rgba(255, 255, 255, 0.85f));
-        g->dc->DrawEllipse(D2D1::Ellipse(g->previewHoverDip, rad + 1.0f, rad + 1.0f), g->brush, 1.2f);
-        setBrush(ringCol);
-        g->dc->DrawEllipse(D2D1::Ellipse(g->previewHoverDip, rad, rad), g->brush, 1.6f);
       }
     }
 
@@ -7118,7 +7162,9 @@ void paintPreviewCard() {
     g->layout.previewSmartBanner = D2D1::RectF(0, 0, 0, 0);
     g->layout.previewSmartApplyBtn = D2D1::RectF(0, 0, 0, 0);
     g->layout.previewSmartCloseBtn = D2D1::RectF(0, 0, 0, 0);
-    if (g->editBarOpen && g->editTool == AppState::EditTool::SmartBrush &&
+    if (g->editBarOpen &&
+        (g->editTool == AppState::EditTool::SmartBrush ||
+         g->editTool == AppState::EditTool::PickWatermark) &&
         g->smartBannerKind != AppState::SmartBannerKind::None && !g->smartBannerText.empty()) {
       const std::wstring actionLbl =
           (g->smartBannerKind == AppState::SmartBannerKind::AutoDetected) ? L"一键清理" : L"应用到全图";
@@ -13207,7 +13253,7 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
                 tr::CleanupStroke st;
                 if (g->editTool == AppState::EditTool::PickWatermark) {
                   st.kind = tr::CleanupStrokeKind::PickWatermark;
-                  st.radiusNorm = 0.016f;
+                  st.radiusNorm = 0.006f;
                 } else if (g->editTool == AppState::EditTool::SmartBrush) {
                   st.kind = tr::CleanupStrokeKind::SmartErase;
                   st.radiusNorm = g->editBrushRadiusNorm;
@@ -13573,17 +13619,23 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
             g->imageCleanup.strokes.pop_back();
             tr::WatermarkSample wmSample;
             if (ensurePreviewCleanupCache() &&
-                tr::extractWatermarkSampleFromStroke(g->previewCleanupCache, pickSt, &wmSample) &&
+                tr::extractWatermarkSampleFromStroke(g->previewCleanupCache, pickSt, &wmSample,
+                                                     /*connectedOnly=*/true) &&
                 wmSample.valid) {
               g->imageCleanup.watermarkSamples.push_back(wmSample);
-              g->smartBannerKind = AppState::SmartBannerKind::None;
-              g->smartBannerText.clear();
+              const std::wstring rgbTxt =
+                  L"RGB(" + std::to_wstring(wmSample.seedR) + L"," +
+                  std::to_wstring(wmSample.seedG) + L"," + std::to_wstring(wmSample.seedB) + L")";
+              g->smartBannerKind = AppState::SmartBannerKind::Watermark;
+              g->smartBannerWmSample = wmSample;
+              g->smartBannerText = L"已按 " + rgbTxt + L" 连续去除水印块";
               setInfoBar(InfoSeverity::Success,
-                         L"已提取所选水印特征并应用全图消除（可拖动「强度」微调，或右键涂抹恢复局部）。");
+                         L"已按 " + rgbTxt +
+                             L" 连续去除所选水印块（拖动「容差」微调，点击下方「应用到全图」可扩展至全图同类水印）。");
             } else {
               if (!g->editUndoStack.empty()) g->editUndoStack.pop_back();
               setInfoBar(InfoSeverity::Info,
-                         L"未在所选位置检测到明显水印笔画，请直接在水印字样或图案上点击/涂抹。");
+                         L"未在所选位置检测到明显水印像素，请直接点在水印笔画或色块上。");
             }
           } else if (!g->imageCleanup.strokes.empty() &&
                      g->imageCleanup.strokes.back().kind == tr::CleanupStrokeKind::SmartErase &&
