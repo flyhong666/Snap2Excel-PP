@@ -995,10 +995,21 @@ inline bool detectDiagonalWatermark(const cv::Mat& bgr) {
 inline cv::Mat maybeRemoveDiagonalWatermark(const cv::Mat& bgr, PreprocessInfo* info) {
   if (!detectDiagonalWatermark(bgr)) return bgr;
 
+  cv::Mat gray;
+  cv::cvtColor(bgr, gray, cv::COLOR_BGR2GRAY);
+  {
+    cv::Mat periodicOut = bgr.clone();
+    const cv::Mat guard = editor_detail::buildTextAndGridGuard(periodicOut, gray);
+    if (editor_detail::detectAndRemovePeriodicWatermark(periodicOut, cv::Mat(), gray, cv::Mat(),
+                                                        guard)) {
+      if (info) info->watermarkRemoved = true;
+      return periodicOut;
+    }
+  }
+
   const int h = bgr.rows, w = bgr.cols;
   const cv::Mat k15 = cv::getStructuringElement(cv::MORPH_ELLIPSE, cv::Size(15, 15));
-  cv::Mat gray, localBgGray;
-  cv::cvtColor(bgr, gray, cv::COLOR_BGR2GRAY);
+  cv::Mat localBgGray;
   // Use local median rather than MORPH_CLOSE for background estimation so a brighter
   // watermark (e.g. white 255) on a shaded cell (e.g. gray 237) cannot inflate localBgGray
   // and turn the shaded background around the watermark into bright halo artifacts.
