@@ -3253,6 +3253,9 @@ std::vector<TableResult> Recognizer::Impl::runImage(const cv::Mat& bgrIn,
     }
 
   }
+  if (dirs.enhance.mode != PreprocessMode::RawModel) {
+    mergePhantomSplitWiredRows(bgr, ocrBoxes, &result, effColorRules);
+  }
   // Model-guided low-confidence escalation: when the lightweight CTC recognizer itself
   // signals severe degradation (heavy blur, noise, or illegible handwriting) and a local
   // MinerU2.5-Pro VLM is already installed, escalate to the 1.2B VLM for stronger

@@ -1361,6 +1361,221 @@ inline bool reconstructWiredTableFromGridLines(
          tryTier(wired_detail::MaskTier::High);
 }
 
+// Merges adjacent neural rows in a wired table that were falsely split across a
+// single physical cell (e.g. a multi-line label inside a tall form row where no
+// horizontal rule separates the two visual lines). Purely geometric: only fires
+// when the neural grid has more rows than the table's physical horizontal-rule
+// bands, both adjacent rows share identical non-rowspanning column topology, all
+// of their OCR boxes lie inside the exact same physical band, and no partial
+// horizontal rule separates them in the image.
+inline bool mergePhantomSplitWiredRows(const cv::Mat& bgr, const std::vector<OcrBox>& ocrBoxes,
+                                       TableResult* res, bool colorRules = false) {
+  if (!res || bgr.empty() || bgr.type() != CV_8UC3 || ocrBoxes.empty()) return false;
+  if (res->tableCls != "wired_table") return false;
+  int R = (int)res->grid.size();
+  if (R < 2 || res->grid[0].empty()) return false;
+  const int C = (int)res->grid[0].size();
+  if ((int)res->spans.size() != R) return false;
+
+  const int h = bgr.rows, w = bgr.cols;
+  cv::Mat hMask, vMask;
+  wired_detail::extractGridLineMasksAdaptive(bgr, &hMask, &vMask, colorRules,
+                                             wired_detail::MaskTier::Standard, nullptr,
+                                             /*suppressDarkHalo=*/true);
+  std::vector<int> rowProj((size_t)h, 0), colProj((size_t)w, 0);
+  for (int y = 0; y < h; ++y) rowProj[(size_t)y] = cv::countNonZero(hMask.row(y));
+  for (int x = 0; x < w; ++x) colProj[(size_t)x] = cv::countNonZero(vMask.col(x));
+
+  int yFirst = -1, yLast = -1, xFirst = -1, xLast = -1;
+  for (int y = 0; y < h; ++y) {
+    if (rowProj[(size_t)y] >= w / 4) {
+      if (yFirst < 0) yFirst = y;
+      yLast = y;
+    }
+  }
+  for (int x = 0; x < w; ++x) {
+    if (colProj[(size_t)x] >= h / 4) {
+      if (xFirst < 0) xFirst = x;
+      xLast = x;
+    }
+  }
+  if (yFirst < 0 || xFirst < 0) return false;
+
+  const int effW = xLast - xFirst + 1;
+  const int rowThresh = std::max(3, (int)(effW * 0.30));
+  std::vector<char> rowKeep((size_t)h, 0);
+  for (int y = yFirst; y <= yLast; ++y) rowKeep[(size_t)y] = rowProj[(size_t)y] >= rowThresh;
+
+  std::vector<double> heights;
+  double ocrMinY = 1e18, ocrMaxY = -1e18;
+  for (const auto& b : ocrBoxes) {
+    if (b.text.empty()) continue;
+    heights.push_back(b.rect.y2 - b.rect.y1);
+    ocrMinY = std::min(ocrMinY, b.rect.y1);
+    ocrMaxY = std::max(ocrMaxY, b.rect.y2);
+  }
+  const double medH = wired_detail::medianOr(heights, 10.0);
+  const int effMinRowGap = std::max(6, std::clamp((int)std::lround(medH * 0.45), 6, 18));
+  std::vector<int> ys = wired_detail::clusterProjectionPeaks(rowProj, rowKeep, effMinRowGap);
+  if (ys.size() < 2) return false;
+
+  const double margin = std::max(10.0, medH * 0.5);
+  if (ys.front() > (int)(medH * 0.5) && ocrMinY < ys.front() - margin) ys.insert(ys.begin(), 0);
+  if (ys.back() < h - 1 && ocrMaxY > ys.back() + margin) ys.push_back(h - 1);
+  const int physRows = (int)ys.size() - 1;
+  if (physRows < 2 || R <= physRows) return false;
+
+  auto stripSpaces = [](const std::string& s) {
+    std::string out;
+    out.reserve(s.size());
+    for (unsigned char ch : s) {
+      if (ch > ' ') out.push_back((char)ch);
+    }
+    return out;
+  };
+
+  // Approximate vertical centre of each neural row to disambiguate repeated cell text.
+  std::vector<double> expectedCy((size_t)R, 0.0);
+  double totalPx = 0.0;
+  if ((int)res->rowPx.size() == R) {
+    for (double v : res->rowPx) totalPx += std::max(1.0, v);
+  }
+  const double spanY = std::max(1.0, (double)(ys.back() - ys.front()));
+  if (totalPx > 0.0) {
+    double acc = 0.0;
+    for (int r = 0; r < R; ++r) {
+      const double rh = std::max(1.0, res->rowPx[(size_t)r]);
+      expectedCy[(size_t)r] = ys.front() + ((acc + 0.5 * rh) / totalPx) * spanY;
+      acc += rh;
+    }
+  } else {
+    for (int r = 0; r < R; ++r) {
+      expectedCy[(size_t)r] = ys.front() + ((r + 0.5) / (double)R) * spanY;
+    }
+  }
+
+  std::vector<std::string> rowCompact((size_t)R);
+  for (int r = 0; r < R; ++r) {
+    for (int c = 0; c < C; ++c) rowCompact[(size_t)r] += stripSpaces(res->grid[(size_t)r][(size_t)c]);
+  }
+
+  std::vector<int> minBand((size_t)R, physRows), maxBand((size_t)R, -1);
+  std::vector<double> rowMinY((size_t)R, 1e18), rowMaxY((size_t)R, -1e18);
+  for (const auto& b : ocrBoxes) {
+    const std::string tok = stripSpaces(b.text);
+    if (tok.empty()) continue;
+    const double cy = 0.5 * (b.rect.y1 + b.rect.y2);
+    const int band = (int)(std::upper_bound(ys.begin(), ys.end(), (int)std::lround(cy)) - ys.begin()) - 1;
+    if (band < 0 || band >= physRows) continue;
+
+    int bestR = -1;
+    double bestDist = 1e18;
+    for (int r = 0; r < R; ++r) {
+      if (rowCompact[(size_t)r].empty()) continue;
+      if (rowCompact[(size_t)r].find(tok) == std::string::npos) continue;
+      const double d = std::fabs(cy - expectedCy[(size_t)r]);
+      if (d < bestDist) {
+        bestDist = d;
+        bestR = r;
+      }
+    }
+    if (bestR >= 0) {
+      minBand[(size_t)bestR] = std::min(minBand[(size_t)bestR], band);
+      maxBand[(size_t)bestR] = std::max(maxBand[(size_t)bestR], band);
+      rowMinY[(size_t)bestR] = std::min(rowMinY[(size_t)bestR], b.rect.y1);
+      rowMaxY[(size_t)bestR] = std::max(rowMaxY[(size_t)bestR], b.rect.y2);
+    }
+  }
+
+  auto joinCellText = [](const std::string& a, const std::string& b) -> std::string {
+    if (a.empty()) return b;
+    if (b.empty()) return a;
+    const bool aNonAscii = (unsigned char)a.back() >= 0x80;
+    const bool bNonAscii = (unsigned char)b.front() >= 0x80;
+    return (aNonAscii && bNonAscii) ? (a + b) : (a + " " + b);
+  };
+
+  bool mergedAny = false;
+  // Walk bottom-to-top so erasing row r+1 keeps earlier indices valid.
+  for (int r = R - 2; r >= 0 && R > physRows; --r) {
+    if (maxBand[(size_t)r] < 0 || maxBand[(size_t)(r + 1)] < 0) continue;
+    if (minBand[(size_t)r] != maxBand[(size_t)r]) continue;
+    if (minBand[(size_t)(r + 1)] != maxBand[(size_t)(r + 1)]) continue;
+    if (minBand[(size_t)r] != minBand[(size_t)(r + 1)]) continue;
+
+    // Require compatible single-row span topology (no cross-row rowspan).
+    bool spanOk = true;
+    for (int c = 0; c < C; ++c) {
+      const CellSpan& s0 = res->spans[(size_t)r][(size_t)c];
+      const CellSpan& s1 = res->spans[(size_t)(r + 1)][(size_t)c];
+      if (s0.rowspan > 1 || (s0.anchorRow >= 0 && s0.anchorRow != r) ||
+          s1.rowspan > 1 || (s1.anchorRow >= 0 && s1.anchorRow != r + 1) ||
+          s0.colspan != s1.colspan || s0.anchorCol != s1.anchorCol) {
+        spanOk = false;
+        break;
+      }
+    }
+    if (!spanOk) continue;
+
+    // Require no partial horizontal rule between row r and row r+1.
+    const int yLo = std::clamp((int)std::floor(rowMaxY[(size_t)r]) - 1, 0, h - 1);
+    const int yHi = std::clamp((int)std::ceil(rowMinY[(size_t)(r + 1)]) + 1, 0, h - 1);
+    bool hasPartialRule = false;
+    const int partialThresh = std::max(8, (int)(effW * 0.25));
+    for (int y = yLo; y <= yHi; ++y) {
+      if (rowProj[(size_t)y] >= partialThresh) {
+        hasPartialRule = true;
+        break;
+      }
+    }
+    if (hasPartialRule) continue;
+
+    // Merge row r+1 into row r.
+    for (int c = 0; c < C; ++c) {
+      if (res->spans[(size_t)r][(size_t)c].anchorRow >= 0 ||
+          res->spans[(size_t)r][(size_t)c].anchorCol >= 0) {
+        continue;
+      }
+      res->grid[(size_t)r][(size_t)c] =
+          joinCellText(res->grid[(size_t)r][(size_t)c], res->grid[(size_t)(r + 1)][(size_t)c]);
+    }
+    res->grid.erase(res->grid.begin() + (r + 1));
+    res->spans.erase(res->spans.begin() + (r + 1));
+    if ((int)res->rowPx.size() == R) {
+      res->rowPx[(size_t)r] += res->rowPx[(size_t)(r + 1)];
+      res->rowPx.erase(res->rowPx.begin() + (r + 1));
+    }
+    for (int rr = r + 1; rr < R - 1; ++rr) {
+      for (int c = 0; c < C; ++c) {
+        if (res->spans[(size_t)rr][(size_t)c].anchorRow > r) {
+          res->spans[(size_t)rr][(size_t)c].anchorRow -= 1;
+        }
+      }
+    }
+    rowMaxY[(size_t)r] = std::max(rowMaxY[(size_t)r], rowMaxY[(size_t)(r + 1)]);
+    --R;
+    mergedAny = true;
+  }
+
+  if (mergedAny) {
+    res->html = "<html><body><table>";
+    for (int r = 0; r < R; ++r) {
+      res->html += "<tr>";
+      for (int c = 0; c < C; ++c) {
+        const CellSpan& sp = res->spans[(size_t)r][(size_t)c];
+        if (sp.anchorRow >= 0 || sp.anchorCol >= 0) continue;
+        std::string attrs;
+        if (sp.colspan > 1) attrs += " colspan=\"" + std::to_string(sp.colspan) + "\"";
+        if (sp.rowspan > 1) attrs += " rowspan=\"" + std::to_string(sp.rowspan) + "\"";
+        res->html += "<td" + attrs + ">" + wired_detail::escapeHtml(res->grid[(size_t)r][(size_t)c]) + "</td>";
+      }
+      res->html += "</tr>";
+    }
+    res->html += "</table></body></html>";
+  }
+  return mergedAny;
+}
+
 
 // Rebuilds a wireless or three-line table (academic/financial reports without vertical
 // rules) from OCR box whitespace gutters and horizontal rules when SLANet_plus severely
