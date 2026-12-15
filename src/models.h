@@ -1178,7 +1178,7 @@ class StructModel {
       if (isTdToken(text)) {
         // bbox scaling, matching TableLabelDecode::_get_bbox_scales
         double hScale, wScale;
-        if (name_ == "SLANet") {
+        if (name_ == "SLANet" || name_.rfind("SLANeXt", 0) == 0) {
           hScale = w;
           wScale = h;
         } else {

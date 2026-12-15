@@ -30,10 +30,11 @@ def sha256_file(path: Path) -> str:
 
 
 def patch_slanet_loop_cond(onnx_path: Path) -> bool:
-    """Fix paddle2onnx 2.1.0 Loop.0 0D-vs-1D boolean condition shape mismatch in SLANet."""
+    """Fix paddle2onnx 2.1.0 Loop.0 0D-vs-1D boolean condition shape mismatch in SLANet/SLANeXt."""
     model = onnx.load(str(onnx_path))
     patched = False
-    for idx, node in enumerate(model.graph.node):
+    for idx in range(len(model.graph.node) - 1, -1, -1):
+        node = model.graph.node[idx]
         if node.op_type != "Loop" or len(node.input) < 2:
             continue
         cond_name = node.input[1]
@@ -87,7 +88,7 @@ def export_model(model_dir: Path, force: bool = False) -> Path:
         str(prog), str(params), opset_version=17, enable_optimize=False
     )
     out_path.write_bytes(onnx_bytes)
-    if "SLANet" in model_dir.name:
+    if "SLANet" in model_dir.name or "SLANeXt" in model_dir.name:
         patch_slanet_loop_cond(out_path)
     return out_path
 

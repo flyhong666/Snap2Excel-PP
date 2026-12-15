@@ -498,8 +498,9 @@ class Engine {
       //   - PP-OCR det (dynamic HxW): OpenVINO CPU FP32 (faster & runs parallel with GPU cell)
       //   - PP-OCR rec (dynamic width): ORT CPU multi-worker (avoids per-width GPU kernel
       //     recompilation stalls and preserves exact Golden character parity)
-      //   - SLANet (Loop-17) / table_cls (1.8ms): ORT CPU
-      const bool isSlaNet = onnxPath_.find(L"SLANet") != std::wstring::npos;
+      //   - SLANet / SLANeXt (Loop-17) / table_cls (1.8ms): ORT CPU
+      const bool isSlaNet = onnxPath_.find(L"SLANet") != std::wstring::npos ||
+                            onnxPath_.find(L"SLANeXt") != std::wstring::npos;
       const bool isCls = onnxPath_.find(L"table_cls") != std::wstring::npos;
       const bool isCell = onnxPath_.find(L"cell_det") != std::wstring::npos;
       const bool isDet = !isCell && (onnxPath_.find(L"_det\\") != std::wstring::npos ||
@@ -550,7 +551,8 @@ class Engine {
         } else if (ortDmlEpAvailable()) {
           // SLANet's Loop-17 autoregressive decoder triggers per-step CPU<->D3D12 syncs on
           // DirectML and is far faster on ORT CPU (~220 ms). Keep it on CPU under DirectML.
-          const bool isSlaNet = onnxPath_.find(L"SLANet") != std::wstring::npos;
+          const bool isSlaNet = onnxPath_.find(L"SLANet") != std::wstring::npos ||
+                                onnxPath_.find(L"SLANeXt") != std::wstring::npos;
           if (isSlaNet) {
             session_ = buildOrtSession(numThreads, false, false);
             usingGpu_ = false;
@@ -897,7 +899,8 @@ class Engine {
     ovParentRef_.reset();
     const int numThreads = opt_.threads > 0 ? opt_.threads : detectPhysicalCores();
     if (opt_.device == PaddleDevice::Gpu && ortDmlEpAvailable()) {
-      const bool isSlaNet = onnxPath_.find(L"SLANet") != std::wstring::npos;
+      const bool isSlaNet = onnxPath_.find(L"SLANet") != std::wstring::npos ||
+                            onnxPath_.find(L"SLANeXt") != std::wstring::npos;
       if (!isSlaNet) {
         try {
           session_ = buildOrtSession(numThreads, false, true);
