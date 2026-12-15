@@ -1540,60 +1540,38 @@ inline bool detectAndRemoveNonPeriodicWatermark(cv::Mat& img, const cv::Mat& gra
   const cv::Rect bounds = cv::boundingRect(accMask);
   if (bounds.width <= 0 || bounds.height <= 0) return false;
   const cv::Mat thinGridNp = buildThinGridLineGuard(gray, rowBg);
-  if (!thinGridNp.empty()) accMask.setTo(0, thinGridNp);
   const cv::Mat& bgRefSrc = (rawNoise >= 1) ? smooth : img;
   cv::Mat cleanBg = interpolateMaskedRowBg(rowBg, gray, accMask, bounds, 260);
   cv::max(cleanBg, rowBg(bounds), cleanBg);
 
+  // Estimate peak watermark attenuation on open-cell core pixels & solve 2-point alpha-over vs
+  // Multiply paint (cWm, aEst) BEFORE modifying img so every pixel (open paper, zebra cells,
+  // dark text, AA fringes, colored numbers, and thin borders) uses exact physical decompositing.
   float peakD[3] = {0.0f, 0.0f, 0.0f};
   std::vector<int> dCh[3];
-  if (hasLargeArchetype) {
-    for (int c = 0; c < 3; ++c) dCh[c].reserve(4096);
-    for (int ry = 0; ry < bounds.height; ++ry) {
-      const uchar* cp = accCore.ptr<uchar>(bounds.y + ry) + bounds.x;
-      const uchar* p = bgRefSrc.ptr<uchar>(bounds.y + ry) + bounds.x * 3;
-      const uchar* bp = cleanBg.ptr<uchar>(ry);
-      for (int rx = 0; rx < bounds.width; ++rx) {
-        if (cp[rx] == 0) continue;
-        for (int c = 0; c < 3; ++c) {
-          dCh[c].push_back(std::max(0, (int)bp[3 * rx + c] - (int)p[3 * rx + c]));
-        }
-      }
-    }
-    if (dCh[0].size() >= 48) {
-      const size_t i80 = (dCh[0].size() * 80) / 100;
-      for (int c = 0; c < 3; ++c) {
-        std::nth_element(dCh[c].begin(), dCh[c].begin() + (std::ptrdiff_t)i80, dCh[c].end());
-        peakD[c] = (float)dCh[c][i80];
-      }
-    }
-  }
-
-  cv::Mat softSub;
-  cv::GaussianBlur(accMask(bounds), softSub, cv::Size(3, 3), 0);
-  cv::max(softSub, accMask(bounds), softSub);
-  if (!guard.empty()) softSub.setTo(0, guard(bounds));
-
+  for (int c = 0; c < 3; ++c) dCh[c].reserve(4096);
   for (int ry = 0; ry < bounds.height; ++ry) {
-    uchar* p = img.ptr<uchar>(bounds.y + ry) + bounds.x * 3;
-    const uchar* smp = smooth.ptr<uchar>(bounds.y + ry) + bounds.x * 3;
-    const uchar* bgp = cleanBg.ptr<uchar>(ry);
-    const uchar* mp = softSub.ptr<uchar>(ry);
+    const uchar* cp = accCore.ptr<uchar>(bounds.y + ry) + bounds.x;
+    const uchar* p = bgRefSrc.ptr<uchar>(bounds.y + ry) + bounds.x * 3;
+    const uchar* bp = cleanBg.ptr<uchar>(ry);
     for (int rx = 0; rx < bounds.width; ++rx) {
-      const int m = mp[rx];
-      if (m == 0) continue;
-      const float alpha = (float)m * (1.0f / 255.0f);
+      if (cp[rx] == 0) continue;
       for (int c = 0; c < 3; ++c) {
-        const float orig = (float)p[3 * rx + c];
-        const float grain = (rawNoise >= 1) ? (orig - (float)smp[3 * rx + c]) : 0.0f;
-        const float target = std::clamp((float)bgp[3 * rx + c] + grain, 0.0f, 255.0f);
-        p[3 * rx + c] =
-            (uchar)std::clamp((int)std::lround(orig * (1.0f - alpha) + target * alpha), 0, 255);
+        dCh[c].push_back(std::max(0, (int)bp[3 * rx + c] - (int)p[3 * rx + c]));
       }
     }
   }
+  if (dCh[0].size() >= 32) {
+    const size_t i80 = (dCh[0].size() * 80) / 100;
+    for (int c = 0; c < 3; ++c) {
+      std::nth_element(dCh[c].begin(), dCh[c].begin() + (std::ptrdiff_t)i80, dCh[c].end());
+      peakD[c] = (float)dCh[c][i80];
+    }
+  }
 
-  if (hasLargeArchetype && std::max({peakD[0], peakD[1], peakD[2]}) >= 12.0f) {
+  float cWm[3] = {0.0f, 0.0f, 0.0f}, inkFloor[3] = {0.0f, 0.0f, 0.0f};
+  float maxDInk = 0.0f, aEst = 0.0f;
+  if (hasLargeArchetype && std::max({peakD[0], peakD[1], peakD[2]}) >= 10.0f) {
     const cv::Mat coreInkSub = buildCoreInkMask(gray(bounds));
     std::vector<uchar> darkIn[3], darkOut[3];
     for (int c = 0; c < 3; ++c) {
@@ -1608,33 +1586,133 @@ inline bool detectAndRemoveNonPeriodicWatermark(cv::Mat& img, const cv::Mat& gra
       const uchar* dp7 = dil7.ptr<uchar>(bounds.y + ry) + bounds.x;
       for (int rx = 0; rx < bounds.width; ++rx) {
         if (cip[rx] == 0) continue;
-        if (brp[rx] != 0 && gp[rx] < 108) {
+        if (brp[rx] != 0 && gp[rx] < 135) {
           for (int c = 0; c < 3; ++c) darkIn[c].push_back(ip[3 * rx + c]);
-        } else if (dp7[rx] == 0 && gp[rx] < 55) {
+        } else if (dp7[rx] == 0 && gp[rx] < 55 && darkOut[0].size() < 4096) {
           for (int c = 0; c < 3; ++c) darkOut[c].push_back(ip[3 * rx + c]);
         }
       }
     }
-    float cWm[3] = {0.0f, 0.0f, 0.0f}, inkFloor[3] = {0.0f, 0.0f, 0.0f};
-    float maxDInk = 0.0f, aEst = 0.0f;
     estimateWatermarkPaint2Pt(darkIn, darkOut, peakD, cWm, inkFloor, &maxDInk, &aEst);
-    if (aEst >= 0.04f && (cWm[0] > 1.0f || cWm[1] > 1.0f || cWm[2] > 1.0f)) {
-      const float maxDown = 1.25f * maxDInk;
-      for (int ry = 0; ry < bounds.height; ++ry) {
-        const uchar* brp = bridgedReach.ptr<uchar>(bounds.y + ry) + bounds.x;
-        const uchar* gp = gray.ptr<uchar>(bounds.y + ry) + bounds.x;
-        uchar* p = img.ptr<uchar>(bounds.y + ry) + bounds.x * 3;
-        for (int rx = 0; rx < bounds.width; ++rx) {
-          if (brp[rx] == 0 || gp[rx] >= 112) continue;
-          const float taper =
-              (gp[rx] <= 86) ? 1.0f : std::clamp((112.0f - (float)gp[rx]) / 26.0f, 0.0f, 1.0f);
-          for (int c = 0; c < 3; ++c) {
-            const float orig = (float)p[3 * rx + c];
-            if (orig >= cWm[c]) continue;
-            const float rawRest = (orig - aEst * cWm[c]) / std::max(0.28f, 1.0f - aEst);
-            const float capped = std::max({rawRest, inkFloor[c], orig - maxDown});
-            const float rest = orig - taper * (orig - std::min(orig, capped));
-            p[3 * rx + c] = (uchar)std::clamp((int)std::lround(rest), 0, 255);
+  }
+  const bool hasPaint = (aEst >= 0.04f && (cWm[0] > 1.0f || cWm[1] > 1.0f || cWm[2] > 1.0f));
+
+  // Protect dark/AA text strokes, colored content, and thin table gridlines from blind bg
+  // estimation; instead bridge the scalar opacity map alpha(x) across them and apply exact
+  // physical decompositing so text, AA edges, colored badges, and borders stay razor sharp.
+  cv::Mat contentSub = cv::Mat::zeros(bounds.height, bounds.width, CV_8U);
+  for (int ry = 0; ry < bounds.height; ++ry) {
+    const int y = bounds.y + ry;
+    const uchar* gp = gray.ptr<uchar>(y) + bounds.x;
+    const uchar* ip = bgRefSrc.ptr<uchar>(y) + bounds.x * 3;
+    const uchar* grdp = guard.empty() ? nullptr : (guard.ptr<uchar>(y) + bounds.x);
+    const uchar* tgp = thinGridNp.empty() ? nullptr : (thinGridNp.ptr<uchar>(y) + bounds.x);
+    uchar* cp = contentSub.ptr<uchar>(ry);
+    for (int rx = 0; rx < bounds.width; ++rx) {
+      if ((grdp && grdp[rx] != 0) || (tgp && tgp[rx] != 0) || gp[rx] < 132) {
+        cp[rx] = 255;
+        continue;
+      }
+      const int b = ip[3 * rx], g = ip[3 * rx + 1], r = ip[3 * rx + 2];
+      const int spread = std::max({b, g, r}) - std::min({b, g, r});
+      if (spread >= 32 && gp[rx] < 224) cp[rx] = 255;
+    }
+  }
+  cv::Mat contentDil3;
+  cv::dilate(contentSub, contentDil3, cv::getStructuringElement(cv::MORPH_RECT, cv::Size(3, 3)));
+
+  cv::Mat alphaMap = cv::Mat::zeros(bounds.height, bounds.width, CV_32F);
+  const float maxAllowedAlpha =
+      hasPaint ? std::clamp(aEst * 1.18f, 0.08f, 0.78f)
+               : std::clamp(std::max({peakD[0], peakD[1], peakD[2]}) / 200.0f * 1.25f, 0.08f, 0.78f);
+
+  for (int ry = 0; ry < bounds.height; ++ry) {
+    const int y = bounds.y + ry;
+    const uchar* mp = accMask.ptr<uchar>(y) + bounds.x;
+    const uchar* cdp = contentDil3.ptr<uchar>(ry);
+    const uchar* sp = bgRefSrc.ptr<uchar>(y) + bounds.x * 3;
+    const uchar* bp = cleanBg.ptr<uchar>(ry);
+    float* ap = alphaMap.ptr<float>(ry);
+    for (int rx = 0; rx < bounds.width; ++rx) {
+      if (mp[rx] == 0 || cdp[rx] != 0) continue;
+      const float db = std::max(0.0f, (float)bp[3 * rx] - (float)sp[3 * rx]);
+      const float dg = std::max(0.0f, (float)bp[3 * rx + 1] - (float)sp[3 * rx + 1]);
+      const float dr = std::max(0.0f, (float)bp[3 * rx + 2] - (float)sp[3 * rx + 2]);
+      const float dPar = db * uVec[0] + dg * uVec[1] + dr * uVec[2];
+      if (dPar <= 0.5f) continue;
+      float denomLoc = 0.0f;
+      for (int c = 0; c < 3; ++c) {
+        const float dc = hasPaint ? std::max(0.0f, (float)bp[3 * rx + c] - cWm[c])
+                                  : (float)bp[3 * rx + c];
+        denomLoc += dc * uVec[c];
+      }
+      ap[rx] = std::clamp(dPar / std::max(30.0f, denomLoc), 0.0f, maxAllowedAlpha);
+    }
+  }
+
+  // Smoothly bridge alphaMap across narrow text/AA/colored-ink/border cutouts inside bridgedReach.
+  cv::Mat alphaClosed;
+  cv::morphologyEx(alphaMap, alphaClosed, cv::MORPH_CLOSE,
+                   cv::getStructuringElement(cv::MORPH_ELLIPSE, cv::Size(9, 9)));
+  for (int ry = 0; ry < bounds.height; ++ry) {
+    const int y = bounds.y + ry;
+    const uchar* brp = bridgedReach.ptr<uchar>(y) + bounds.x;
+    const uchar* cdp = contentDil3.ptr<uchar>(ry);
+    const uchar* scp = hasScope ? (scopeMask.ptr<uchar>(y) + bounds.x) : nullptr;
+    float* ap = alphaMap.ptr<float>(ry);
+    const float* acp = alphaClosed.ptr<float>(ry);
+    for (int rx = 0; rx < bounds.width; ++rx) {
+      if (scp && scp[rx] == 0) {
+        ap[rx] = 0.0f;
+        continue;
+      }
+      if (cdp[rx] != 0 && brp[rx] != 0 && acp[rx] > ap[rx]) {
+        ap[rx] = acp[rx];
+      }
+    }
+  }
+
+  // Apply exact physical decompositing across the entire watermark footprint.
+  for (int ry = 0; ry < bounds.height; ++ry) {
+    const int y = bounds.y + ry;
+    uchar* p = img.ptr<uchar>(y) + bounds.x * 3;
+    const uchar* smp = smooth.ptr<uchar>(y) + bounds.x * 3;
+    const uchar* bgp = cleanBg.ptr<uchar>(ry);
+    const uchar* gp = gray.ptr<uchar>(y) + bounds.x;
+    const uchar* cdp = contentDil3.ptr<uchar>(ry);
+    const float* ap = alphaMap.ptr<float>(ry);
+    for (int rx = 0; rx < bounds.width; ++rx) {
+      const float a = ap[rx];
+      if (a <= 1e-3f) continue;
+      const float invOneMinusA = 1.0f / std::max(0.22f, 1.0f - a);
+      const bool onOpenBg = (cdp[rx] == 0);
+      for (int c = 0; c < 3; ++c) {
+        const float orig = (float)p[3 * rx + c];
+        const float grain = (rawNoise >= 1) ? (orig - (float)smp[3 * rx + c]) : 0.0f;
+        const float bgC = (float)bgp[3 * rx + c];
+        if (onOpenBg) {
+          const float rawRest =
+              hasPaint ? (((float)smp[3 * rx + c] - a * cWm[c]) * invOneMinusA)
+                       : ((float)smp[3 * rx + c] * invOneMinusA);
+          const float target = std::clamp(rawRest + grain, orig, std::max(orig, bgC + grain));
+          p[3 * rx + c] = (uchar)std::clamp((int)std::lround(target), 0, 255);
+        } else if (hasPaint) {
+          const float rawRest = (orig - a * cWm[c]) * invOneMinusA;
+          if (orig < cWm[c]) {
+            const float floorC = (gp[rx] < 112) ? inkFloor[c] : 0.0f;
+            const float maxDown =
+                (gp[rx] < 112 && maxDInk > 0.0f) ? (1.35f * maxDInk) : 90.0f;
+            const float capped = std::max({rawRest, floorC, orig - maxDown});
+            p[3 * rx + c] = (uchar)std::clamp((int)std::lround(std::min(orig, capped)), 0, 255);
+          } else {
+            const float capHi = (orig <= bgC + 2.0f) ? std::max(orig, bgC + grain) : 255.0f;
+            p[3 * rx + c] = (uchar)std::clamp((int)std::lround(std::clamp(rawRest, orig, capHi)), 0, 255);
+          }
+        } else {
+          if (gp[rx] >= 75) {
+            const float rawRest = orig * invOneMinusA;
+            const float capHi = (orig <= bgC + 2.0f) ? std::max(orig, bgC + grain) : 255.0f;
+            p[3 * rx + c] = (uchar)std::clamp((int)std::lround(std::clamp(rawRest, orig, capHi)), 0, 255);
           }
         }
       }
@@ -2266,8 +2344,14 @@ inline bool detectAndRemovePeriodicWatermark(cv::Mat& img, const cv::Mat& /*bg*/
               }
 
               int domAbsA = 0;
-              for (int c = 1; c < 3; ++c) {
+              bool strongChA[3] = {false, false, false};
+              float strongDenomSumA = 0.0f;
+              for (int c = 0; c < 3; ++c) {
                 if ((255.0f - cWmGlobal[c]) > (255.0f - cWmGlobal[domAbsA])) domAbsA = c;
+                if (255.0f - cWmGlobal[c] >= 50.0f) {
+                  strongChA[c] = true;
+                  strongDenomSumA += (255.0f - cWmGlobal[c]);
+                }
               }
               const bool hasPaintA =
                   (cWmGlobal[0] > 1.0f || cWmGlobal[1] > 1.0f || cWmGlobal[2] > 1.0f);
@@ -2291,36 +2375,86 @@ inline bool detectAndRemovePeriodicWatermark(cv::Mat& img, const cv::Mat& /*bg*/
                 const uchar* bp = localBg.ptr<uchar>(y);
                 for (int x = 0; x < w; ++x) {
                   if (dp7A[x] == 0) continue;
-                  if (grdpA && grdpA[x] != 0 && gpRow[x] >= 95) continue;
+                  const int bgLum =
+                      ((int)bp[3 * x] + (int)bp[3 * x + 1] * 2 + (int)bp[3 * x + 2]) >> 2;
+                  const bool isDarkCellBg =
+                      (bgLum < 115 &&
+                       std::max({(int)bp[3 * x], (int)bp[3 * x + 1], (int)bp[3 * x + 2]}) < 135);
+                  if (!isDarkCellBg && grdpA && grdpA[x] != 0 && gpRow[x] >= 95) continue;
                   const int xl = std::max(0, x - 1), xr = std::min(w - 1, x + 1);
-                  const bool nearDark3 =
+                  bool nearContent3 =
                       (gpRow[x] < 122 || gpRow[xl] < 122 || gpRow[xr] < 122 ||
                        gpPrev[x] < 122 || gpPrev[xl] < 122 || gpPrev[xr] < 122 ||
                        gpNext[x] < 122 || gpNext[xl] < 122 || gpNext[xr] < 122);
+                  if (!nearContent3 && gpRow[x] < 185) {
+                    const int ob = spOrig[3 * x], og = spOrig[3 * x + 1], orr = spOrig[3 * x + 2];
+                    if (std::max({ob, og, orr}) - std::min({ob, og, orr}) >= 36) {
+                      const float dv0 = (float)bp[3 * x] - (float)ob;
+                      const float dv1 = (float)bp[3 * x + 1] - (float)og;
+                      const float dv2 = (float)bp[3 * x + 2] - (float)orr;
+                      if (std::max({std::fabs(dv0), std::fabs(dv1), std::fabs(dv2)}) >= 24.0f) {
+                        const float dParC = dv0 * uVecA[0] + dv1 * uVecA[1] + dv2 * uVecA[2];
+                        const float dPerpSqC =
+                            std::max(0.0f, dv0 * dv0 + dv1 * dv1 + dv2 * dv2 - dParC * dParC);
+                        const float perpThr = std::max(14.0f, 0.38f * std::max(0.0f, dParC));
+                        if (dParC <= 0.0f || dPerpSqC > perpThr * perpThr) nearContent3 = true;
+                      }
+                    }
+                  }
 
                   const uchar tb = tp[3 * x], tg = tp[3 * x + 1], tr = tp[3 * x + 2];
                   if ((tb | tg | tr) != 0) {
                     const uchar tArr[3] = {tb, tg, tr};
-                    const float alphaDom = std::clamp((float)tArr[domAbsA] / domDenomA, 0.0f, 0.78f);
-                    const float taper = (gpRow[x] <= 86) ? 1.0f : std::clamp((114.0f - (float)gpRow[x]) / 28.0f, 0.0f, 1.0f);
+                    float alphaScalar = std::clamp((float)tArr[domAbsA] / domDenomA, 0.0f, 0.78f);
+                    if (hasPaintA && strongDenomSumA >= 50.0f) {
+                      float num = 0.0f;
+                      for (int c = 0; c < 3; ++c) {
+                        if (strongChA[c]) num += (float)tArr[c];
+                      }
+                      alphaScalar = std::clamp(num / strongDenomSumA, 0.0f, 0.78f);
+                    }
                     for (int c = 0; c < 3; ++c) {
                       if (!hasPaintA && tArr[c] == 0) continue;
                       const float orig = (float)spOrig[3 * x + c], bgC = (float)bp[3 * x + c];
                       const float denomC = std::max(30.0f, 255.0f - cWmGlobal[c]);
-                      const float alpha = (hasPaintA && denomC < 45.0f) ? alphaDom : std::clamp((float)tArr[c] / denomC, 0.0f, 0.78f);
+                      const float alpha =
+                          (hasPaintA && (isDarkCellBg || denomC < 45.0f))
+                              ? alphaScalar
+                              : std::clamp((float)tArr[c] / denomC, 0.0f, 0.78f);
                       if (alpha <= 1e-4f) continue;
-                      const float cWmEff = cWmGlobal[c] * (bgC * (1.0f / 255.0f));
-                      const float rawRest = (orig - alpha * cWmEff) / std::max(0.22f, 1.0f - alpha);
-                      if (gpRow[x] < 114 && hasPaintA && orig < cWmEff) {
-                        const float maxDown = 1.25f * maxDInkGlobal * (alpha / std::max(0.05f, alphaPkGlobal));
-                        const float capped = std::max({rawRest, inkFloorGlobal[c], orig - maxDown});
-                        p[3 * x + c] = (uchar)std::clamp((int)std::lround(orig - taper * (orig - std::min(orig, capped))), 0, 255);
+                      const float cWmEff =
+                          isDarkCellBg ? cWmGlobal[c] : (cWmGlobal[c] * (bgC * (1.0f / 255.0f)));
+                      const float rawRest =
+                          (orig - alpha * cWmEff) / std::max(0.22f, 1.0f - alpha);
+                      if (hasPaintA && orig < cWmEff) {
+                        const float downTaper =
+                            isDarkCellBg
+                                ? 1.0f
+                                : ((gpRow[x] <= 86)
+                                       ? 1.0f
+                                       : std::clamp((114.0f - (float)gpRow[x]) / 28.0f, 0.0f, 1.0f));
+                        if (downTaper > 0.0f) {
+                          const float floorC = isDarkCellBg ? 0.0f : inkFloorGlobal[c];
+                          const float maxDown =
+                              isDarkCellBg
+                                  ? 140.0f
+                                  : (1.25f * maxDInkGlobal * (alpha / std::max(0.05f, alphaPkGlobal)));
+                          const float capped = std::max({rawRest, floorC, orig - maxDown});
+                          p[3 * x + c] = (uchar)std::clamp(
+                              (int)std::lround(orig - downTaper * (orig - std::min(orig, capped))),
+                              0, 255);
+                        }
                       } else if (rawRest > orig) {
-                        p[3 * x + c] = (uchar)std::clamp((int)std::lround(std::min(rawRest, std::max(orig, bgC + (float)noiseBias))), 0, 255);
+                        const float capHi = (isDarkCellBg && orig > bgC + 25.0f)
+                                                ? 255.0f
+                                                : std::max(orig, bgC + (float)noiseBias);
+                        p[3 * x + c] =
+                            (uchar)std::clamp((int)std::lround(std::min(rawRest, capHi)), 0, 255);
                       }
                     }
                   }
-                  if (!nearDark3 && !(grdpA && grdpA[x] != 0) && (thinGridA.empty() || thinGridA.ptr<uchar>(y - ySeam)[x] == 0)) {
+                  if (!nearContent3 && !(grdpA && grdpA[x] != 0) &&
+                      (thinGridA.empty() || thinGridA.ptr<uchar>(y - ySeam)[x] == 0)) {
                     float postSmp[3] = {(float)smpRow[3 * x] + ((float)p[3 * x] - (float)spOrig[3 * x]),
                                         (float)smpRow[3 * x + 1] + ((float)p[3 * x + 1] - (float)spOrig[3 * x + 1]),
                                         (float)smpRow[3 * x + 2] + ((float)p[3 * x + 2] - (float)spOrig[3 * x + 2])};
@@ -2394,7 +2528,6 @@ inline bool detectAndRemovePeriodicWatermark(cv::Mat& img, const cv::Mat& /*bg*/
     const float smax2 = peaks2.front().wScore;
     if (passIdx > 0 && smax2 < 0.165f) break;
     if (rawNoise >= 1 && smax2 < (userExplicit ? 0.095f : 0.14f)) break;
-
     std::vector<AcPeak> cleanPks;
     cleanPks.reserve(peaks2.size());
     for (const auto& p : peaks2) {
@@ -3212,9 +3345,41 @@ inline bool detectAndRemovePeriodicWatermark(cv::Mat& img, const cv::Mat& /*bg*/
       cv::Mat darkCellBg, whiteTextGuard;
       bool hasDarkHeaderWm = false;
       float whiteOnDarkScale = 0.0f;
+      const bool hasPaint2 = (cWm2[0] > 1.0f || cWm2[1] > 1.0f || cWm2[2] > 1.0f);
       if (!didStrip) {
-        cv::morphologyEx(s2Smooth(cv::Rect(0, 0, w, applyH)), darkCellBg, cv::MORPH_OPEN,
-                         cv::getStructuringElement(cv::MORPH_RECT, cv::Size(55, 1)));
+        // Estimate true per-row cell background via 1D horizontal sliding-window median
+        // (~96px span): on white cells with dense text or heavy watermarks, the median stays
+        // bright (>200), whereas genuine dark table headers/cells stay accurately dark (<125).
+        const int mStepX = 4;
+        const int mSw = std::max(4, (w + mStepX - 1) / mStepX);
+        const int mHalfW = std::clamp(48 / mStepX, 6, 16);
+        cv::Mat smallDarkBg(applyH, mSw, CV_8UC3);
+        uchar mbB[36], mbG[36], mbR[36];
+        for (int y = 0; y < applyH; ++y) {
+          const uchar* sp = s2Smooth.ptr<uchar>(y);
+          uchar* dp = smallDarkBg.ptr<uchar>(y);
+          for (int sx = 0; sx < mSw; ++sx) {
+            const int x0 = std::max(0, sx - mHalfW);
+            const int x1 = std::min(mSw - 1, sx + mHalfW);
+            int cnt = 0;
+            for (int k = x0; k <= x1 && cnt < 36; ++k) {
+              const int x = std::min(w - 1, k * mStepX);
+              mbB[cnt] = sp[3 * x];
+              mbG[cnt] = sp[3 * x + 1];
+              mbR[cnt] = sp[3 * x + 2];
+              ++cnt;
+            }
+            const int mid = cnt / 2;
+            std::nth_element(mbB, mbB + mid, mbB + cnt);
+            std::nth_element(mbG, mbG + mid, mbG + cnt);
+            std::nth_element(mbR, mbR + mid, mbR + cnt);
+            dp[3 * sx] = mbB[mid];
+            dp[3 * sx + 1] = mbG[mid];
+            dp[3 * sx + 2] = mbR[mid];
+          }
+        }
+        cv::resize(smallDarkBg, darkCellBg, cv::Size(w, applyH), 0, 0, cv::INTER_LINEAR);
+
         whiteTextGuard = cv::Mat::zeros(applyH, w, CV_8U);
         int darkCellPx = 0;
         for (int y = 0; y < applyH; ++y) {
@@ -3222,16 +3387,18 @@ inline bool detectAndRemovePeriodicWatermark(cv::Mat& img, const cv::Mat& /*bg*/
           const uchar* dbp = darkCellBg.ptr<uchar>(y);
           uchar* wtp = whiteTextGuard.ptr<uchar>(y);
           for (int x = 0; x < w; ++x) {
-            if (gp[x] >= 212) wtp[x] = 255;
+            if (gp[x] >= 205) wtp[x] = 255;
             const int dLum = ((int)dbp[3 * x] + (int)dbp[3 * x + 1] * 2 + (int)dbp[3 * x + 2]) >> 2;
             if (dLum < 125) ++darkCellPx;
           }
         }
-        if (darkCellPx >= 400) {
+        if (darkCellPx >= 600) {
           cv::dilate(whiteTextGuard, whiteTextGuard,
                      cv::getStructuringElement(cv::MORPH_RECT, cv::Size(3, 3)));
           std::vector<float> wAlphas;
           wAlphas.reserve(1024);
+          int darkCoreTot = 0;
+          int darkCoreAllUp = 0;
           for (int y = 0; y < applyH; ++y) {
             const double dyc = (double)y - yc;
             double a = inv00 * (0.0 - xc) + inv01 * dyc;
@@ -3251,16 +3418,31 @@ inline bool detectAndRemovePeriodicWatermark(cv::Mat& img, const cv::Mat& /*bg*/
               if ((unsigned)ux >= (unsigned)tw || (unsigned)uy >= (unsigned)th) continue;
               const uchar mc = maxTmpl255.at<uchar>(uy, ux);
               if (mc < (uchar)(peakMaxD255 * 0.5f)) continue;
-              const int sLum = ((int)sp[3 * x] + (int)sp[3 * x + 1] * 2 + (int)sp[3 * x + 2]) >> 2;
-              if (sLum > dLum + 4) {
-                const float wNorm = (float)mc / peakMaxD255;
+              ++darkCoreTot;
+              // Adaptive white-on-dark polarity (e.g. white watermark on dark header) MUST
+              // brighten ALL 3 channels above BOTH darkCellBg AND what normal cWm2 would predict.
+              const float wNorm = (float)mc / peakMaxD255;
+              const float aPred = hasPaint2 ? std::clamp(alphaPk2 * wNorm, 0.0f, 0.78f) : 0.0f;
+              bool allUp = true;
+              for (int c = 0; c < 3; ++c) {
+                const float darkC = (float)dbp[3 * x + c];
+                const float predC = hasPaint2 ? ((1.0f - aPred) * darkC + aPred * cWm2[c]) : darkC;
+                if ((float)sp[3 * x + c] <= std::max(darkC + 4.0f, predC + 6.0f)) {
+                  allUp = false;
+                  break;
+                }
+              }
+              if (allUp) {
+                ++darkCoreAllUp;
+                const int sLum = ((int)sp[3 * x] + (int)sp[3 * x + 1] * 2 + (int)sp[3 * x + 2]) >> 2;
                 const float aObs =
                     (float)(sLum - dLum) / (std::max(30.0f, 255.0f - (float)dLum) * wNorm);
                 wAlphas.push_back(std::clamp(aObs, 0.0f, 0.85f));
               }
             }
           }
-          if (wAlphas.size() >= 24) {
+          if (wAlphas.size() >= 24 && darkCoreTot >= 40 &&
+              (double)darkCoreAllUp / (double)darkCoreTot >= 0.45) {
             const size_t i60 = (wAlphas.size() * 60) / 100;
             std::nth_element(wAlphas.begin(), wAlphas.begin() + (std::ptrdiff_t)i60, wAlphas.end());
             if (wAlphas[i60] >= 0.05f) {
@@ -3271,12 +3453,59 @@ inline bool detectAndRemovePeriodicWatermark(cv::Mat& img, const cv::Mat& /*bg*/
         }
       }
 
+      // Build a tight content-proximity guard for the post-inversion residual polish step so
+      // subpixel fringe polish ONLY touches flat open paper and never bleaches dark text,
+      // AA edges, colored numbers, or status badges.
+      cv::Mat nearContent3 = cv::Mat::zeros(applyH, w, CV_8U);
+      for (int y = 0; y < applyH; ++y) {
+        const uchar* gp = s2Gray.ptr<uchar>(y);
+        uchar* ncp = nearContent3.ptr<uchar>(y);
+        for (int x = 0; x < w; ++x) {
+          if (gp[x] < 122) ncp[x] = 255;
+        }
+      }
+      cv::dilate(nearContent3, nearContent3,
+                 cv::getStructuringElement(cv::MORPH_RECT, cv::Size(3, 3)));
+      if (!isGradientHue) {
+        for (int y = 0; y < applyH; ++y) {
+          const uchar* gp = s2Gray.ptr<uchar>(y);
+          const uchar* sp = s2Bgr.ptr<uchar>(y);
+          const uchar* bp = cleanRowBg.ptr<uchar>(y);
+          uchar* ncp = nearContent3.ptr<uchar>(y);
+          for (int x = 0; x < w; ++x) {
+            if (ncp[x] != 0 || gp[x] >= 185) continue;
+            const int b = sp[3 * x], g = sp[3 * x + 1], r = sp[3 * x + 2];
+            if (std::max({b, g, r}) - std::min({b, g, r}) >= 72) {
+              const float dv0 = (float)bp[3 * x] - (float)b;
+              const float dv1 = (float)bp[3 * x + 1] - (float)g;
+              const float dv2 = (float)bp[3 * x + 2] - (float)r;
+              const float bgDiff = std::max({std::fabs(dv0), std::fabs(dv1), std::fabs(dv2)});
+              if (bgDiff >= 24.0f) {
+                const float dPar = dv0 * uGlobal2[0] + dv1 * uGlobal2[1] + dv2 * uGlobal2[2];
+                const float dPerpSq =
+                    std::max(0.0f, dv0 * dv0 + dv1 * dv1 + dv2 * dv2 - dPar * dPar);
+                const float perpThr = std::max(14.0f, 0.38f * std::max(0.0f, dPar));
+                if (dPar <= 0.0f || dPerpSq > perpThr * perpThr) ncp[x] = 255;
+              }
+            }
+          }
+        }
+      }
+
       int domAbs2 = 0;
       for (int c = 1; c < 3; ++c) {
         if ((255.0f - cWm2[c]) > (255.0f - cWm2[domAbs2])) domAbs2 = c;
       }
-      const bool hasPaint2 = (cWm2[0] > 1.0f || cWm2[1] > 1.0f || cWm2[2] > 1.0f);
       const float domDenom2 = std::max(30.0f, 255.0f - cWm2[domAbs2]);
+      float strongDenomSum2 = 0.0f;
+      bool strongCh2[3] = {false, false, false};
+      for (int c = 0; c < 3; ++c) {
+        const float d = 255.0f - cWm2[c];
+        if (d >= 50.0f) {
+          strongCh2[c] = true;
+          strongDenomSum2 += d;
+        }
+      }
 
       auto sampleBilinearTmpl = [&](double uxf, double uyf, float outT[3], float* outM) {
         const double cx = std::clamp(uxf, 0.0, (double)(tw - 1));
@@ -3305,6 +3534,71 @@ inline bool detectAndRemovePeriodicWatermark(cv::Mat& img, const cv::Mat& /*bg*/
         }
       };
 
+      // Local open-background watermark support gate: prevents applying periodic templates at
+      // phantom/absent lattice sites (e.g. cropped margins, half-period sub-lattices, or drifted
+      // tiles on scans/photos) while preserving full coverage over text, badges, and dark headers.
+      // Dilating open-bg observed darkening by 5x5 tolerates 1-2px lattice drift on thin strokes
+      // without letting dark text pixels create false support.
+      cv::Mat obsOpenD = cv::Mat::zeros(applyH, w, CV_8U);
+      for (int y = 0; y < applyH; ++y) {
+        const uchar* smp = sampleSrc.ptr<uchar>(y);
+        const uchar* bp = cleanRowBg.ptr<uchar>(y);
+        const uchar* sgp = s2Gray.ptr<uchar>(y);
+        const uchar* grdp = (y < guard.rows) ? guard.ptr<uchar>(y) : nullptr;
+        uchar* op = obsOpenD.ptr<uchar>(y);
+        for (int x = 0; x < w; ++x) {
+          if (sgp[x] < 120 || (grdp && grdp[x] != 0)) continue;
+          const int bgLum =
+              ((int)bp[3 * x] + (int)bp[3 * x + 1] * 2 + (int)bp[3 * x + 2]) >> 2;
+          if (bgLum < 160) continue;
+          const int d = std::max({std::max(0, (int)bp[3 * x] - (int)smp[3 * x]),
+                                  std::max(0, (int)bp[3 * x + 1] - (int)smp[3 * x + 1]),
+                                  std::max(0, (int)bp[3 * x + 2] - (int)smp[3 * x + 2])});
+          op[x] = (uchar)std::min(255, d);
+        }
+      }
+      cv::Mat obsOpenMax;
+      cv::dilate(obsOpenD, obsOpenMax,
+                 cv::getStructuringElement(cv::MORPH_RECT, cv::Size(7, 7)));
+
+      cv::Mat wmSupportMap = cv::Mat::zeros(applyH, w, CV_32F);
+      cv::Mat wmTestMap = cv::Mat::zeros(applyH, w, CV_32F);
+      const float minTestExp = std::max(26.0f, (float)noiseBias * 1.5f + 2.0f);
+      for (int y = 0; y < applyH; ++y) {
+        const double dyc = (double)y - yc;
+        double a = inv00 * (0.0 - xc) + inv01 * dyc;
+        double b = inv10 * (0.0 - xc) + inv11 * dyc;
+        const uchar* bp = cleanRowBg.ptr<uchar>(y);
+        const uchar* sgp = s2Gray.ptr<uchar>(y);
+        const uchar* grdp = (y < guard.rows) ? guard.ptr<uchar>(y) : nullptr;
+        const uchar* omp = obsOpenMax.ptr<uchar>(y);
+        float* supP = wmSupportMap.ptr<float>(y);
+        float* tstP = wmTestMap.ptr<float>(y);
+        for (int x = 0; x < w; ++x, a += inv00, b += inv10) {
+          if (sgp[x] < 120 || (grdp && grdp[x] != 0)) continue;
+          const int bgLum =
+              ((int)bp[3 * x] + (int)bp[3 * x + 1] * 2 + (int)bp[3 * x + 2]) >> 2;
+          if (bgLum < 160) continue;
+          const double n1 = std::floor(a + 0.5);
+          const double n2 = std::floor(b + 0.5);
+          const int ux = (int)std::lround(((double)x - xc) - n1 * v1x - n2 * v2x) - minFx;
+          const int uy = (int)std::lround(dyc - n1 * v1y - n2 * v2y) - minFy;
+          if ((unsigned)ux >= (unsigned)tw || (unsigned)uy >= (unsigned)th) continue;
+          if (core2d.at<uchar>(uy, ux) == 0) continue;
+          const float expD = (float)maxTmpl255.at<uchar>(uy, ux) * ((float)bgLum / 255.0f);
+          if (expD < minTestExp) continue;
+          tstP[x] = 1.0f;
+          if ((float)omp[x] >= std::max(2.0f, 0.22f * expD - (float)noiseBias)) {
+            supP[x] = 1.0f;
+          }
+        }
+      }
+      cv::Mat supSum, tstSum;
+      cv::boxFilter(wmSupportMap, supSum, CV_32F, cv::Size(81, 81), cv::Point(-1, -1), false,
+                    cv::BORDER_CONSTANT);
+      cv::boxFilter(wmTestMap, tstSum, CV_32F, cv::Size(81, 81), cv::Point(-1, -1), false,
+                    cv::BORDER_CONSTANT);
+
       for (int y = 0; y < applyH; ++y) {
         const double dyc = (double)y - yc;
         const bool inOverlap = didStrip && (y >= ySeam);
@@ -3315,11 +3609,13 @@ inline bool detectAndRemovePeriodicWatermark(cv::Mat& img, const cv::Mat& /*bg*/
         const uchar* smp = sampleSrc.ptr<uchar>(y);
         const uchar* sgp = s2Gray.ptr<uchar>(y);
         const uchar* bp = cleanRowBg.ptr<uchar>(y);
-        const uchar* dgp = nearDarkInk3.ptr<uchar>(y);
+        const uchar* dgp = nearContent3.ptr<uchar>(y);
         const uchar* grdp = (y < guard.rows) ? guard.ptr<uchar>(y) : nullptr;
         const cv::Vec3f* grp = isGradientHue ? gradRatioField.ptr<cv::Vec3f>(y) : nullptr;
         const uchar* dbp = hasDarkHeaderWm ? darkCellBg.ptr<uchar>(y) : nullptr;
         const uchar* wtp = hasDarkHeaderWm ? whiteTextGuard.ptr<uchar>(y) : nullptr;
+        const float* supSumP = supSum.ptr<float>(y);
+        const float* tstSumP = tstSum.ptr<float>(y);
 
         for (int x = 0; x < w; ++x, a += inv00, b += inv10) {
           if (inOverlap &&
@@ -3327,7 +3623,6 @@ inline bool detectAndRemovePeriodicWatermark(cv::Mat& img, const cv::Mat& /*bg*/
                p[3 * x + 2] != sp[3 * x + 2])) {
             continue;
           }
-          if (grdp && grdp[x] != 0 && sgp[x] >= 95) continue;
           const double n1 = std::floor(a + 0.5);
           const double n2 = std::floor(b + 0.5);
           const double uxF = (((double)x - xc) - n1 * v1x - n2 * v2x) - (double)minFx;
@@ -3335,7 +3630,7 @@ inline bool detectAndRemovePeriodicWatermark(cv::Mat& img, const cv::Mat& /*bg*/
           const int ux = (int)std::lround(uxF);
           const int uy = (int)std::lround(uyF);
           if ((unsigned)ux >= (unsigned)tw || (unsigned)uy >= (unsigned)th) continue;
-
+          if (tstSumP[x] >= 48.0f && supSumP[x] < 0.03f * tstSumP[x]) continue;
           if (hasDarkHeaderWm && wtp[x] == 0) {
             const int dLum =
                 ((int)dbp[3 * x] + (int)dbp[3 * x + 1] * 2 + (int)dbp[3 * x + 2]) >> 2;
@@ -3372,26 +3667,65 @@ inline bool detectAndRemovePeriodicWatermark(cv::Mat& img, const cv::Mat& /*bg*/
           }
           if (inRing5 && (tBil[0] > 0.25f || tBil[1] > 0.25f || tBil[2] > 0.25f)) {
             const float scStr = std::clamp(strengthScale, 0.55f, 1.60f);
-            const float alphaDom = std::clamp((tBil[domAbs2] * scStr) / domDenom2, 0.0f, 0.78f);
-            const float taper = (sgp[x] <= 86) ? 1.0f : std::clamp((114.0f - (float)sgp[x]) / 28.0f, 0.0f, 1.0f);
+            const int bgLum = (bp[3 * x] + 2 * bp[3 * x + 1] + bp[3 * x + 2]) >> 2;
+            const bool isDarkCellBg =
+                (bgLum < 115 &&
+                 std::max({(int)bp[3 * x], (int)bp[3 * x + 1], (int)bp[3 * x + 2]}) < 135);
+            if (!isDarkCellBg && grdp && grdp[x] != 0 && sgp[x] >= 95) continue;
+            float aNum = 0.0f, aDen = 0.0f;
+            for (int cc = 0; cc < 3; ++cc) {
+              const float dcc = 255.0f - cWm2[cc];
+              if (dcc >= 50.0f && tBil[cc] > 0.25f) {
+                aNum += tBil[cc] * scStr;
+                aDen += dcc;
+              }
+            }
+            const float alphaScalar =
+                (aDen >= 50.0f) ? std::clamp(aNum / aDen, 0.0f, 0.78f)
+                                : std::clamp((tBil[domAbs2] * scStr) / domDenom2, 0.0f, 0.78f);
             for (int c = 0; c < 3; ++c) {
               if (!hasPaint2 && tBil[c] <= 0.25f) continue;
               const float orig = (float)sp[3 * x + c], bgC = (float)bp[3 * x + c];
               const float denomC = std::max(30.0f, 255.0f - cWm2[c]);
-              const float alpha = (hasPaint2 && denomC < 45.0f) ? alphaDom : std::clamp((tBil[c] * scStr) / denomC, 0.0f, 0.78f);
+              const float alpha =
+                  (hasPaint2 && (isDarkCellBg || denomC < 45.0f))
+                      ? alphaScalar
+                      : std::clamp((tBil[c] * scStr) / denomC, 0.0f, 0.78f);
               if (alpha <= 1e-4f) continue;
-              const float cWmEff = cWm2[c] * (bgC * (1.0f / 255.0f));
-              const float rawRest = (orig - alpha * cWmEff) / std::max(0.22f, 1.0f - alpha);
-              if (sgp[x] < 114 && hasPaint2 && orig < cWmEff) {
-                const float maxDown = 1.25f * maxDInk2 * (alpha / std::max(0.05f, alphaPk2));
-                const float capped = std::max({rawRest, inkFloor2[c], orig - maxDown});
-                p[3 * x + c] = (uchar)std::clamp((int)std::lround(orig - taper * (orig - std::min(orig, capped))), 0, 255);
+              const float cWmEff =
+                  isDarkCellBg ? cWm2[c] : (cWm2[c] * (bgC * (1.0f / 255.0f)));
+              const float rawRest =
+                  (orig - alpha * cWmEff) / std::max(0.22f, 1.0f - alpha);
+              if (hasPaint2 && orig < cWmEff) {
+                // Dark cell/header backgrounds get full downward un-lifting; on bright/colored
+                // cells, taper downward un-lifting smoothly across dark ink cores (< 114) so tiny
+                // anti-aliased interior gaps of dense CJK glyphs are never thickened.
+                const float downTaper =
+                    isDarkCellBg
+                        ? 1.0f
+                        : ((sgp[x] <= 86) ? 1.0f
+                                          : std::clamp((114.0f - (float)sgp[x]) / 28.0f, 0.0f, 1.0f));
+                if (downTaper > 0.0f) {
+                  const float floorC = isDarkCellBg ? 0.0f : inkFloor2[c];
+                  const float maxDown =
+                      isDarkCellBg
+                          ? 140.0f
+                          : (1.25f * maxDInk2 * (alpha / std::max(0.05f, alphaPk2)));
+                  const float capped = std::max({rawRest, floorC, orig - maxDown});
+                  p[3 * x + c] = (uchar)std::clamp(
+                      (int)std::lround(orig - downTaper * (orig - std::min(orig, capped))), 0, 255);
+                }
               } else if (rawRest > orig) {
-                p[3 * x + c] = (uchar)std::clamp((int)std::lround(std::min(rawRest, std::max(orig, bgC + (float)noiseBias))), 0, 255);
+                const float capHi = (isDarkCellBg && orig > bgC + 25.0f)
+                                        ? 255.0f
+                                        : std::max(orig, bgC + (float)noiseBias);
+                p[3 * x + c] =
+                    (uchar)std::clamp((int)std::lround(std::min(rawRest, capHi)), 0, 255);
               }
             }
           }
-          if (dgp[x] == 0 && !(grdp && grdp[x] != 0) && (thinGridB.empty() || thinGridB.ptr<uchar>(y)[x] == 0)) {
+          if (dgp[x] == 0 && !(grdp && grdp[x] != 0) &&
+              (thinGridB.empty() || thinGridB.ptr<uchar>(y)[x] == 0)) {
             float uLoc[3] = {uGlobal2[0], uGlobal2[1], uGlobal2[2]};
             if (isGradientHue) {
               const float gn = std::max(1e-3f, std::sqrt(grp[x][0] * grp[x][0] + grp[x][1] * grp[x][1] + grp[x][2] * grp[x][2]));
@@ -4148,9 +4482,9 @@ inline bool removeDominantResidualWatermark(cv::Mat& img, const cv::Mat& grayIn,
   const int candPx = cv::countNonZero(filteredCand);
   int activeSectors = 0;
   for (int s = 0; s < 16; ++s) {
-    if (sectorHits[s] >= 36) ++activeSectors;
+    if (sectorHits[s] >= 48) ++activeSectors;
   }
-  if (candPx < 180 || activeSectors < 5 || (double)candPx > 0.28 * (double)openCellPx ||
+  if (candPx < 240 || activeSectors < 6 || (double)candPx > 0.28 * (double)openCellPx ||
       vB.size() < 64) {
     return false;
   }
@@ -4172,11 +4506,10 @@ inline bool removeDominantResidualWatermark(cv::Mat& img, const cv::Mat& grayIn,
     const float proj = vB[k] * u0 + vG[k] * u1 + vR[k] * u2;
     const float perpSq =
         std::max(0.0f, vB[k] * vB[k] + vG[k] * vG[k] + vR[k] * vR[k] - proj * proj);
-    const float tau = std::max(5.5f, 0.38f * proj);
+    const float tau = std::max(5.5f, 0.36f * proj);
     if (proj >= (float)minD && perpSq <= tau * tau) ++coherent;
   }
-  if ((double)coherent / (double)vB.size() < 0.62) return false;
-
+  if ((double)coherent / (double)vB.size() < 0.70) return false;
   WatermarkSample autoSample;
   if (!extractWatermarkSampleFromMask(img, gray, guard, filteredCand, cv::Rect(0, 0, w, h), -1.0f,
                                       -1.0f, &autoSample)) {
