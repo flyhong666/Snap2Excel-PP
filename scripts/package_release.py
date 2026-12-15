@@ -58,7 +58,7 @@ REQUIRED = ORT_RUNTIME + [
     "pdfium.dll", "ggml.dll", "ggml-base.dll", "libomp.dll",
 ]
 VLM = ["llama.dll", "mtmd.dll"]
-MSVC = ["MSVCP140.dll", "VCRUNTIME140.dll", "VCRUNTIME140_1.dll"]
+MSVC = ["MSVCP140.dll", "MSVCP140_1.dll", "VCRUNTIME140.dll", "VCRUNTIME140_1.dll"]
 VLM_CUDA = ["ggml-cuda.dll", "cudart64_12.dll", "cublas64_12.dll", "cublasLt64_12.dll"]
 GPU_ORT = ["onnxruntime_providers_cuda.dll"]
 
