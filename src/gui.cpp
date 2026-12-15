@@ -39,6 +39,7 @@
 #include <shellapi.h>
 #include <shobjidl_core.h>
 #include <wincodec.h>
+#include <imm.h>
 
 #include <algorithm>
 #include <atomic>
@@ -63,6 +64,7 @@
 #include "pdf_render.h"
 #include "recognizer.h"
 #include "runtime_check.h"
+#include "table_editor.h"
 #include "win_path.h"
 #include "xlsx.h"
 
@@ -81,6 +83,7 @@
 #pragma comment(lib, "user32.lib")
 #pragma comment(lib, "gdi32.lib")
 #pragma comment(lib, "crypt32.lib")
+#pragma comment(lib, "imm32.lib")
 
 namespace {
 
@@ -115,6 +118,19 @@ constexpr int kCellMenuCopyRow = 9103;
 constexpr int kCellMenuCopyCol = 9104;
 constexpr int kCellMenuCopyTable = 9105;
 constexpr int kCellMenuExportXlsx = 9106;
+constexpr int kCellMenuCut = 9107;
+constexpr int kCellMenuPaste = 9108;
+constexpr int kCellMenuClear = 9109;
+constexpr int kCellMenuMerge = 9110;
+constexpr int kCellMenuUnmerge = 9111;
+constexpr int kCellMenuInsertRowAbove = 9112;
+constexpr int kCellMenuInsertRowBelow = 9113;
+constexpr int kCellMenuDeleteRows = 9114;
+constexpr int kCellMenuInsertColLeft = 9115;
+constexpr int kCellMenuInsertColRight = 9116;
+constexpr int kCellMenuDeleteCols = 9117;
+constexpr int kCellMenuUndo = 9118;
+constexpr int kCellMenuRedo = 9119;
 
 #ifndef MAPVK_VSC_TO_VK_EX
 #define MAPVK_VSC_TO_VK_EX 3
@@ -412,6 +428,7 @@ constexpr int kCtrlEditPdfAll = 178;           // apply cleanup settings to all 
 // Unified Fluent UI design tokens
 constexpr float kGridGutterW = 42.0f;
 constexpr float kGridColHeaderH = 26.0f;
+constexpr float kGridFormulaBarH = 32.0f;
 constexpr float kGridDefaultRowH = 30.0f;
 constexpr float kGridSbSize = 10.0f;
 constexpr float kTableZoomMin = 0.25f;
@@ -991,6 +1008,9 @@ struct Layout {
   D2D1_RECT_F splitter{};
   D2D1_RECT_F tableCard{};
   D2D1_RECT_F tableHeader{};
+  D2D1_RECT_F tableFormulaBar{};
+  D2D1_RECT_F tableNameBox{};
+  D2D1_RECT_F tableFormulaInput{};
   D2D1_RECT_F tableBody{};
   D2D1_RECT_F tableFooter{};
   D2D1_RECT_F quickModeHint{};
@@ -1385,6 +1405,32 @@ struct AppState {
   int hoverRow = -1;
   int hoverCol = -1;
   int selRow = -1, selCol = -1;
+  int selEndRow = -1, selEndCol = -1;
+  enum class GridDragMode { None, SelectCells, SelectRows, SelectCols, FillHandle, ResizeCol, ResizeRow };
+  GridDragMode gridDrag = GridDragMode::None;
+  int fillEndRow = -1, fillEndCol = -1;
+  int resizeIndex = -1;
+  float resizeStartDip = 0.0f;
+  float resizeStartSize = 0.0f;
+  bool resizePushedUndo = false;
+  D2D1_RECT_F fillHandleRect{};
+
+  // Inline Excel-like cell editor + formula bar editing state
+  bool cellEditing = false;
+  bool cellEditInFormulaBar = false;
+  int editRow = -1, editCol = -1;
+  std::wstring editText;
+  std::wstring editOriginalText;
+  std::wstring imeCompStr;
+  int editCaret = 0;
+  int editSelAnchor = 0;
+  bool editDraggingText = false;
+  float formulaScrollX = 0.0f;
+  D2D1_RECT_F activeCellEditorRect{};
+
+  // Per-table Undo / Redo history for cell edits & structural changes
+  std::vector<tr::table_edit::TableSnapshot> tableUndoStack;
+  std::vector<tr::table_edit::TableSnapshot> tableRedoStack;
   D2D1_RECT_F vThumbRect{}, hThumbRect{};
   bool vThumbHot = false, vThumbDown = false;
   bool hThumbHot = false, hThumbDown = false;
@@ -3985,6 +4031,9 @@ void layoutUI() {
     g->layout.splitter = D2D1::RectF(0, 0, 0, 0);
     g->layout.tableCard = D2D1::RectF(0, 0, 0, 0);
     g->layout.tableHeader = D2D1::RectF(0, 0, 0, 0);
+    g->layout.tableFormulaBar = D2D1::RectF(0, 0, 0, 0);
+    g->layout.tableNameBox = D2D1::RectF(0, 0, 0, 0);
+    g->layout.tableFormulaInput = D2D1::RectF(0, 0, 0, 0);
     g->layout.tableBody = D2D1::RectF(0, 0, 0, 0);
     g->layout.tableFooter = D2D1::RectF(0, 0, 0, 0);
   } else {
@@ -3995,10 +4044,25 @@ void layoutUI() {
     const float rightR = rx + rw;
     const bool showResultFooter = !g->busy && !g->grid.empty();
     const float footerH = showResultFooter ? 52.0f : 0.0f;
+    const float formulaH = showResultFooter ? kGridFormulaBarH : 0.0f;
     g->layout.tableCard = D2D1::RectF(rightL, ry, rightR, botY);
     g->layout.tableHeader = D2D1::RectF(rightL, ry, rightR, ry + cardHdrH);
+    if (showResultFooter) {
+      const float fbTop = ry + cardHdrH;
+      const float fbBot = fbTop + formulaH;
+      g->layout.tableFormulaBar = D2D1::RectF(rightL + 1.0f, fbTop, rightR - 1.0f, fbBot);
+      const float nameW = std::min(84.0f, std::max(56.0f, (rightR - rightL) * 0.16f));
+      g->layout.tableNameBox =
+          D2D1::RectF(rightL + 6.0f, fbTop + 4.0f, rightL + 6.0f + nameW, fbBot - 4.0f);
+      g->layout.tableFormulaInput =
+          D2D1::RectF(g->layout.tableNameBox.right + 30.0f, fbTop + 4.0f, rightR - 6.0f, fbBot - 4.0f);
+    } else {
+      g->layout.tableFormulaBar = D2D1::RectF(0, 0, 0, 0);
+      g->layout.tableNameBox = D2D1::RectF(0, 0, 0, 0);
+      g->layout.tableFormulaInput = D2D1::RectF(0, 0, 0, 0);
+    }
     g->layout.tableBody =
-        D2D1::RectF(rightL + 1.0f, ry + cardHdrH, rightR - 1.0f, botY - 1.0f - footerH);
+        D2D1::RectF(rightL + 1.0f, ry + cardHdrH + formulaH, rightR - 1.0f, botY - 1.0f - footerH);
   if (showResultFooter) {
     g->layout.tableFooter = D2D1::RectF(rightL + 1.0f, botY - 1.0f - footerH, rightR - 1.0f, botY - 1.0f);
     const float fy1 = g->layout.tableFooter.top + 8.0f;
@@ -5969,6 +6033,22 @@ void clearTableResult() {
   g->hThumbHot = g->hThumbDown = false;
   g->hoverRow = g->hoverCol = -1;
   g->selRow = g->selCol = -1;
+  g->selEndRow = g->selEndCol = -1;
+  g->gridDrag = AppState::GridDragMode::None;
+  g->fillEndRow = g->fillEndCol = -1;
+  g->fillHandleRect = D2D1::RectF(0, 0, 0, 0);
+  g->cellEditing = false;
+  g->cellEditInFormulaBar = false;
+  g->editRow = g->editCol = -1;
+  g->editText.clear();
+  g->editOriginalText.clear();
+  g->imeCompStr.clear();
+  g->editCaret = g->editSelAnchor = 0;
+  g->editDraggingText = false;
+  g->formulaScrollX = 0.0f;
+  g->activeCellEditorRect = D2D1::RectF(0, 0, 0, 0);
+  g->tableUndoStack.clear();
+  g->tableRedoStack.clear();
 }
 
 void loadImageFromPath(const std::wstring& path, bool keepPdfPageRange) {
@@ -6062,7 +6142,25 @@ void activateTable(int idx) {
   recomputeColumnWidths();
   g->scrollX = g->scrollY = 0.0f;
   g->hoverRow = g->hoverCol = -1;
-  g->selRow = g->selCol = -1;
+  g->selRow = g->grid.empty() ? -1 : 0;
+  g->selCol = (g->grid.empty() || g->colWidths.empty()) ? -1 : 0;
+  g->selEndRow = g->selRow;
+  g->selEndCol = g->selCol;
+  g->gridDrag = AppState::GridDragMode::None;
+  g->fillEndRow = g->fillEndCol = -1;
+  g->fillHandleRect = D2D1::RectF(0, 0, 0, 0);
+  g->cellEditing = false;
+  g->cellEditInFormulaBar = false;
+  g->editRow = g->editCol = -1;
+  g->editText.clear();
+  g->editOriginalText.clear();
+  g->imeCompStr.clear();
+  g->editCaret = g->editSelAnchor = 0;
+  g->editDraggingText = false;
+  g->formulaScrollX = 0.0f;
+  g->activeCellEditorRect = D2D1::RectF(0, 0, 0, 0);
+  g->tableUndoStack.clear();
+  g->tableRedoStack.clear();
   if (g->pdfPageCount > 1 && t.pageStart >= 1 && t.pageStart <= g->pdfPageCount &&
       (t.pageStart - 1) != g->pdfCurrentPage) {
     navigatePdfPage(t.pageStart - 1);
@@ -6300,6 +6398,11 @@ bool exportXlsxDialog() {
 // ---------------------------------------------------------------------------
 void startRecognition() {
   if (g->busy || g->imagePath.empty()) return;
+  if (g->cellEditing) {
+    g->cellEditing = false;
+    g->imeCompStr.clear();
+    KillTimer(g->hwnd, kCaretTimerId);
+  }
   if (g->editBarOpen) {
     if (g->editTool == AppState::EditTool::Crop) applyCropMode();
     g->editBarOpen = false;
@@ -7866,6 +7969,137 @@ float paintKeycapRow(const std::vector<std::wstring>& keys, float startX, float 
                      float maxRight, bool accentStyle, bool dimmed);
 std::vector<std::wstring> hotkeyTokens(UINT mods, UINT vk);
 
+bool getSelectionBounds(int& r1, int& c1, int& r2, int& c2) {
+  if (!g || g->grid.empty() || g->colWidths.empty()) return false;
+  const int rows = (int)g->grid.size();
+  const int cols = (int)g->colWidths.size();
+  if (g->selRow < 0 || g->selCol < 0 || g->selRow >= rows || g->selCol >= cols) return false;
+  int er = (g->selEndRow >= 0 && g->selEndRow < rows) ? g->selEndRow : g->selRow;
+  int ec = (g->selEndCol >= 0 && g->selEndCol < cols) ? g->selEndCol : g->selCol;
+  r1 = std::min(g->selRow, er);
+  r2 = std::max(g->selRow, er);
+  c1 = std::min(g->selCol, ec);
+  c2 = std::max(g->selCol, ec);
+  tr::table_edit::expandSelectionForMerges(g->grid, g->spans, r1, c1, r2, c2);
+  return true;
+}
+
+std::wstring formatSelectionCoord() {
+  int r1 = -1, c1 = -1, r2 = -1, c2 = -1;
+  if (!getSelectionBounds(r1, c1, r2, c2)) return L"";
+  std::wstring coord = excelColNameW(c1) + std::to_wstring(r1 + 1);
+  if (r2 > r1 || c2 > c1) {
+    coord += L":" + excelColNameW(c2) + std::to_wstring(r2 + 1);
+  }
+  return coord;
+}
+
+std::wstring cellEditorDisplayText(int& outCompStart, int& outCompLen, int& outCaretDisp) {
+  int caret = std::clamp(g->editCaret, 0, (int)g->editText.size());
+  outCompStart = caret;
+  outCompLen = (int)g->imeCompStr.size();
+  outCaretDisp = caret + outCompLen;
+  if (g->imeCompStr.empty()) return g->editText;
+  std::wstring disp = g->editText;
+  disp.insert((size_t)caret, g->imeCompStr);
+  return disp;
+}
+
+void paintFormulaBar() {
+  const D2D1_RECT_F& fb = g->layout.tableFormulaBar;
+  if (fb.bottom <= fb.top) return;
+
+  setBrush(g->theme.cardFillSecondary);
+  g->dc->FillRectangle(fb, g->brush);
+
+  // Name Box (active cell / range coordinate, e.g. A1 or B2:D4)
+  const D2D1_RECT_F& nb = g->layout.tableNameBox;
+  fillRound(nb, 4.0f, g->theme.ctrlFill);
+  strokeRound(nb, 4.0f, 1.0f, g->theme.ctrlStroke);
+  std::wstring coord = formatSelectionCoord();
+  if (!coord.empty()) {
+    drawText(coord, g->fmtMicro, nb, g->theme.textPrimary);
+  }
+
+  // "fx" badge between Name Box and Formula Input
+  D2D1_RECT_F fxRect = D2D1::RectF(nb.right + 4.0f, fb.top, g->layout.tableFormulaInput.left - 4.0f, fb.bottom);
+  drawText(L"fx", g->fmtCaption, fxRect, g->theme.textTertiary);
+
+  // Formula Input Box
+  const D2D1_RECT_F& inp = g->layout.tableFormulaInput;
+  const bool fbFocused = g->cellEditing && g->cellEditInFormulaBar;
+  fillRound(inp, 4.0f, g->theme.cardFill);
+  strokeRound(inp, 4.0f, fbFocused ? 1.5f : 1.0f,
+              fbFocused ? g->theme.accent : g->theme.ctrlStroke);
+
+  std::wstring text;
+  int compStart = 0, compLen = 0, caretDisp = 0;
+  if (g->cellEditing) {
+    text = cellEditorDisplayText(compStart, compLen, caretDisp);
+  } else if (g->selRow >= 0 && g->selRow < (int)g->grid.size() &&
+             g->selCol >= 0 && g->selCol < (int)g->grid[(size_t)g->selRow].size()) {
+    text = utf8ToWide(g->grid[(size_t)g->selRow][(size_t)g->selCol]);
+  }
+  // Replace newlines with visible symbol in single-line formula bar preview
+  std::wstring flat = text;
+  for (wchar_t& ch : flat) {
+    if (ch == L'\r' || ch == L'\n') ch = L'\x21B5';
+  }
+
+  D2D1_RECT_F inner = D2D1::RectF(inp.left + 8.0f, inp.top + 1.0f, inp.right - 8.0f, inp.bottom - 1.0f);
+  const float innerW = std::max(1.0f, inner.right - inner.left);
+  IDWriteTextFormat* fmt = g->fmtBody;
+
+  // Keep caret visible horizontally inside formula bar
+  float caretX = 0.0f;
+  if (fbFocused) {
+    caretX = textWidth(flat.substr(0, (size_t)std::clamp(caretDisp, 0, (int)flat.size())), fmt);
+    if (caretX - g->formulaScrollX > innerW - 4.0f) {
+      g->formulaScrollX = caretX - (innerW - 4.0f);
+    } else if (caretX - g->formulaScrollX < 0.0f) {
+      g->formulaScrollX = caretX;
+    }
+    if (g->formulaScrollX < 0.0f) g->formulaScrollX = 0.0f;
+  } else {
+    g->formulaScrollX = 0.0f;
+  }
+
+  g->dc->PushAxisAlignedClip(inner, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+  if (fbFocused && g->imeCompStr.empty() && g->editSelAnchor != g->editCaret) {
+    int s1 = std::clamp(std::min(g->editSelAnchor, g->editCaret), 0, (int)flat.size());
+    int s2 = std::clamp(std::max(g->editSelAnchor, g->editCaret), 0, (int)flat.size());
+    float x1 = inner.left - g->formulaScrollX + textWidth(flat.substr(0, (size_t)s1), fmt);
+    float x2 = inner.left - g->formulaScrollX + textWidth(flat.substr(0, (size_t)s2), fmt);
+    setBrush(g->theme.accentSubtle);
+    g->dc->FillRectangle(D2D1::RectF(x1, inner.top + 3.0f, x2, inner.bottom - 3.0f), g->brush);
+  }
+  if (!flat.empty()) {
+    D2D1_RECT_F tr = D2D1::RectF(inner.left - g->formulaScrollX, inner.top,
+                                 inner.left - g->formulaScrollX + std::max(innerW, textWidth(flat, fmt) + 24.0f),
+                                 inner.bottom);
+    drawText(flat, fmt, tr, g->theme.textPrimary);
+    if (fbFocused && compLen > 0) {
+      float cx1 = inner.left - g->formulaScrollX + textWidth(flat.substr(0, (size_t)compStart), fmt);
+      float cx2 = inner.left - g->formulaScrollX + textWidth(flat.substr(0, (size_t)(compStart + compLen)), fmt);
+      setBrush(g->theme.accent);
+      g->dc->DrawLine(D2D1::Point2F(cx1, inner.bottom - 4.0f), D2D1::Point2F(cx2, inner.bottom - 4.0f),
+                      g->brush, 1.5f);
+    }
+  } else if (!fbFocused && g->selRow >= 0) {
+    drawText(L"点击此处或直接输入修改当前单元格", g->fmtCaption, inner, g->theme.textTertiary);
+  }
+  if (fbFocused && g->caretPhase) {
+    float cx = inner.left - g->formulaScrollX + caretX;
+    setBrush(g->theme.textPrimary);
+    g->dc->DrawLine(D2D1::Point2F(cx, inner.top + 4.0f), D2D1::Point2F(cx, inner.bottom - 4.0f),
+                    g->brush, 1.5f);
+  }
+  g->dc->PopAxisAlignedClip();
+
+  setBrush(g->theme.divider);
+  g->dc->DrawLine(D2D1::Point2F(fb.left, fb.bottom), D2D1::Point2F(fb.right, fb.bottom), g->brush, 1.0f);
+}
+
 void paintTableCard() {
   const D2D1_RECT_F& card = g->layout.tableCard;
   const D2D1_RECT_F& hdr = g->layout.tableHeader;
@@ -7938,14 +8172,8 @@ void paintTableCard() {
       }
     }
 
-    if (g->selRow >= 0 && g->selCol >= 0 && g->selRow < (int)rows && g->selCol < (int)cols) {
-      tr::CellSpan selSp = gridSpanAt(g->selRow, g->selCol);
-      int r2 = std::min<int>(g->selRow + std::max(1, selSp.rowspan), (int)rows) - 1;
-      int c2 = std::min<int>(g->selCol + std::max(1, selSp.colspan), (int)cols) - 1;
-      std::wstring coord = excelColNameW(g->selCol) + std::to_wstring(g->selRow + 1);
-      if (r2 > g->selRow || c2 > g->selCol) {
-        coord += L":" + excelColNameW(c2) + std::to_wstring(r2 + 1);
-      }
+    std::wstring coord = formatSelectionCoord();
+    if (!coord.empty()) {
       float cw = textWidth(coord, g->fmtMicro) + 14.0f;
       if (nextX + cw <= toolbarLeft) {
         D2D1_RECT_F cBadge = D2D1::RectF(nextX, midY - 10.0f, nextX + cw, midY + 10.0f);
@@ -7957,7 +8185,7 @@ void paintTableCard() {
     }
 
     if (toolbarLeft - (nextX + 4.0f) > 100.0f) {
-      drawText(L"双击编辑 · 右键更多 · Ctrl+C 复制", g->fmtCaption,
+      drawText(L"直接输入/双击编辑 · 拖选多格 · 右键插删行列/合并", g->fmtCaption,
                D2D1::RectF(nextX + 2.0f, hdr.top, toolbarLeft, hdr.bottom),
                g->theme.textTertiary);
     }
@@ -7974,6 +8202,10 @@ void paintTableCard() {
   if (g->busy) {
     paintRecognitionProgress(body);
     return;
+  }
+
+  if (!g->grid.empty()) {
+    paintFormulaBar();
   }
 
   if (g->tables.size() > 1) {
@@ -8085,15 +8317,10 @@ void paintTableCard() {
   const int totalRows = (int)g->grid.size();
   const int totalCols = (int)g->colWidths.size();
 
-  // Active selection span (for highlighting matching Excel column letters and row numbers).
+  // Active selection range (for highlighting matching Excel column letters, row numbers, and cells).
   int selR1 = -1, selR2 = -1, selC1 = -1, selC2 = -1;
-  if (g->selRow >= 0 && g->selCol >= 0 && g->selRow < totalRows && g->selCol < totalCols) {
-    tr::CellSpan selSp = gridSpanAt(g->selRow, g->selCol);
-    selR1 = g->selRow;
-    selR2 = std::min(totalRows, g->selRow + std::max(1, selSp.rowspan)) - 1;
-    selC1 = g->selCol;
-    selC2 = std::min(totalCols, g->selCol + std::max(1, selSp.colspan)) - 1;
-  }
+  const bool hasSelection = getSelectionBounds(selR1, selC1, selR2, selC2);
+  const bool multiCellSel = hasSelection && (selR2 > selR1 || selC2 > selC1);
 
   D2D1_RECT_F gridClip =
       D2D1::RectF(body.left, body.top, body.right - kGridSbSize, body.bottom - kGridSbSize);
@@ -8124,8 +8351,8 @@ void paintTableCard() {
 
   const float originX = body.left + kGridGutterW - g->scrollX;
   const float originY = body.top + kGridColHeaderH - g->scrollY;
-  bool drawSelFrame = false;
-  D2D1_RECT_F selFrameRect{};
+  g->fillHandleRect = D2D1::RectF(0, 0, 0, 0);
+  g->activeCellEditorRect = D2D1::RectF(0, 0, 0, 0);
 
   for (int row = firstVis; row < lastVis; ++row) {
     for (int c = 0; c < totalCols; ++c) {
@@ -8142,19 +8369,22 @@ void paintTableCard() {
       if (x2 < dataClip.left || x1 > dataClip.right || y2 < dataClip.top || y1 > dataClip.bottom)
         continue;
 
-      const bool isSelected = (row == g->selRow && c == g->selCol);
+      const bool isActiveCell = (row == g->selRow && c == g->selCol);
+      const bool inSelRange = hasSelection && (row <= selR2 && rEnd - 1 >= selR1 &&
+                                               c <= selC2 && cEnd - 1 >= selC1);
       const bool isHovered = (row == g->hoverRow && c == g->hoverCol);
-      if (isSelected) {
+      if (inSelRange && (!isActiveCell || !multiCellSel)) {
         setBrush(g->theme.accentSubtle);
         g->dc->FillRectangle(D2D1::RectF(x1, y1, x2, y2), g->brush);
-        drawSelFrame = true;
-        selFrameRect = D2D1::RectF(x1, y1, x2, y2);
-      } else if (isHovered) {
+      } else if (isHovered && !g->cellEditing) {
         setBrush(g->theme.gridRowHover);
         g->dc->FillRectangle(D2D1::RectF(x1, y1, x2, y2), g->brush);
       }
 
       if (c < (int)g->grid[row].size() && !g->grid[row][c].empty()) {
+        if (g->cellEditing && !g->cellEditInFormulaBar && row == g->editRow && c == g->editCol) {
+          // Drawn by the inline cell editor overlay below.
+        } else {
         std::wstring text = utf8ToWide(g->grid[row][c]);
         IDWriteTextFormat* centerFmt =
             g->fmtCellZoomCenter ? g->fmtCellZoomCenter
@@ -8166,6 +8396,7 @@ void paintTableCard() {
         const float cellPadY = std::clamp(2.0f * tm.zoom, 1.0f, 8.0f);
         D2D1_RECT_F textRect = D2D1::RectF(x1 + cellPadX, y1 + cellPadY, x2 - cellPadX, y2 - cellPadY);
         drawText(text, fmt, textRect, g->theme.textPrimary);
+        }
       }
 
       // Draw crisp outer gridlines of this anchor cell (no internal lines inside merges).
@@ -8175,12 +8406,162 @@ void paintTableCard() {
     }
   }
 
-  if (drawSelFrame) {
+  if (hasSelection && selR2 + 1 < (int)tm.rowY.size() && selC2 + 1 < (int)tm.colX.size()) {
+    D2D1_RECT_F selFrameRect = D2D1::RectF(
+        originX + tm.colX[selC1], originY + tm.rowY[selR1],
+        originX + tm.colX[selC2 + 1], originY + tm.rowY[selR2 + 1]);
     setBrush(g->theme.accent);
     g->dc->DrawRectangle(
         D2D1::RectF(selFrameRect.left + 0.75f, selFrameRect.top + 0.75f,
                     selFrameRect.right - 0.75f, selFrameRect.bottom - 0.75f),
-        g->brush, 1.5f);
+        g->brush, 2.0f);
+
+    // Classic Excel bottom-right fill handle square
+    if (!g->cellEditing) {
+      const float hs = 4.0f;
+      g->fillHandleRect = D2D1::RectF(selFrameRect.right - hs, selFrameRect.bottom - hs,
+                                      selFrameRect.right + hs, selFrameRect.bottom + hs);
+      setBrush(g->theme.cardFill);
+      g->dc->FillRectangle(D2D1::RectF(g->fillHandleRect.left - 1.0f, g->fillHandleRect.top - 1.0f,
+                                       g->fillHandleRect.right + 1.0f, g->fillHandleRect.bottom + 1.0f),
+                           g->brush);
+      setBrush(g->theme.accent);
+      g->dc->FillRectangle(g->fillHandleRect, g->brush);
+    }
+
+    // Fill-handle preview outline while dragging
+    if (g->gridDrag == AppState::GridDragMode::FillHandle &&
+        g->fillEndRow >= 0 && g->fillEndCol >= 0) {
+      int fr1 = std::min(selR1, g->fillEndRow);
+      int fr2 = std::max(selR2, g->fillEndRow);
+      int fc1 = std::min(selC1, g->fillEndCol);
+      int fc2 = std::max(selC2, g->fillEndCol);
+      if (fr2 + 1 < (int)tm.rowY.size() && fc2 + 1 < (int)tm.colX.size()) {
+        D2D1_RECT_F fRect = D2D1::RectF(
+            originX + tm.colX[fc1] + 1.0f, originY + tm.rowY[fr1] + 1.0f,
+            originX + tm.colX[fc2 + 1] - 1.0f, originY + tm.rowY[fr2 + 1] - 1.0f);
+        setBrush(g->theme.accent);
+        g->dc->DrawRectangle(fRect, g->brush, 1.5f, g->dashStroke);
+      }
+    }
+  }
+
+  // Inline Cell Editor Overlay (rendered directly over the active cell like Excel)
+  if (g->cellEditing && !g->cellEditInFormulaBar &&
+      g->editRow >= 0 && g->editRow < totalRows && g->editCol >= 0 && g->editCol < totalCols) {
+    tr::CellSpan esp = gridSpanAt(g->editRow, g->editCol);
+    int rEnd = std::min(totalRows, g->editRow + std::max(1, esp.rowspan));
+    int cEnd = std::min(totalCols, g->editCol + std::max(1, esp.colspan));
+    float ex1 = originX + tm.colX[g->editCol];
+    float ex2 = originX + tm.colX[cEnd];
+    float ey1 = originY + tm.rowY[g->editRow];
+    float ey2 = originY + tm.rowY[rEnd];
+
+    IDWriteTextFormat* fmt =
+        g->fmtCellZoom ? g->fmtCellZoom : (g->fmtCellWrap ? g->fmtCellWrap : g->fmtBody);
+    const float padX = std::clamp(7.0f * tm.zoom, 3.0f, 16.0f);
+    const float padY = std::clamp(3.0f * tm.zoom, 2.0f, 8.0f);
+
+    int compStart = 0, compLen = 0, caretDisp = 0;
+    std::wstring disp = cellEditorDisplayText(compStart, compLen, caretDisp);
+
+    // Expand editor box height/width slightly if wrapped text needs more room
+    float minBoxW = std::max(ex2 - ex1, 60.0f);
+    float availW = std::max(24.0f, minBoxW - padX * 2.0f);
+    float needH = measureWrappedTextHeight(disp.empty() ? L" " : disp, fmt, availW) + padY * 2.0f + 4.0f;
+    if (ey1 + needH > ey2) {
+      ey2 = std::min(dataClip.bottom - 1.0f, ey1 + needH);
+    }
+    if (ex2 < ex1 + minBoxW) {
+      ex2 = std::min(dataClip.right - 1.0f, ex1 + minBoxW);
+    }
+    D2D1_RECT_F edRect = D2D1::RectF(ex1, ey1, ex2, ey2);
+    g->activeCellEditorRect = edRect;
+
+    setBrush(g->theme.cardFill);
+    g->dc->FillRectangle(edRect, g->brush);
+    setBrush(g->theme.accent);
+    g->dc->DrawRectangle(D2D1::RectF(edRect.left + 0.75f, edRect.top + 0.75f,
+                                     edRect.right - 0.75f, edRect.bottom - 0.75f),
+                         g->brush, 2.0f);
+
+    D2D1_RECT_F textArea = D2D1::RectF(edRect.left + padX, edRect.top + padY,
+                                       edRect.right - padX, edRect.bottom - padY);
+    const float layW = std::max(1.0f, textArea.right - textArea.left);
+    const float layH = std::max(1.0f, textArea.bottom - textArea.top);
+    IDWriteTextLayout* layout = nullptr;
+    if (g->dwrite && fmt &&
+        SUCCEEDED(g->dwrite->CreateTextLayout(disp.c_str(), (UINT32)disp.size(), fmt, layW, layH,
+                                              &layout))) {
+      layout->SetWordWrapping(DWRITE_WORD_WRAPPING_WRAP);
+      layout->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+      layout->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING);
+
+      g->dc->PushAxisAlignedClip(textArea, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+
+      // Selection highlight inside inline editor
+      if (g->imeCompStr.empty() && g->editSelAnchor != g->editCaret) {
+        int s1 = std::clamp(std::min(g->editSelAnchor, g->editCaret), 0, (int)disp.size());
+        int s2 = std::clamp(std::max(g->editSelAnchor, g->editCaret), 0, (int)disp.size());
+        if (s2 > s1) {
+          UINT32 hitCount = 0;
+          layout->HitTestTextRange((UINT32)s1, (UINT32)(s2 - s1), textArea.left, textArea.top,
+                                   nullptr, 0, &hitCount);
+          if (hitCount > 0) {
+            std::vector<DWRITE_HIT_TEST_METRICS> htm(hitCount);
+            if (SUCCEEDED(layout->HitTestTextRange((UINT32)s1, (UINT32)(s2 - s1),
+                                                   textArea.left, textArea.top,
+                                                   htm.data(), hitCount, &hitCount))) {
+              setBrush(g->theme.accentSubtle);
+              for (UINT32 k = 0; k < hitCount; ++k) {
+                g->dc->FillRectangle(D2D1::RectF(htm[k].left, htm[k].top,
+                                                 htm[k].left + htm[k].width,
+                                                 htm[k].top + htm[k].height),
+                                     g->brush);
+              }
+            }
+          }
+        }
+      }
+
+      // IME composition underline
+      if (compLen > 0) {
+        UINT32 hitCount = 0;
+        layout->HitTestTextRange((UINT32)compStart, (UINT32)compLen, textArea.left, textArea.top,
+                                 nullptr, 0, &hitCount);
+        if (hitCount > 0) {
+          std::vector<DWRITE_HIT_TEST_METRICS> htm(hitCount);
+          if (SUCCEEDED(layout->HitTestTextRange((UINT32)compStart, (UINT32)compLen,
+                                                 textArea.left, textArea.top,
+                                                 htm.data(), hitCount, &hitCount))) {
+            setBrush(g->theme.accent);
+            for (UINT32 k = 0; k < hitCount; ++k) {
+              float uy = htm[k].top + htm[k].height - 1.0f;
+              g->dc->DrawLine(D2D1::Point2F(htm[k].left, uy),
+                              D2D1::Point2F(htm[k].left + htm[k].width, uy), g->brush, 1.5f);
+            }
+          }
+        }
+      }
+
+      setBrush(g->theme.textPrimary);
+      g->dc->DrawTextLayout(D2D1::Point2F(textArea.left, textArea.top), layout, g->brush);
+
+      if (g->caretPhase) {
+        FLOAT cx = 0.0f, cy = 0.0f;
+        DWRITE_HIT_TEST_METRICS cm{};
+        UINT32 pos = (UINT32)std::clamp(caretDisp, 0, (int)disp.size());
+        if (SUCCEEDED(layout->HitTestTextPosition(pos, FALSE, &cx, &cy, &cm))) {
+          float x = textArea.left + cx;
+          float yTop = textArea.top + cm.top;
+          float yBot = yTop + std::max(12.0f, cm.height);
+          setBrush(g->theme.textPrimary);
+          g->dc->DrawLine(D2D1::Point2F(x, yTop), D2D1::Point2F(x, yBot), g->brush, 1.5f);
+        }
+      }
+      g->dc->PopAxisAlignedClip();
+      layout->Release();
+    }
   }
   g->dc->PopAxisAlignedClip();
 
@@ -8308,7 +8689,7 @@ void paintTableCard() {
         hintRight = std::min(hintRight, cp->rect.left - 10.0f);
       }
       if (hintRight - (ftr.left + 14.0f) >= 96.0f) {
-        drawText(L"双击单元格可修改内容", g->fmtCaption,
+        drawText(L"直接输入/双击编辑 · Ctrl+Z 撤销 · 拖动边框调宽", g->fmtCaption,
                  D2D1::RectF(ftr.left + 14.0f, ftr.top, hintRight, ftr.bottom),
                  g->theme.textTertiary);
       }
@@ -10452,6 +10833,133 @@ bool hitTableCell(float x, float y, int& outRow, int& outCol) {
   return true;
 }
 
+bool hitTableCellClamped(float x, float y, int& outRow, int& outCol) {
+  if (g->busy || g->grid.empty() || g->colWidths.empty()) return false;
+  const D2D1_RECT_F& body = g->layout.tableBody;
+  TableMetrics tm = computeTableMetrics(body);
+  const int rows = (int)g->grid.size();
+  const int cols = (int)g->colWidths.size();
+  if (rows <= 0 || cols <= 0 || tm.colX.size() < 2 || tm.rowY.size() < 2) return false;
+
+  float relX = (x - (body.left + kGridGutterW)) + g->scrollX;
+  float relY = (y - (body.top + kGridColHeaderH)) + g->scrollY;
+
+  int col = cols - 1;
+  if (relX < tm.colX[0]) {
+    col = 0;
+  } else {
+    for (int c = 0; c < cols; ++c) {
+      if (relX < tm.colX[(size_t)(c + 1)]) {
+        col = c;
+        break;
+      }
+    }
+  }
+  int row = rows - 1;
+  if (relY < tm.rowY[0]) {
+    row = 0;
+  } else {
+    for (int r = 0; r < rows; ++r) {
+      if (relY < tm.rowY[(size_t)(r + 1)]) {
+        row = r;
+        break;
+      }
+    }
+  }
+  outRow = row;
+  outCol = col;
+  return true;
+}
+
+bool hitTableColResizeBorder(float x, float y, int& outCol) {
+  if (g->busy || g->grid.empty() || g->colWidths.empty()) return false;
+  const D2D1_RECT_F& body = g->layout.tableBody;
+  if (y < body.top || y > body.top + kGridColHeaderH ||
+      x < body.left + kGridGutterW || x > body.right - kGridSbSize) {
+    return false;
+  }
+  TableMetrics tm = computeTableMetrics(body);
+  const float originX = body.left + kGridGutterW - g->scrollX;
+  for (int c = 0; c < (int)g->colWidths.size(); ++c) {
+    float edgeX = originX + tm.colX[(size_t)(c + 1)];
+    if (std::fabs(x - edgeX) <= 5.0f) {
+      outCol = c;
+      return true;
+    }
+  }
+  return false;
+}
+
+bool hitTableRowResizeBorder(float x, float y, int& outRow) {
+  if (g->busy || g->grid.empty() || g->colWidths.empty()) return false;
+  const D2D1_RECT_F& body = g->layout.tableBody;
+  if (x < body.left || x > body.left + kGridGutterW ||
+      y < body.top + kGridColHeaderH || y > body.bottom - kGridSbSize) {
+    return false;
+  }
+  TableMetrics tm = computeTableMetrics(body);
+  const float originY = body.top + kGridColHeaderH - g->scrollY;
+  for (int r = 0; r < (int)g->grid.size(); ++r) {
+    float edgeY = originY + tm.rowY[(size_t)(r + 1)];
+    if (std::fabs(y - edgeY) <= 4.0f) {
+      outRow = r;
+      return true;
+    }
+  }
+  return false;
+}
+
+bool hitTableColHeader(float x, float y, int& outCol) {
+  if (g->busy || g->grid.empty() || g->colWidths.empty()) return false;
+  const D2D1_RECT_F& body = g->layout.tableBody;
+  if (y < body.top || y >= body.top + kGridColHeaderH ||
+      x < body.left + kGridGutterW || x >= body.right - kGridSbSize) {
+    return false;
+  }
+  TableMetrics tm = computeTableMetrics(body);
+  float relX = (x - (body.left + kGridGutterW)) + g->scrollX;
+  for (int c = 0; c < (int)g->colWidths.size(); ++c) {
+    if (relX >= tm.colX[(size_t)c] && relX < tm.colX[(size_t)(c + 1)]) {
+      outCol = c;
+      return true;
+    }
+  }
+  return false;
+}
+
+bool hitTableRowHeader(float x, float y, int& outRow) {
+  if (g->busy || g->grid.empty() || g->colWidths.empty()) return false;
+  const D2D1_RECT_F& body = g->layout.tableBody;
+  if (x < body.left || x >= body.left + kGridGutterW ||
+      y < body.top + kGridColHeaderH || y >= body.bottom - kGridSbSize) {
+    return false;
+  }
+  TableMetrics tm = computeTableMetrics(body);
+  float relY = (y - (body.top + kGridColHeaderH)) + g->scrollY;
+  for (int r = 0; r < (int)g->grid.size(); ++r) {
+    if (relY >= tm.rowY[(size_t)r] && relY < tm.rowY[(size_t)(r + 1)]) {
+      outRow = r;
+      return true;
+    }
+  }
+  return false;
+}
+
+bool hitTableCorner(float x, float y) {
+  if (g->busy || g->grid.empty() || g->colWidths.empty()) return false;
+  const D2D1_RECT_F& body = g->layout.tableBody;
+  return x >= body.left && x < body.left + kGridGutterW &&
+         y >= body.top && y < body.top + kGridColHeaderH;
+}
+
+bool hitTableFillHandle(float x, float y) {
+  if (g->busy || g->cellEditing || g->grid.empty()) return false;
+  const D2D1_RECT_F& fh = g->fillHandleRect;
+  if (fh.right <= fh.left || fh.bottom <= fh.top) return false;
+  return x >= fh.left - 3.0f && x <= fh.right + 3.0f &&
+         y >= fh.top - 3.0f && y <= fh.bottom + 3.0f;
+}
+
 // ---------------------------------------------------------------------------
 // DWM Backdrop & Theme Management
 // ---------------------------------------------------------------------------
@@ -12302,32 +12810,685 @@ void triggerClipboardToTable() {
 // ---------------------------------------------------------------------------
 // Commands & Interactions
 // ---------------------------------------------------------------------------
-void editTableCell(int r, int c) {
-  if (!g || g->busy || r < 0 || r >= (int)g->grid.size() || c < 0) return;
-  tr::CellSpan sp = gridSpanAt(r, c);
-  if (sp.anchorRow >= 0 && sp.anchorCol >= 0) {
-    r = sp.anchorRow;
-    c = sp.anchorCol;
-  }
-  if (r < 0 || r >= (int)g->grid.size() || c < 0 || c >= (int)g->grid[r].size()) return;
-  g->selRow = r;
-  g->selCol = c;
-  std::wstring coord = excelColNameW(c) + std::to_wstring(r + 1);
-  std::wstring edited;
-  if (!runInputModal(g->hwnd, IconKind::Spreadsheet, L"编辑单元格 " + coord,
-                     L"直接修改文字内容，确认后复制、导出 Excel 与写入 WPS 将自动同步：",
-                     L"留空则清空单元格内容", utf8ToWide(g->grid[r][c]), L"", L"保存修改", L"取消",
-                     false, false, false, 0, 0, &edited)) {
-    return;
-  }
-  std::string utf8 = wideToUtf8(edited);
-  g->grid[r][c] = utf8;
+void syncActiveTableFromWorkingGrid() {
+  if (!g) return;
+  tr::table_edit::ensureRectangular(g->grid, g->spans);
   if (g->activeTable >= 0 && g->activeTable < (int)g->tables.size()) {
-    auto& tblGrid = g->tables[(size_t)g->activeTable].grid;
-    if (r < (int)tblGrid.size() && c < (int)tblGrid[r].size()) tblGrid[r][c] = utf8;
+    tr::TableResult& tbl = g->tables[(size_t)g->activeTable];
+    tbl.grid = g->grid;
+    tbl.spans = g->spans;
+    tbl.colPx.assign(g->rawColPx.begin(), g->rawColPx.end());
+    tbl.rowPx.assign(g->rawRowPx.begin(), g->rawRowPx.end());
+    g->sheetLayout =
+        tr::SheetLayout::autoFit(tbl.grid, &tbl.spans, g->xlsxVisualStyle, &tbl.colPx, &tbl.rowPx);
   }
   recomputeColumnWidths();
-  setInfoBar(InfoSeverity::Success, L"已修改单元格 " + coord + L"，复制与导出将使用新内容。");
+}
+
+void pushTableUndo() {
+  if (!g || g->grid.empty()) return;
+  tr::table_edit::TableSnapshot snap;
+  snap.grid = g->grid;
+  snap.spans = g->spans;
+  snap.rawColPx = g->rawColPx;
+  snap.rawRowPx = g->rawRowPx;
+  snap.selRow = g->selRow;
+  snap.selCol = g->selCol;
+  snap.selEndRow = g->selEndRow;
+  snap.selEndCol = g->selEndCol;
+  g->tableUndoStack.push_back(std::move(snap));
+  if (g->tableUndoStack.size() > 80) {
+    g->tableUndoStack.erase(g->tableUndoStack.begin());
+  }
+  g->tableRedoStack.clear();
+}
+
+void applyTableSnapshot(const tr::table_edit::TableSnapshot& snap) {
+  g->grid = snap.grid;
+  g->spans = snap.spans;
+  g->rawColPx = snap.rawColPx;
+  g->rawRowPx = snap.rawRowPx;
+  g->selRow = snap.selRow;
+  g->selCol = snap.selCol;
+  g->selEndRow = snap.selEndRow;
+  g->selEndCol = snap.selEndCol;
+  syncActiveTableFromWorkingGrid();
+  InvalidateRect(g->hwnd, nullptr, FALSE);
+}
+
+void cancelCellEdit();
+
+void undoTableEdit() {
+  if (!g || g->busy || g->tableUndoStack.empty()) return;
+  if (g->cellEditing) cancelCellEdit();
+  tr::table_edit::TableSnapshot cur;
+  cur.grid = g->grid;
+  cur.spans = g->spans;
+  cur.rawColPx = g->rawColPx;
+  cur.rawRowPx = g->rawRowPx;
+  cur.selRow = g->selRow;
+  cur.selCol = g->selCol;
+  cur.selEndRow = g->selEndRow;
+  cur.selEndCol = g->selEndCol;
+  g->tableRedoStack.push_back(std::move(cur));
+  tr::table_edit::TableSnapshot prev = std::move(g->tableUndoStack.back());
+  g->tableUndoStack.pop_back();
+  applyTableSnapshot(prev);
+  setInfoBar(InfoSeverity::Info, L"已撤销上一步表格修改。");
+}
+
+void redoTableEdit() {
+  if (!g || g->busy || g->tableRedoStack.empty()) return;
+  if (g->cellEditing) cancelCellEdit();
+  tr::table_edit::TableSnapshot cur;
+  cur.grid = g->grid;
+  cur.spans = g->spans;
+  cur.rawColPx = g->rawColPx;
+  cur.rawRowPx = g->rawRowPx;
+  cur.selRow = g->selRow;
+  cur.selCol = g->selCol;
+  cur.selEndRow = g->selEndRow;
+  cur.selEndCol = g->selEndCol;
+  g->tableUndoStack.push_back(std::move(cur));
+  tr::table_edit::TableSnapshot next = std::move(g->tableRedoStack.back());
+  g->tableRedoStack.pop_back();
+  applyTableSnapshot(next);
+  setInfoBar(InfoSeverity::Info, L"已重做表格修改。");
+}
+
+void ensureCellVisible(int r, int c) {
+  if (!g || g->grid.empty() || g->colWidths.empty()) return;
+  r = std::clamp(r, 0, (int)g->grid.size() - 1);
+  c = std::clamp(c, 0, (int)g->colWidths.size() - 1);
+  TableMetrics tm = computeTableMetrics(g->layout.tableBody);
+  if (r + 1 < (int)tm.rowY.size() && c + 1 < (int)tm.colX.size()) {
+    const float cellTop = tm.rowY[(size_t)r];
+    const float cellBot = tm.rowY[(size_t)(r + 1)];
+    const float cellLeft = tm.colX[(size_t)c];
+    const float cellRight = tm.colX[(size_t)(c + 1)];
+    if (cellTop < g->scrollY) g->scrollY = cellTop;
+    else if (cellBot > g->scrollY + tm.viewH) g->scrollY = cellBot - tm.viewH;
+    if (cellLeft < g->scrollX) g->scrollX = cellLeft;
+    else if (cellRight > g->scrollX + tm.viewW) g->scrollX = cellRight - tm.viewW;
+    g->scrollX = std::clamp(g->scrollX, 0.0f, tm.maxScrollX);
+    g->scrollY = std::clamp(g->scrollY, 0.0f, tm.maxScrollY);
+  }
+}
+
+void updateImeWindowPosition() {
+  if (!g || !g->hwnd || !g->cellEditing) return;
+  HIMC himc = ImmGetContext(g->hwnd);
+  if (!himc) return;
+  float scale = g->dpi / 96.0f;
+  float dipX = 0.0f, dipY = 0.0f;
+  if (g->cellEditInFormulaBar) {
+    const D2D1_RECT_F& inp = g->layout.tableFormulaInput;
+    int cs = 0, cl = 0, cd = 0;
+    std::wstring disp = cellEditorDisplayText(cs, cl, cd);
+    std::wstring flat = disp.substr(0, (size_t)std::clamp(cd, 0, (int)disp.size()));
+    for (wchar_t& ch : flat) {
+      if (ch == L'\r' || ch == L'\n') ch = L'\x21B5';
+    }
+    dipX = std::clamp(inp.left + 8.0f - g->formulaScrollX + textWidth(flat, g->fmtBody),
+                      inp.left + 8.0f, inp.right - 8.0f);
+    dipY = inp.bottom;
+  } else {
+    const D2D1_RECT_F& body = g->layout.tableBody;
+    TableMetrics tm = computeTableMetrics(body);
+    if (g->editRow >= 0 && g->editRow + 1 < (int)tm.rowY.size() &&
+        g->editCol >= 0 && g->editCol + 1 < (int)tm.colX.size()) {
+      dipX = body.left + kGridGutterW - g->scrollX + tm.colX[(size_t)g->editCol] + 8.0f;
+      dipY = body.top + kGridColHeaderH - g->scrollY + tm.rowY[(size_t)(g->editRow + 1)];
+    }
+  }
+  COMPOSITIONFORM cf{};
+  cf.dwStyle = CFS_POINT;
+  cf.ptCurrentPos.x = (LONG)std::lround(dipX * scale);
+  cf.ptCurrentPos.y = (LONG)std::lround(dipY * scale);
+  ImmSetCompositionWindow(himc, &cf);
+  CANDIDATEFORM cand{};
+  cand.dwIndex = 0;
+  cand.dwStyle = CFS_CANDIDATEPOS;
+  cand.ptCurrentPos = cf.ptCurrentPos;
+  ImmSetCandidateWindow(himc, &cand);
+  ImmReleaseContext(g->hwnd, himc);
+}
+
+int computeFormulaBarCaretAtX(float dipX) {
+  const D2D1_RECT_F& inp = g->layout.tableFormulaInput;
+  std::wstring flat = g->editText;
+  for (wchar_t& ch : flat) {
+    if (ch == L'\r' || ch == L'\n') ch = L'\x21B5';
+  }
+  const float localX = dipX - (inp.left + 8.0f) + g->formulaScrollX;
+  int best = 0;
+  float bestDist = 1e9f;
+  for (int k = 0; k <= (int)flat.size(); ++k) {
+    float d = std::fabs(textWidth(flat.substr(0, (size_t)k), g->fmtBody) - localX);
+    if (d < bestDist) {
+      bestDist = d;
+      best = k;
+    }
+  }
+  return best;
+}
+
+int computeInlineEditorCaretAtPoint(D2D1_POINT_2F dp) {
+  if (!g || !g->dwrite || !g->cellEditing) return (int)g->editText.size();
+  const D2D1_RECT_F& edRect = g->activeCellEditorRect;
+  if (edRect.right <= edRect.left) return (int)g->editText.size();
+  TableMetrics tm = computeTableMetrics(g->layout.tableBody);
+  const float padX = std::clamp(7.0f * tm.zoom, 3.0f, 16.0f);
+  const float padY = std::clamp(3.0f * tm.zoom, 2.0f, 8.0f);
+  D2D1_RECT_F textArea = D2D1::RectF(edRect.left + padX, edRect.top + padY,
+                                     edRect.right - padX, edRect.bottom - padY);
+  IDWriteTextFormat* fmt =
+      g->fmtCellZoom ? g->fmtCellZoom : (g->fmtCellWrap ? g->fmtCellWrap : g->fmtBody);
+  IDWriteTextLayout* layout = nullptr;
+  const float layW = std::max(1.0f, textArea.right - textArea.left);
+  const float layH = std::max(1.0f, textArea.bottom - textArea.top);
+  if (FAILED(g->dwrite->CreateTextLayout(g->editText.c_str(), (UINT32)g->editText.size(), fmt,
+                                         layW, layH, &layout))) {
+    return (int)g->editText.size();
+  }
+  layout->SetWordWrapping(DWRITE_WORD_WRAPPING_WRAP);
+  layout->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+  layout->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING);
+  BOOL isTrailing = FALSE, isInside = FALSE;
+  DWRITE_HIT_TEST_METRICS htm{};
+  int pos = (int)g->editText.size();
+  if (SUCCEEDED(layout->HitTestPoint(dp.x - textArea.left, dp.y - textArea.top,
+                                     &isTrailing, &isInside, &htm))) {
+    pos = (int)htm.textPosition + (isTrailing ? 1 : 0);
+  }
+  layout->Release();
+  return std::clamp(pos, 0, (int)g->editText.size());
+}
+
+void beginCellEdit(int r, int c, bool clearFirst, bool inFormulaBar, int caretPos = -1) {
+  if (!g || g->busy || g->grid.empty() || g->colWidths.empty()) return;
+  r = std::clamp(r, 0, (int)g->grid.size() - 1);
+  c = std::clamp(c, 0, (int)g->colWidths.size() - 1);
+  tr::table_edit::resolveAnchor(g->spans, r, c);
+  if (r < 0 || r >= (int)g->grid.size() || c < 0 || c >= (int)g->grid[(size_t)r].size()) return;
+
+  if (g->focusEdit >= 0) {
+    g->controls[(size_t)g->focusEdit].focused = false;
+    g->focusEdit = -1;
+  }
+
+  g->selRow = r;
+  g->selCol = c;
+  g->selEndRow = r;
+  g->selEndCol = c;
+  ensureCellVisible(r, c);
+
+  g->cellEditing = true;
+  g->cellEditInFormulaBar = inFormulaBar;
+  g->editRow = r;
+  g->editCol = c;
+  g->editOriginalText = utf8ToWide(g->grid[(size_t)r][(size_t)c]);
+  g->editText = clearFirst ? L"" : g->editOriginalText;
+  g->imeCompStr.clear();
+  int pos = (caretPos >= 0) ? std::clamp(caretPos, 0, (int)g->editText.size())
+                            : (int)g->editText.size();
+  g->editCaret = pos;
+  g->editSelAnchor = pos;
+  g->editDraggingText = false;
+  g->caretPhase = true;
+  SetTimer(g->hwnd, kCaretTimerId, 530, nullptr);
+  SetFocus(g->hwnd);
+  updateImeWindowPosition();
+  InvalidateRect(g->hwnd, nullptr, FALSE);
+}
+
+void commitCellEdit(bool pushUndo = true) {
+  if (!g || !g->cellEditing) return;
+  const int r = g->editRow;
+  const int c = g->editCol;
+  std::wstring finalText = g->editText;
+  const bool changed = (finalText != g->editOriginalText);
+  g->cellEditing = false;
+  g->cellEditInFormulaBar = false;
+  g->editRow = g->editCol = -1;
+  g->imeCompStr.clear();
+  g->editDraggingText = false;
+  KillTimer(g->hwnd, kCaretTimerId);
+
+  if (changed && r >= 0 && r < (int)g->grid.size() && c >= 0 &&
+      c < (int)g->grid[(size_t)r].size()) {
+    if (pushUndo) pushTableUndo();
+    g->grid[(size_t)r][(size_t)c] = wideToUtf8(finalText);
+    syncActiveTableFromWorkingGrid();
+  }
+  InvalidateRect(g->hwnd, nullptr, FALSE);
+}
+
+void cancelCellEdit() {
+  if (!g || !g->cellEditing) return;
+  g->cellEditing = false;
+  g->cellEditInFormulaBar = false;
+  g->editRow = g->editCol = -1;
+  g->editText.clear();
+  g->editOriginalText.clear();
+  g->imeCompStr.clear();
+  g->editDraggingText = false;
+  KillTimer(g->hwnd, kCaretTimerId);
+  InvalidateRect(g->hwnd, nullptr, FALSE);
+}
+
+void editTableCell(int r, int c) {
+  beginCellEdit(r, c, /*clearFirst=*/false, /*inFormulaBar=*/false, -1);
+}
+
+bool cellEditHasSelection() {
+  return g && g->cellEditing && g->editSelAnchor != g->editCaret;
+}
+
+std::wstring cellEditSelectedText() {
+  if (!cellEditHasSelection()) return L"";
+  int a = std::clamp(std::min(g->editSelAnchor, g->editCaret), 0, (int)g->editText.size());
+  int b = std::clamp(std::max(g->editSelAnchor, g->editCaret), 0, (int)g->editText.size());
+  return g->editText.substr((size_t)a, (size_t)(b - a));
+}
+
+void cellEditDeleteSelected() {
+  if (!cellEditHasSelection()) return;
+  int a = std::clamp(std::min(g->editSelAnchor, g->editCaret), 0, (int)g->editText.size());
+  int b = std::clamp(std::max(g->editSelAnchor, g->editCaret), 0, (int)g->editText.size());
+  g->editText.erase((size_t)a, (size_t)(b - a));
+  g->editCaret = g->editSelAnchor = a;
+}
+
+void cellEditReplaceSelection(const std::wstring& insertText) {
+  if (!g || !g->cellEditing) return;
+  if (g->editSelAnchor != g->editCaret) cellEditDeleteSelected();
+  int pos = std::clamp(g->editCaret, 0, (int)g->editText.size());
+  g->editText.insert((size_t)pos, insertText);
+  g->editCaret = g->editSelAnchor = pos + (int)insertText.size();
+  g->caretPhase = true;
+  updateImeWindowPosition();
+  InvalidateRect(g->hwnd, nullptr, FALSE);
+}
+
+void cellEditMoveCaret(int newPos, bool extendSel) {
+  if (!g || !g->cellEditing) return;
+  newPos = std::clamp(newPos, 0, (int)g->editText.size());
+  g->editCaret = newPos;
+  if (!extendSel) g->editSelAnchor = newPos;
+  g->caretPhase = true;
+  updateImeWindowPosition();
+  InvalidateRect(g->hwnd, nullptr, FALSE);
+}
+
+void moveSelectionBy(int dr, int dc, bool extendSel) {
+  if (!g || g->grid.empty() || g->colWidths.empty()) return;
+  const int rows = (int)g->grid.size();
+  const int cols = (int)g->colWidths.size();
+  if (g->selRow < 0 || g->selCol < 0) {
+    g->selRow = g->selCol = g->selEndRow = g->selEndCol = 0;
+    ensureCellVisible(0, 0);
+    InvalidateRect(g->hwnd, nullptr, FALSE);
+    return;
+  }
+  if (extendSel) {
+    int er = (g->selEndRow >= 0 && g->selEndRow < rows) ? g->selEndRow : g->selRow;
+    int ec = (g->selEndCol >= 0 && g->selEndCol < cols) ? g->selEndCol : g->selCol;
+    er = std::clamp(er + dr, 0, rows - 1);
+    ec = std::clamp(ec + dc, 0, cols - 1);
+    g->selEndRow = er;
+    g->selEndCol = ec;
+    ensureCellVisible(er, ec);
+  } else {
+    int nr = g->selRow;
+    int nc = g->selCol;
+    tr::CellSpan cur = gridSpanAt(nr, nc);
+    if (dr > 0) nr = std::min(rows - 1, nr + std::max(1, cur.rowspan) + (dr - 1));
+    else if (dr < 0) nr = std::max(0, nr + dr);
+    if (dc > 0) nc = std::min(cols - 1, nc + std::max(1, cur.colspan) + (dc - 1));
+    else if (dc < 0) nc = std::max(0, nc + dc);
+    tr::table_edit::resolveAnchor(g->spans, nr, nc);
+    g->selRow = g->selEndRow = nr;
+    g->selCol = g->selEndCol = nc;
+    ensureCellVisible(nr, nc);
+  }
+  InvalidateRect(g->hwnd, nullptr, FALSE);
+}
+
+std::wstring readClipboardUnicodeText() {
+  std::wstring clip;
+  if (!g || !OpenClipboard(g->hwnd)) return clip;
+  if (HANDLE h = GetClipboardData(CF_UNICODETEXT)) {
+    if (auto* p = (const wchar_t*)GlobalLock(h)) {
+      clip = p;
+      GlobalUnlock(h);
+    }
+  }
+  CloseClipboard();
+  return clip;
+}
+
+bool copySelectionToClipboard() {
+  if (!g || g->grid.empty()) return false;
+  int r1 = -1, c1 = -1, r2 = -1, c2 = -1;
+  if (!getSelectionBounds(r1, c1, r2, c2)) {
+    return copyTableAsTsv();
+  }
+  // Single cell (or single merged cell): copy clean plain text
+  tr::CellSpan sp0 = gridSpanAt(r1, c1);
+  const bool isSingle = (r1 + std::max(1, sp0.rowspan) - 1 == r2 &&
+                         c1 + std::max(1, sp0.colspan) - 1 == c2);
+  if (isSingle) {
+    std::wstring text = utf8ToWide(g->grid[(size_t)r1][(size_t)c1]);
+    if (text.empty()) {
+      setInfoBar(InfoSeverity::Info, L"所选单元格为空。");
+      return false;
+    }
+    if (copyTextToClipboard(text)) {
+      setInfoBar(InfoSeverity::Success, L"已复制单元格 " + formatSelectionCoord() + L" 内容。");
+      return true;
+    }
+    setInfoBar(InfoSeverity::Error, L"复制失败：无法访问剪贴板。");
+    return false;
+  }
+
+  // Multi-cell rectangular range: build Excel-compatible TSV + HTML table
+  std::wstring tsv;
+  std::string htmlBody = "<table>";
+  for (int r = r1; r <= r2; ++r) {
+    if (r > r1) tsv += L"\r\n";
+    htmlBody += "<tr>";
+    for (int c = c1; c <= c2; ++c) {
+      if (c > c1) tsv += L"\t";
+      tr::CellSpan sp = gridSpanAt(r, c);
+      if (sp.anchorRow >= 0) continue;
+      std::wstring cell = utf8ToWide(g->grid[(size_t)r][(size_t)c]);
+      const bool needsQuotes =
+          cell.find(L'\n') != std::wstring::npos || cell.find(L'\t') != std::wstring::npos ||
+          cell.find(L'"') != std::wstring::npos;
+      if (needsQuotes) {
+        tsv.push_back(L'"');
+        for (wchar_t ch : cell) {
+          if (ch == L'"') tsv += L"\"\"";
+          else if (ch != L'\r') tsv.push_back(ch);
+        }
+        tsv.push_back(L'"');
+      } else {
+        tsv += cell;
+      }
+      int rs = std::min(r2 - r + 1, std::max(1, sp.rowspan));
+      int cs = std::min(c2 - c + 1, std::max(1, sp.colspan));
+      htmlBody += "<td";
+      if (rs > 1) htmlBody += " rowspan=\"" + std::to_string(rs) + "\"";
+      if (cs > 1) htmlBody += " colspan=\"" + std::to_string(cs) + "\"";
+      htmlBody += ">";
+      for (char ch : g->grid[(size_t)r][(size_t)c]) {
+        if (ch == '&') htmlBody += "&amp;";
+        else if (ch == '<') htmlBody += "&lt;";
+        else if (ch == '>') htmlBody += "&gt;";
+        else if (ch == '\n') htmlBody += "<br>";
+        else if (ch != '\r') htmlBody.push_back(ch);
+      }
+      htmlBody += "</td>";
+    }
+    htmlBody += "</tr>";
+  }
+  htmlBody += "</table>";
+
+  // Wrap CF_HTML header
+  std::string html;
+  {
+    const std::string pre = "<html><body><!--StartFragment-->";
+    const std::string post = "<!--EndFragment--></body></html>";
+    const std::string hdrTmpl =
+        "Version:0.9\r\nStartHTML:0000000000\r\nEndHTML:0000000000\r\n"
+        "StartFragment:0000000000\r\nEndFragment:0000000000\r\n";
+    const size_t startHtml = hdrTmpl.size();
+    const size_t startFrag = startHtml + pre.size();
+    const size_t endFrag = startFrag + htmlBody.size();
+    const size_t endHtml = endFrag + post.size();
+    char hdr[160]{};
+    std::snprintf(hdr, sizeof(hdr),
+                  "Version:0.9\r\nStartHTML:%010zu\r\nEndHTML:%010zu\r\n"
+                  "StartFragment:%010zu\r\nEndFragment:%010zu\r\n",
+                  startHtml, endHtml, startFrag, endFrag);
+    html = std::string(hdr) + pre + htmlBody + post;
+  }
+
+  if (copyTextToClipboard(tsv, html)) {
+    setInfoBar(InfoSeverity::Success,
+               L"已复制区域 " + formatSelectionCoord() + L"，可直接粘贴到 Excel / WPS。");
+    return true;
+  }
+  setInfoBar(InfoSeverity::Error, L"复制失败：无法访问剪贴板。");
+  return false;
+}
+
+void clearSelectedCells() {
+  if (!g || g->busy || g->grid.empty()) return;
+  int r1 = -1, c1 = -1, r2 = -1, c2 = -1;
+  if (!getSelectionBounds(r1, c1, r2, c2)) return;
+  bool anyNonEmpty = false;
+  for (int r = r1; r <= r2; ++r) {
+    for (int c = c1; c <= c2; ++c) {
+      if (gridSpanAt(r, c).anchorRow >= 0) continue;
+      if (!g->grid[(size_t)r][(size_t)c].empty()) {
+        anyNonEmpty = true;
+        break;
+      }
+    }
+    if (anyNonEmpty) break;
+  }
+  if (!anyNonEmpty) return;
+  pushTableUndo();
+  for (int r = r1; r <= r2; ++r) {
+    for (int c = c1; c <= c2; ++c) {
+      if (gridSpanAt(r, c).anchorRow >= 0) continue;
+      g->grid[(size_t)r][(size_t)c].clear();
+    }
+  }
+  syncActiveTableFromWorkingGrid();
+  InvalidateRect(g->hwnd, nullptr, FALSE);
+}
+
+void cutSelectionToClipboard() {
+  if (!g || g->busy || g->grid.empty()) return;
+  if (copySelectionToClipboard()) {
+    clearSelectedCells();
+    setInfoBar(InfoSeverity::Success, L"已剪切区域 " + formatSelectionCoord() + L"。");
+  }
+}
+
+bool pasteClipboardToGrid() {
+  if (!g || g->busy || g->grid.empty()) return false;
+  std::wstring clip = readClipboardUnicodeText();
+  if (clip.empty()) return false;
+  auto parsed = tr::table_edit::parseTsvClipboard(clip);
+  if (parsed.empty()) return false;
+
+  int r1 = 0, c1 = 0, r2 = 0, c2 = 0;
+  if (!getSelectionBounds(r1, c1, r2, c2)) {
+    r1 = r2 = 0;
+    c1 = c2 = 0;
+  }
+
+  pushTableUndo();
+  tr::table_edit::ensureRectangular(g->grid, g->spans);
+
+  const bool singleClipCell = (parsed.size() == 1 && parsed[0].size() == 1);
+  if (singleClipCell && (r2 > r1 || c2 > c1)) {
+    std::string val = wideToUtf8(parsed[0][0]);
+    for (int r = r1; r <= r2; ++r) {
+      for (int c = c1; c <= c2; ++c) {
+        if (gridSpanAt(r, c).anchorRow >= 0) continue;
+        g->grid[(size_t)r][(size_t)c] = val;
+      }
+    }
+  } else {
+    int pasteRows = (int)parsed.size();
+    int pasteCols = 0;
+    for (const auto& pr : parsed) pasteCols = std::max(pasteCols, (int)pr.size());
+    int needRows = r1 + pasteRows;
+    int needCols = c1 + pasteCols;
+    if (needRows > (int)g->grid.size()) {
+      tr::table_edit::insertRows(g->grid, g->spans, g->rawRowPx, (int)g->grid.size(),
+                                 needRows - (int)g->grid.size());
+    }
+    int curCols = tr::table_edit::gridCols(g->grid);
+    if (needCols > curCols) {
+      tr::table_edit::insertCols(g->grid, g->spans, g->rawColPx, curCols, needCols - curCols);
+    }
+    for (int dr = 0; dr < pasteRows; ++dr) {
+      for (int dc = 0; dc < (int)parsed[(size_t)dr].size(); ++dc) {
+        int rr = r1 + dr;
+        int cc = c1 + dc;
+        if (gridSpanAt(rr, cc).anchorRow >= 0) continue;
+        g->grid[(size_t)rr][(size_t)cc] = wideToUtf8(parsed[(size_t)dr][(size_t)dc]);
+      }
+    }
+    g->selRow = r1;
+    g->selCol = c1;
+    g->selEndRow = std::min((int)g->grid.size() - 1, r1 + pasteRows - 1);
+    g->selEndCol = std::min(tr::table_edit::gridCols(g->grid) - 1, c1 + std::max(1, pasteCols) - 1);
+  }
+  syncActiveTableFromWorkingGrid();
+  setInfoBar(InfoSeverity::Success, L"已粘贴到 " + formatSelectionCoord() + L"。");
+  InvalidateRect(g->hwnd, nullptr, FALSE);
+  return true;
+}
+
+void mergeSelectedCells() {
+  if (!g || g->busy || g->grid.empty()) return;
+  int r1 = -1, c1 = -1, r2 = -1, c2 = -1;
+  if (!getSelectionBounds(r1, c1, r2, c2)) return;
+  if (!tr::table_edit::canMergeRange(g->grid, g->spans, r1, c1, r2, c2)) return;
+  pushTableUndo();
+  if (tr::table_edit::mergeRange(g->grid, g->spans, r1, c1, r2, c2)) {
+    g->selRow = r1;
+    g->selCol = c1;
+    g->selEndRow = r2;
+    g->selEndCol = c2;
+    syncActiveTableFromWorkingGrid();
+    setInfoBar(InfoSeverity::Success, L"已合并单元格 " + formatSelectionCoord() + L"。");
+    InvalidateRect(g->hwnd, nullptr, FALSE);
+  }
+}
+
+void unmergeSelectedCells() {
+  if (!g || g->busy || g->grid.empty()) return;
+  int r1 = -1, c1 = -1, r2 = -1, c2 = -1;
+  if (!getSelectionBounds(r1, c1, r2, c2)) return;
+  if (!tr::table_edit::hasMergeInRange(g->spans, r1, c1, r2, c2)) return;
+  pushTableUndo();
+  if (tr::table_edit::unmergeRange(g->grid, g->spans, r1, c1, r2, c2)) {
+    syncActiveTableFromWorkingGrid();
+    setInfoBar(InfoSeverity::Success, L"已取消合并 " + formatSelectionCoord() + L"。");
+    InvalidateRect(g->hwnd, nullptr, FALSE);
+  }
+}
+
+void insertRowsAtSelection(bool below) {
+  if (!g || g->busy || g->grid.empty()) return;
+  int r1 = 0, c1 = 0, r2 = 0, c2 = 0;
+  if (!getSelectionBounds(r1, c1, r2, c2)) {
+    r1 = r2 = 0;
+  }
+  const int atRow = below ? (r2 + 1) : r1;
+  pushTableUndo();
+  if (tr::table_edit::insertRows(g->grid, g->spans, g->rawRowPx, atRow, 1)) {
+    g->selRow = g->selEndRow = atRow;
+    syncActiveTableFromWorkingGrid();
+    ensureCellVisible(g->selRow, std::max(0, g->selCol));
+    setInfoBar(InfoSeverity::Success, L"已插入第 " + std::to_wstring(atRow + 1) + L" 行。");
+    InvalidateRect(g->hwnd, nullptr, FALSE);
+  }
+}
+
+void deleteSelectedRows() {
+  if (!g || g->busy || g->grid.size() <= 1) return;
+  int r1 = 0, c1 = 0, r2 = 0, c2 = 0;
+  if (!getSelectionBounds(r1, c1, r2, c2)) return;
+  if (r2 - r1 + 1 >= (int)g->grid.size()) {
+    setInfoBar(InfoSeverity::Warning, L"至少保留 1 行数据。");
+    return;
+  }
+  pushTableUndo();
+  if (tr::table_edit::deleteRows(g->grid, g->spans, g->rawRowPx, r1, r2)) {
+    int nr = std::min(r1, (int)g->grid.size() - 1);
+    g->selRow = g->selEndRow = nr;
+    syncActiveTableFromWorkingGrid();
+    setInfoBar(InfoSeverity::Success, L"已删除所选行。");
+    InvalidateRect(g->hwnd, nullptr, FALSE);
+  }
+}
+
+void insertColsAtSelection(bool right) {
+  if (!g || g->busy || g->grid.empty()) return;
+  int r1 = 0, c1 = 0, r2 = 0, c2 = 0;
+  if (!getSelectionBounds(r1, c1, r2, c2)) {
+    c1 = c2 = 0;
+  }
+  const int atCol = right ? (c2 + 1) : c1;
+  pushTableUndo();
+  if (tr::table_edit::insertCols(g->grid, g->spans, g->rawColPx, atCol, 1)) {
+    g->selCol = g->selEndCol = atCol;
+    syncActiveTableFromWorkingGrid();
+    ensureCellVisible(std::max(0, g->selRow), g->selCol);
+    setInfoBar(InfoSeverity::Success, L"已插入第 " + excelColNameW(atCol) + L" 列。");
+    InvalidateRect(g->hwnd, nullptr, FALSE);
+  }
+}
+
+void deleteSelectedCols() {
+  if (!g || g->busy || g->grid.empty() || g->colWidths.size() <= 1) return;
+  int r1 = 0, c1 = 0, r2 = 0, c2 = 0;
+  if (!getSelectionBounds(r1, c1, r2, c2)) return;
+  if (c2 - c1 + 1 >= (int)g->colWidths.size()) {
+    setInfoBar(InfoSeverity::Warning, L"至少保留 1 列数据。");
+    return;
+  }
+  pushTableUndo();
+  if (tr::table_edit::deleteCols(g->grid, g->spans, g->rawColPx, c1, c2)) {
+    int nc = std::min(c1, std::max(0, tr::table_edit::gridCols(g->grid) - 1));
+    g->selCol = g->selEndCol = nc;
+    syncActiveTableFromWorkingGrid();
+    setInfoBar(InfoSeverity::Success, L"已删除所选列。");
+    InvalidateRect(g->hwnd, nullptr, FALSE);
+  }
+}
+
+void autoFitColumnWidth(int col) {
+  if (!g || g->grid.empty() || col < 0 || col >= (int)g->colWidths.size()) return;
+  pushTableUndo();
+  float bestW = 52.0f;
+  IDWriteTextFormat* fmt = g->fmtCellWrap ? g->fmtCellWrap : g->fmtBody;
+  for (size_t r = 0; r < g->grid.size(); ++r) {
+    if (col >= (int)g->grid[r].size()) continue;
+    tr::CellSpan sp = gridSpanAt((int)r, col);
+    if (sp.anchorRow >= 0 || sp.colspan > 1) continue;
+    std::wstring w = utf8ToWide(g->grid[r][(size_t)col]);
+    size_t start = 0;
+    while (start <= w.size()) {
+      size_t nl = w.find(L'\n', start);
+      std::wstring line = (nl == std::wstring::npos) ? w.substr(start) : w.substr(start, nl - start);
+      bestW = std::max(bestW, textWidth(line, fmt) + 20.0f);
+      if (nl == std::wstring::npos) break;
+      start = nl + 1;
+    }
+  }
+  bestW = std::clamp(bestW, 44.0f, 520.0f);
+  if (g->rawColPx.size() != g->colWidths.size()) g->rawColPx = g->colWidths;
+  g->rawColPx[(size_t)col] = bestW;
+  syncActiveTableFromWorkingGrid();
+  InvalidateRect(g->hwnd, nullptr, FALSE);
+}
+
+void autoFitRowHeight(int row) {
+  if (!g || row < 0 || row >= (int)g->grid.size()) return;
+  pushTableUndo();
+  if (g->rawRowPx.size() != g->grid.size()) g->rawRowPx = g->rowHeights;
+  g->rawRowPx[(size_t)row] = kGridDefaultRowH;
+  syncActiveTableFromWorkingGrid();
   InvalidateRect(g->hwnd, nullptr, FALSE);
 }
 
@@ -12374,9 +13535,36 @@ void showTableCellContextMenu(int r, int c, POINT screenPt) {
   if (!g || !g->hwnd || g->busy || g->grid.empty()) return;
   HMENU menu = CreatePopupMenu();
   if (!menu) return;
+  int r1 = r, c1 = c, r2 = r, c2 = c;
+  getSelectionBounds(r1, c1, r2, c2);
   const std::wstring coord = excelColNameW(c) + std::to_wstring(r + 1);
+  const bool canMerge = tr::table_edit::canMergeRange(g->grid, g->spans, r1, c1, r2, c2);
+  const bool canUnmerge = tr::table_edit::hasMergeInRange(g->spans, r1, c1, r2, c2);
+  const bool canDelRows = (r2 - r1 + 1) < (int)g->grid.size();
+  const bool canDelCols = (c2 - c1 + 1) < (int)g->colWidths.size();
+
   AppendMenuW(menu, MF_STRING, kCellMenuEdit, (L"编辑单元格 " + coord + L"\tF2 / 双击").c_str());
-  AppendMenuW(menu, MF_STRING, kCellMenuCopyCell, L"复制单元格\tCtrl+C");
+  AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
+  AppendMenuW(menu, MF_STRING, kCellMenuCopyCell, L"复制\tCtrl+C");
+  AppendMenuW(menu, MF_STRING, kCellMenuCut, L"剪切\tCtrl+X");
+  AppendMenuW(menu, MF_STRING, kCellMenuPaste, L"粘贴\tCtrl+V");
+  AppendMenuW(menu, MF_STRING, kCellMenuClear, L"清空内容\tDelete");
+  AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
+  AppendMenuW(menu, MF_STRING | (canMerge ? 0 : MF_GRAYED), kCellMenuMerge, L"合并单元格");
+  AppendMenuW(menu, MF_STRING | (canUnmerge ? 0 : MF_GRAYED), kCellMenuUnmerge, L"取消合并");
+  AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
+  AppendMenuW(menu, MF_STRING, kCellMenuInsertRowAbove, L"在上方插入行");
+  AppendMenuW(menu, MF_STRING, kCellMenuInsertRowBelow, L"在下方插入行");
+  AppendMenuW(menu, MF_STRING | (canDelRows ? 0 : MF_GRAYED), kCellMenuDeleteRows, L"删除所选行");
+  AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
+  AppendMenuW(menu, MF_STRING, kCellMenuInsertColLeft, L"在左侧插入列");
+  AppendMenuW(menu, MF_STRING, kCellMenuInsertColRight, L"在右侧插入列");
+  AppendMenuW(menu, MF_STRING | (canDelCols ? 0 : MF_GRAYED), kCellMenuDeleteCols, L"删除所选列");
+  AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
+  AppendMenuW(menu, MF_STRING | (!g->tableUndoStack.empty() ? 0 : MF_GRAYED), kCellMenuUndo,
+              L"撤销\tCtrl+Z");
+  AppendMenuW(menu, MF_STRING | (!g->tableRedoStack.empty() ? 0 : MF_GRAYED), kCellMenuRedo,
+              L"重做\tCtrl+Y");
   AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
   AppendMenuW(menu, MF_STRING, kCellMenuCopyRow,
               (L"复制第 " + std::to_wstring(r + 1) + L" 行").c_str());
@@ -13172,13 +14360,46 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
           if (g->selRow >= 0 && g->selCol >= 0) editTableCell(g->selRow, g->selCol);
           return 0;
         case kCellMenuCopyCell:
-          if (g->selRow >= 0 && g->selRow < (int)g->grid.size() && g->selCol >= 0 &&
-              g->selCol < (int)g->grid[g->selRow].size()) {
-            std::wstring text = utf8ToWide(g->grid[g->selRow][g->selCol]);
-            if (text.empty()) setInfoBar(InfoSeverity::Info, L"该单元格为空。");
-            else if (copyTextToClipboard(text)) setInfoBar(InfoSeverity::Success, L"已复制单元格内容：" + text);
-            else setInfoBar(InfoSeverity::Error, L"复制失败：无法访问剪贴板。");
-          }
+          copySelectionToClipboard();
+          return 0;
+        case kCellMenuCut:
+          cutSelectionToClipboard();
+          return 0;
+        case kCellMenuPaste:
+          pasteClipboardToGrid();
+          return 0;
+        case kCellMenuClear:
+          clearSelectedCells();
+          return 0;
+        case kCellMenuMerge:
+          mergeSelectedCells();
+          return 0;
+        case kCellMenuUnmerge:
+          unmergeSelectedCells();
+          return 0;
+        case kCellMenuInsertRowAbove:
+          insertRowsAtSelection(false);
+          return 0;
+        case kCellMenuInsertRowBelow:
+          insertRowsAtSelection(true);
+          return 0;
+        case kCellMenuDeleteRows:
+          deleteSelectedRows();
+          return 0;
+        case kCellMenuInsertColLeft:
+          insertColsAtSelection(false);
+          return 0;
+        case kCellMenuInsertColRight:
+          insertColsAtSelection(true);
+          return 0;
+        case kCellMenuDeleteCols:
+          deleteSelectedCols();
+          return 0;
+        case kCellMenuUndo:
+          undoTableEdit();
+          return 0;
+        case kCellMenuRedo:
+          redoTableEdit();
           return 0;
         case kCellMenuCopyRow:
           if (g->selRow >= 0) copyTableRow(g->selRow);
@@ -13619,6 +14840,107 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
         return 0;
       }
 
+      if (g->cellEditing && g->editDraggingText) {
+        int pos = g->cellEditInFormulaBar ? computeFormulaBarCaretAtX(dp.x)
+                                          : computeInlineEditorCaretAtPoint(dp);
+        if (pos != g->editCaret) {
+          g->editCaret = pos;
+          g->caretPhase = true;
+          InvalidateRect(hwnd, nullptr, FALSE);
+        }
+        return 0;
+      }
+
+      if (g->gridDrag != AppState::GridDragMode::None) {
+        const D2D1_RECT_F& body = g->layout.tableBody;
+        if (g->gridDrag == AppState::GridDragMode::ResizeCol &&
+            g->resizeIndex >= 0 && g->resizeIndex < (int)g->colWidths.size()) {
+          if (!g->resizePushedUndo) {
+            pushTableUndo();
+            g->resizePushedUndo = true;
+          }
+          TableMetrics tm = computeTableMetrics(body);
+          const float baseScale = computeTableBaseColScale(tm.viewW) * tm.zoom;
+          const float delta = (baseScale > 1e-4f) ? ((dp.x - g->resizeStartDip) / baseScale) : 0.0f;
+          float newW = std::clamp(g->resizeStartSize + delta, 36.0f, 640.0f);
+          if (g->rawColPx.size() != g->colWidths.size()) g->rawColPx = g->colWidths;
+          g->rawColPx[(size_t)g->resizeIndex] = newW;
+          syncActiveTableFromWorkingGrid();
+          InvalidateRect(hwnd, nullptr, FALSE);
+          return 0;
+        }
+        if (g->gridDrag == AppState::GridDragMode::ResizeRow &&
+            g->resizeIndex >= 0 && g->resizeIndex < (int)g->grid.size()) {
+          if (!g->resizePushedUndo) {
+            pushTableUndo();
+            g->resizePushedUndo = true;
+          }
+          TableMetrics tm = computeTableMetrics(body);
+          const float baseRowScale = std::clamp(computeTableBaseColScale(tm.viewW), 0.85f, 1.25f) * tm.zoom;
+          const float delta = (baseRowScale > 1e-4f) ? ((dp.y - g->resizeStartDip) / baseRowScale) : 0.0f;
+          float newH = std::clamp(g->resizeStartSize + delta, 22.0f, 360.0f);
+          if (g->rawRowPx.size() != g->grid.size()) g->rawRowPx = g->rowHeights;
+          g->rawRowPx[(size_t)g->resizeIndex] = newH;
+          syncActiveTableFromWorkingGrid();
+          InvalidateRect(hwnd, nullptr, FALSE);
+          return 0;
+        }
+        // Auto-scroll gently when dragging near data viewport edges
+        const float dataL = body.left + kGridGutterW;
+        const float dataT = body.top + kGridColHeaderH;
+        const float dataR = body.right - kGridSbSize;
+        const float dataB = body.bottom - kGridSbSize;
+        if (dp.x > dataR - 12.0f) g->scrollX = std::min(g->maxScrollX, g->scrollX + 18.0f);
+        else if (dp.x < dataL + 12.0f) g->scrollX = std::max(0.0f, g->scrollX - 18.0f);
+        if (dp.y > dataB - 12.0f) g->scrollY = std::min(g->maxScrollY, g->scrollY + 18.0f);
+        else if (dp.y < dataT + 12.0f) g->scrollY = std::max(0.0f, g->scrollY - 18.0f);
+
+        int r = -1, c = -1;
+        if (hitTableCellClamped(dp.x, dp.y, r, c)) {
+          if (g->gridDrag == AppState::GridDragMode::SelectCells) {
+            if (r != g->selEndRow || c != g->selEndCol) {
+              g->selEndRow = r;
+              g->selEndCol = c;
+              InvalidateRect(hwnd, nullptr, FALSE);
+            }
+          } else if (g->gridDrag == AppState::GridDragMode::SelectRows) {
+            if (r != g->selEndRow) {
+              g->selEndRow = r;
+              g->selEndCol = (int)g->colWidths.size() - 1;
+              InvalidateRect(hwnd, nullptr, FALSE);
+            }
+          } else if (g->gridDrag == AppState::GridDragMode::SelectCols) {
+            if (c != g->selEndCol) {
+              g->selEndCol = c;
+              g->selEndRow = (int)g->grid.size() - 1;
+              InvalidateRect(hwnd, nullptr, FALSE);
+            }
+          } else if (g->gridDrag == AppState::GridDragMode::FillHandle) {
+            int sr1 = 0, sc1 = 0, sr2 = 0, sc2 = 0;
+            if (getSelectionBounds(sr1, sc1, sr2, sc2)) {
+              int dRow = (r > sr2) ? (r - sr2) : ((r < sr1) ? (sr1 - r) : 0);
+              int dCol = (c > sc2) ? (c - sc2) : ((c < sc1) ? (sc1 - c) : 0);
+              int nr = (dRow >= dCol) ? r : sr2;
+              int nc = (dCol > dRow) ? c : sc2;
+              if (dRow == 0 && dCol == 0) {
+                nr = sr2;
+                nc = sc2;
+              } else if (dRow >= dCol) {
+                nc = sc2;
+              } else {
+                nr = sr2;
+              }
+              if (nr != g->fillEndRow || nc != g->fillEndCol) {
+                g->fillEndRow = nr;
+                g->fillEndCol = nc;
+                InvalidateRect(hwnd, nullptr, FALSE);
+              }
+            }
+          }
+        }
+        return 0;
+      }
+
       if (g->openCombo >= 0) {
         int item = hitPopupItem(dp.x, dp.y);
         if (item != g->hotPopupItem) {
@@ -13908,6 +15230,36 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
       }
 
       int ctrl = hitControl(dp.x, dp.y);
+      if (g->cellEditing) {
+        const bool inFormula = ptInRect(g->layout.tableFormulaInput, dp.x, dp.y);
+        const bool inInline = !g->cellEditInFormulaBar &&
+                              ptInRect(g->activeCellEditorRect, dp.x, dp.y);
+        if (inFormula) {
+          g->cellEditInFormulaBar = true;
+          int pos = computeFormulaBarCaretAtX(dp.x);
+          bool shiftDown = (GetKeyState(VK_SHIFT) & 0x8000) != 0;
+          g->editCaret = pos;
+          if (!shiftDown) g->editSelAnchor = pos;
+          g->editDraggingText = true;
+          g->caretPhase = true;
+          updateImeWindowPosition();
+          InvalidateRect(hwnd, nullptr, FALSE);
+          return 0;
+        }
+        if (inInline) {
+          int pos = computeInlineEditorCaretAtPoint(dp);
+          bool shiftDown = (GetKeyState(VK_SHIFT) & 0x8000) != 0;
+          g->editCaret = pos;
+          if (!shiftDown) g->editSelAnchor = pos;
+          g->editDraggingText = true;
+          g->caretPhase = true;
+          updateImeWindowPosition();
+          InvalidateRect(hwnd, nullptr, FALSE);
+          return 0;
+        }
+        commitCellEdit();
+      }
+
       if (g->focusEdit >= 0 && ctrl != g->focusEdit) {
         g->controls[g->focusEdit].focused = false;
         g->focusEdit = -1;
@@ -14066,11 +15418,97 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
         return 0;
       }
 
-      int r = -1, c = -1;
-      if (hitTableCell(dp.x, dp.y, r, c)) {
-        g->selRow = r;
-        g->selCol = c;
-        InvalidateRect(hwnd, nullptr, FALSE);
+      if (!g->busy && !g->grid.empty()) {
+        const bool shiftDown = (GetKeyState(VK_SHIFT) & 0x8000) != 0;
+        if (ptInRect(g->layout.tableFormulaInput, dp.x, dp.y)) {
+          int r = (g->selRow >= 0 && g->selRow < (int)g->grid.size()) ? g->selRow : 0;
+          int c = (g->selCol >= 0 && g->selCol < (int)g->colWidths.size()) ? g->selCol : 0;
+          beginCellEdit(r, c, /*clearFirst=*/false, /*inFormulaBar=*/true, -1);
+          int pos = computeFormulaBarCaretAtX(dp.x);
+          g->editCaret = g->editSelAnchor = pos;
+          g->editDraggingText = true;
+          updateImeWindowPosition();
+          InvalidateRect(hwnd, nullptr, FALSE);
+          return 0;
+        }
+        int resizeIdx = -1;
+        if (hitTableColResizeBorder(dp.x, dp.y, resizeIdx)) {
+          g->gridDrag = AppState::GridDragMode::ResizeCol;
+          g->resizeIndex = resizeIdx;
+          g->resizeStartDip = dp.x;
+          g->resizeStartSize = g->colWidths[(size_t)resizeIdx];
+          g->resizePushedUndo = false;
+          return 0;
+        }
+        if (hitTableRowResizeBorder(dp.x, dp.y, resizeIdx)) {
+          g->gridDrag = AppState::GridDragMode::ResizeRow;
+          g->resizeIndex = resizeIdx;
+          g->resizeStartDip = dp.y;
+          g->resizeStartSize = g->rowHeights[(size_t)resizeIdx];
+          g->resizePushedUndo = false;
+          return 0;
+        }
+        if (hitTableFillHandle(dp.x, dp.y)) {
+          int sr1 = 0, sc1 = 0, sr2 = 0, sc2 = 0;
+          if (getSelectionBounds(sr1, sc1, sr2, sc2)) {
+            g->gridDrag = AppState::GridDragMode::FillHandle;
+            g->fillEndRow = sr2;
+            g->fillEndCol = sc2;
+            InvalidateRect(hwnd, nullptr, FALSE);
+            return 0;
+          }
+        }
+        if (hitTableCorner(dp.x, dp.y)) {
+          g->selRow = 0;
+          g->selCol = 0;
+          g->selEndRow = (int)g->grid.size() - 1;
+          g->selEndCol = (int)g->colWidths.size() - 1;
+          InvalidateRect(hwnd, nullptr, FALSE);
+          return 0;
+        }
+        int hdrIdx = -1;
+        if (hitTableColHeader(dp.x, dp.y, hdrIdx)) {
+          if (shiftDown && g->selCol >= 0) {
+            g->selRow = 0;
+            g->selEndRow = (int)g->grid.size() - 1;
+            g->selEndCol = hdrIdx;
+          } else {
+            g->selRow = 0;
+            g->selEndRow = (int)g->grid.size() - 1;
+            g->selCol = g->selEndCol = hdrIdx;
+          }
+          g->gridDrag = AppState::GridDragMode::SelectCols;
+          InvalidateRect(hwnd, nullptr, FALSE);
+          return 0;
+        }
+        if (hitTableRowHeader(dp.x, dp.y, hdrIdx)) {
+          if (shiftDown && g->selRow >= 0) {
+            g->selCol = 0;
+            g->selEndCol = (int)g->colWidths.size() - 1;
+            g->selEndRow = hdrIdx;
+          } else {
+            g->selCol = 0;
+            g->selEndCol = (int)g->colWidths.size() - 1;
+            g->selRow = g->selEndRow = hdrIdx;
+          }
+          g->gridDrag = AppState::GridDragMode::SelectRows;
+          InvalidateRect(hwnd, nullptr, FALSE);
+          return 0;
+        }
+        int r = -1, c = -1;
+        if (hitTableCell(dp.x, dp.y, r, c)) {
+          if (shiftDown && g->selRow >= 0 && g->selCol >= 0) {
+            g->selEndRow = r;
+            g->selEndCol = c;
+          } else {
+            g->selRow = g->selEndRow = r;
+            g->selCol = g->selEndCol = c;
+          }
+          g->gridDrag = AppState::GridDragMode::SelectCells;
+          SetFocus(hwnd);
+          InvalidateRect(hwnd, nullptr, FALSE);
+          return 0;
+        }
       }
       return 0;
     }
@@ -14104,9 +15542,28 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
         }
         return 0;
       }
+      if (g->cellEditing) {
+        if ((g->cellEditInFormulaBar && ptInRect(g->layout.tableFormulaInput, dp.x, dp.y)) ||
+            (!g->cellEditInFormulaBar && ptInRect(g->activeCellEditorRect, dp.x, dp.y))) {
+          g->editSelAnchor = 0;
+          g->editCaret = (int)g->editText.size();
+          InvalidateRect(hwnd, nullptr, FALSE);
+          return 0;
+        }
+        commitCellEdit();
+      }
+      int resizeIdx = -1;
+      if (hitTableColResizeBorder(dp.x, dp.y, resizeIdx)) {
+        autoFitColumnWidth(resizeIdx);
+        return 0;
+      }
+      if (hitTableRowResizeBorder(dp.x, dp.y, resizeIdx)) {
+        autoFitRowHeight(resizeIdx);
+        return 0;
+      }
       int r = -1, c = -1;
       if (hitTableCell(dp.x, dp.y, r, c) && c < (int)g->grid[r].size()) {
-        editTableCell(r, c);
+        beginCellEdit(r, c, /*clearFirst=*/false, /*inFormulaBar=*/false, -1);
         return 0;
       }
       return 0;
@@ -14159,15 +15616,48 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
       }
       POINT pt{GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)};
       D2D1_POINT_2F dp = clientPxToDip(pt);
-      int r = -1, c = -1;
-      if (!g->busy && hitTableCell(dp.x, dp.y, r, c)) {
-        g->selRow = r;
-        g->selCol = c;
-        InvalidateRect(hwnd, nullptr, FALSE);
-        POINT screenPt = pt;
-        ClientToScreen(hwnd, &screenPt);
-        showTableCellContextMenu(r, c, screenPt);
-        return 0;
+      if (!g->busy && !g->grid.empty()) {
+        if (g->cellEditing) commitCellEdit();
+        int r = -1, c = -1;
+        int hdrIdx = -1;
+        bool showMenu = false;
+        if (hitTableRowHeader(dp.x, dp.y, hdrIdx)) {
+          int r1 = -1, c1 = -1, r2 = -1, c2 = -1;
+          if (!getSelectionBounds(r1, c1, r2, c2) || hdrIdx < r1 || hdrIdx > r2 ||
+              c1 != 0 || c2 != (int)g->colWidths.size() - 1) {
+            g->selRow = g->selEndRow = hdrIdx;
+            g->selCol = 0;
+            g->selEndCol = (int)g->colWidths.size() - 1;
+          }
+          r = hdrIdx;
+          c = 0;
+          showMenu = true;
+        } else if (hitTableColHeader(dp.x, dp.y, hdrIdx)) {
+          int r1 = -1, c1 = -1, r2 = -1, c2 = -1;
+          if (!getSelectionBounds(r1, c1, r2, c2) || hdrIdx < c1 || hdrIdx > c2 ||
+              r1 != 0 || r2 != (int)g->grid.size() - 1) {
+            g->selCol = g->selEndCol = hdrIdx;
+            g->selRow = 0;
+            g->selEndRow = (int)g->grid.size() - 1;
+          }
+          r = 0;
+          c = hdrIdx;
+          showMenu = true;
+        } else if (hitTableCell(dp.x, dp.y, r, c)) {
+          int r1 = -1, c1 = -1, r2 = -1, c2 = -1;
+          if (!getSelectionBounds(r1, c1, r2, c2) || r < r1 || r > r2 || c < c1 || c > c2) {
+            g->selRow = g->selEndRow = r;
+            g->selCol = g->selEndCol = c;
+          }
+          showMenu = true;
+        }
+        if (showMenu) {
+          InvalidateRect(hwnd, nullptr, FALSE);
+          POINT screenPt = pt;
+          ClientToScreen(hwnd, &screenPt);
+          showTableCellContextMenu(r, c, screenPt);
+          return 0;
+        }
       }
       return 0;
     }
@@ -14394,10 +15884,13 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
         return 0;
       }
       int ctrl = g->activeCtrl;
+      const bool finishedEditTextDrag = g->editDraggingText;
+      const AppState::GridDragMode finishedGridDrag = g->gridDrag;
       bool wasAuxDrag = g->splitterDragging || g->panningPreview || g->sidebarThumbDown ||
                         g->vThumbDown || g->hThumbDown || g->previewVThumbDown ||
                         g->editingStroke || g->editingCrop ||
-                        g->editSliderDragging || g->compareSplitDragging || g->editCompareHolding;
+                        g->editSliderDragging || g->compareSplitDragging || g->editCompareHolding ||
+                        finishedEditTextDrag || (finishedGridDrag != AppState::GridDragMode::None);
       const bool finishedStroke = g->editingStroke;
       const bool finishedCrop = g->editingCrop;
       const bool finishedCompare = g->editCompareHolding;
@@ -14417,7 +15910,37 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
       g->vThumbDown = false;
       g->hThumbDown = false;
       g->previewVThumbDown = false;
+      g->editDraggingText = false;
+      g->gridDrag = AppState::GridDragMode::None;
+      g->resizeIndex = -1;
+      g->resizePushedUndo = false;
       ReleaseCapture();
+      if (finishedGridDrag == AppState::GridDragMode::FillHandle) {
+        int sr1 = 0, sc1 = 0, sr2 = 0, sc2 = 0;
+        if (getSelectionBounds(sr1, sc1, sr2, sc2) && g->fillEndRow >= 0 && g->fillEndCol >= 0) {
+          int dr1 = std::min(sr1, g->fillEndRow);
+          int dr2 = std::max(sr2, g->fillEndRow);
+          int dc1 = std::min(sc1, g->fillEndCol);
+          int dc2 = std::max(sc2, g->fillEndCol);
+          if (dr1 != sr1 || dr2 != sr2 || dc1 != sc1 || dc2 != sc2) {
+            pushTableUndo();
+            if (tr::table_edit::fillRangeFromSource(g->grid, g->spans, sr1, sc1, sr2, sc2,
+                                                    dr1, dc1, dr2, dc2)) {
+              g->selRow = dr1;
+              g->selCol = dc1;
+              g->selEndRow = dr2;
+              g->selEndCol = dc2;
+              syncActiveTableFromWorkingGrid();
+              setInfoBar(InfoSeverity::Success, L"已自动填充区域 " + formatSelectionCoord() + L"。");
+            } else if (!g->tableUndoStack.empty()) {
+              g->tableUndoStack.pop_back();
+            }
+          }
+        }
+        g->fillEndRow = g->fillEndCol = -1;
+        InvalidateRect(hwnd, nullptr, FALSE);
+        return 0;
+      }
       if (finishedCompare && ctrl >= 0 && ctrl < (int)g->controls.size()) {
         g->controls[ctrl].down = false;
       }
@@ -14661,6 +16184,14 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
         }
         return 0;
       }
+      if (g->cellEditing) {
+        wchar_t ch = (wchar_t)wParam;
+        if (ch >= 0x20 && ch != 0x7F) {
+          g->imeCompStr.clear();
+          cellEditReplaceSelection(std::wstring(1, ch));
+        }
+        return 0;
+      }
       if (g->focusEdit >= 0 && g->focusEdit < (int)g->controls.size() &&
           g->controls[g->focusEdit].enabled) {
         Ctrl& e = g->controls[g->focusEdit];
@@ -14686,10 +16217,72 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
         }
         return 0;
       }
+      if (!g->busy && !g->grid.empty() && !g->closeDialogOpen && !g->updateDialogOpen &&
+          !g->offlineDialogOpen && !g->settingsOpen && g->openCombo < 0 &&
+          g->selRow >= 0 && g->selCol >= 0) {
+        bool ctrlDown = (GetKeyState(VK_CONTROL) & 0x8000) != 0;
+        bool altDown = (GetKeyState(VK_MENU) & 0x8000) != 0;
+        wchar_t ch = (wchar_t)wParam;
+        if (!ctrlDown && !altDown && ch >= 0x20 && ch != 0x7F) {
+          beginCellEdit(g->selRow, g->selCol, /*clearFirst=*/true, /*inFormulaBar=*/false, 0);
+          cellEditReplaceSelection(std::wstring(1, ch));
+          return 0;
+        }
+      }
+      break;
+    }
+
+    case WM_IME_STARTCOMPOSITION: {
+      if (!g->inputModal.open && !g->closeDialogOpen && !g->updateDialogOpen &&
+          !g->offlineDialogOpen && !g->settingsOpen && g->focusEdit < 0 &&
+          !g->busy && !g->grid.empty() && g->selRow >= 0 && g->selCol >= 0) {
+        if (!g->cellEditing) {
+          beginCellEdit(g->selRow, g->selCol, /*clearFirst=*/true, /*inFormulaBar=*/false, 0);
+        } else {
+          cellEditDeleteSelected();
+        }
+        updateImeWindowPosition();
+      }
+      break;
+    }
+
+    case WM_IME_COMPOSITION: {
+      if (g->cellEditing) {
+        HIMC himc = ImmGetContext(hwnd);
+        if (himc) {
+          if (lParam & GCS_COMPSTR) {
+            LONG bytes = ImmGetCompositionStringW(himc, GCS_COMPSTR, nullptr, 0);
+            if (bytes > 0) {
+              std::wstring comp((size_t)(bytes / (LONG)sizeof(wchar_t)), L'\0');
+              ImmGetCompositionStringW(himc, GCS_COMPSTR, &comp[0], (DWORD)bytes);
+              g->imeCompStr = std::move(comp);
+            } else {
+              g->imeCompStr.clear();
+            }
+          }
+          if (lParam & GCS_RESULTSTR) {
+            g->imeCompStr.clear();
+          }
+          ImmReleaseContext(hwnd, himc);
+        }
+        updateImeWindowPosition();
+        InvalidateRect(hwnd, nullptr, FALSE);
+      }
+      break;
+    }
+
+    case WM_IME_ENDCOMPOSITION: {
+      if (g->cellEditing && !g->imeCompStr.empty()) {
+        g->imeCompStr.clear();
+        InvalidateRect(hwnd, nullptr, FALSE);
+      }
       break;
     }
 
     case WM_KILLFOCUS:
+      if (g->cellEditing) {
+        commitCellEdit();
+      }
       if (g->focusEdit >= 0) {
         g->controls[g->focusEdit].focused = false;
         g->focusEdit = -1;
@@ -14897,6 +16490,141 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
         return 0;
       }
       bool ctrlDown = (GetKeyState(VK_CONTROL) & 0x8000) != 0;
+      bool shiftDown = (GetKeyState(VK_SHIFT) & 0x8000) != 0;
+      bool altDown = (GetKeyState(VK_MENU) & 0x8000) != 0;
+      if (g->cellEditing) {
+        UINT evk = resolveVirtualKey(wParam, lParam);
+        if (evk == VK_ESCAPE) {
+          cancelCellEdit();
+          return 0;
+        }
+        if (evk == VK_RETURN) {
+          if (altDown) {
+            // Excel Alt+Enter: insert newline inside the cell
+            cellEditReplaceSelection(L"\n");
+            return 0;
+          }
+          commitCellEdit();
+          moveSelectionBy(shiftDown ? -1 : 1, 0, false);
+          return 0;
+        }
+        if (evk == VK_TAB) {
+          commitCellEdit();
+          moveSelectionBy(0, shiftDown ? -1 : 1, false);
+          return 0;
+        }
+        if (msg == WM_SYSKEYDOWN) return 0;
+        if (evk == VK_BACK) {
+          if (cellEditHasSelection()) {
+            cellEditDeleteSelected();
+          } else if (g->editCaret > 0) {
+            g->editText.erase((size_t)(g->editCaret - 1), 1);
+            g->editCaret--;
+            g->editSelAnchor = g->editCaret;
+          }
+          g->caretPhase = true;
+          updateImeWindowPosition();
+          InvalidateRect(hwnd, nullptr, FALSE);
+          return 0;
+        }
+        if (evk == VK_DELETE) {
+          if (cellEditHasSelection()) {
+            cellEditDeleteSelected();
+          } else if (g->editCaret < (int)g->editText.size()) {
+            g->editText.erase((size_t)g->editCaret, 1);
+          }
+          g->caretPhase = true;
+          updateImeWindowPosition();
+          InvalidateRect(hwnd, nullptr, FALSE);
+          return 0;
+        }
+        if (evk == VK_LEFT) {
+          if (!shiftDown && cellEditHasSelection()) {
+            cellEditMoveCaret(std::min(g->editSelAnchor, g->editCaret), false);
+          } else {
+            cellEditMoveCaret(g->editCaret - 1, shiftDown);
+          }
+          return 0;
+        }
+        if (evk == VK_RIGHT) {
+          if (!shiftDown && cellEditHasSelection()) {
+            cellEditMoveCaret(std::max(g->editSelAnchor, g->editCaret), false);
+          } else {
+            cellEditMoveCaret(g->editCaret + 1, shiftDown);
+          }
+          return 0;
+        }
+        if (evk == VK_HOME) {
+          cellEditMoveCaret(0, shiftDown);
+          return 0;
+        }
+        if (evk == VK_END) {
+          cellEditMoveCaret((int)g->editText.size(), shiftDown);
+          return 0;
+        }
+        if (evk == VK_UP || evk == VK_DOWN) {
+          if (g->editText.find(L'\n') == std::wstring::npos) {
+            commitCellEdit();
+            moveSelectionBy(evk == VK_DOWN ? 1 : -1, 0, false);
+          } else {
+            cellEditMoveCaret(evk == VK_UP ? 0 : (int)g->editText.size(), shiftDown);
+          }
+          return 0;
+        }
+        if (ctrlDown && evk == 'A') {
+          g->editSelAnchor = 0;
+          g->editCaret = (int)g->editText.size();
+          g->caretPhase = true;
+          InvalidateRect(hwnd, nullptr, FALSE);
+          return 0;
+        }
+        if (ctrlDown && evk == 'C') {
+          std::wstring txt = cellEditHasSelection() ? cellEditSelectedText() : g->editText;
+          if (!txt.empty()) copyTextToClipboard(txt);
+          return 0;
+        }
+        if (ctrlDown && evk == 'X') {
+          std::wstring txt = cellEditHasSelection() ? cellEditSelectedText() : g->editText;
+          if (!txt.empty()) copyTextToClipboard(txt);
+          if (cellEditHasSelection()) {
+            cellEditDeleteSelected();
+          } else {
+            g->editText.clear();
+            g->editCaret = g->editSelAnchor = 0;
+          }
+          g->caretPhase = true;
+          InvalidateRect(hwnd, nullptr, FALSE);
+          return 0;
+        }
+        if (ctrlDown && evk == 'V') {
+          std::wstring clip = readClipboardUnicodeText();
+          if (!clip.empty()) {
+            std::wstring cleaned;
+            cleaned.reserve(clip.size());
+            for (wchar_t ch : clip) {
+              if (ch != L'\r') cleaned.push_back(ch);
+            }
+            cellEditReplaceSelection(cleaned);
+          }
+          return 0;
+        }
+        return 0;
+      }
+      if (msg != WM_SYSKEYDOWN && g->focusEdit < 0 && ctrlDown && !g->busy) {
+        UINT zvk = resolveVirtualKey(wParam, lParam);
+        if (zvk == 'Z' && shiftDown && !g->editBarOpen && !g->tableRedoStack.empty()) {
+          redoTableEdit();
+          return 0;
+        }
+        if (zvk == 'Y' && !shiftDown && !g->editBarOpen && !g->tableRedoStack.empty()) {
+          redoTableEdit();
+          return 0;
+        }
+        if (zvk == 'Z' && !shiftDown && !g->editBarOpen && !g->tableUndoStack.empty()) {
+          undoTableEdit();
+          return 0;
+        }
+      }
       if (msg != WM_SYSKEYDOWN && g->focusEdit < 0 && ctrlDown && wParam == 'Z' && !g->busy &&
           !g->editUndoStack.empty()) {
         undoImageEdit();
@@ -15001,6 +16729,7 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
           cancelRecognition();
         } else if (g->selRow >= 0) {
           g->selRow = g->selCol = -1;
+          g->selEndRow = g->selEndCol = -1;
           InvalidateRect(hwnd, nullptr, FALSE);
         }
         return 0;
@@ -15082,7 +16811,19 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
         return 0;
       }
       if (g->shortcuts[kScPasteImage].matches(mods, vk)) {
-        if (!g->busy) pasteImageFromClipboard();
+        if (!g->busy) {
+          // When a table cell is selected and clipboard holds text (not an image/file),
+          // paste directly into the table like Excel; otherwise paste image for recognition.
+          bool hasImgClip = IsClipboardFormatAvailable(CF_BITMAP) ||
+                            IsClipboardFormatAvailable(CF_DIB) ||
+                            IsClipboardFormatAvailable(CF_HDROP);
+          if (!g->grid.empty() && g->selRow >= 0 && g->selCol >= 0 && !hasImgClip &&
+              IsClipboardFormatAvailable(CF_UNICODETEXT)) {
+            pasteClipboardToGrid();
+          } else {
+            pasteImageFromClipboard();
+          }
+        }
         return 0;
       }
       if (g->shortcuts[kScExportXlsx].matches(mods, vk)) {
@@ -15091,18 +16832,7 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
       }
       if (g->shortcuts[kScCopyResult].matches(mods, vk)) {
         if (!g->grid.empty()) {
-          if (g->selRow >= 0 && g->selRow < (int)g->grid.size() && g->selCol >= 0 &&
-              g->selCol < (int)g->grid[g->selRow].size()) {
-            std::wstring text = utf8ToWide(g->grid[g->selRow][g->selCol]);
-            if (text.empty())
-              setInfoBar(InfoSeverity::Info, L"该单元格为空。");
-            else if (copyTextToClipboard(text))
-              setInfoBar(InfoSeverity::Success, L"已复制单元格内容：" + text);
-            else
-              setInfoBar(InfoSeverity::Error, L"复制失败：无法访问剪贴板。");
-          } else {
-            copyTableAsTsv();
-          }
+          copySelectionToClipboard();
         }
         return 0;
       }
@@ -15117,8 +16847,60 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
         }
       }
       if (!g->busy && !g->grid.empty()) {
-        if (mods == 0 && (vk == VK_F2 || vk == VK_RETURN) && g->selRow >= 0 && g->selCol >= 0) {
+        if (mods == MOD_CONTROL && vk == 'A') {
+          g->selRow = 0;
+          g->selCol = 0;
+          g->selEndRow = (int)g->grid.size() - 1;
+          g->selEndCol = (int)g->colWidths.size() - 1;
+          InvalidateRect(hwnd, nullptr, FALSE);
+          return 0;
+        }
+        if (mods == MOD_CONTROL && vk == 'X' && g->selRow >= 0 && g->selCol >= 0) {
+          cutSelectionToClipboard();
+          return 0;
+        }
+        if (mods == 0 && vk == VK_F2 && g->selRow >= 0 && g->selCol >= 0) {
           editTableCell(g->selRow, g->selCol);
+          return 0;
+        }
+        if ((mods == 0 || mods == MOD_SHIFT) && vk == VK_RETURN && g->selRow >= 0 && g->selCol >= 0) {
+          moveSelectionBy(mods == MOD_SHIFT ? -1 : 1, 0, false);
+          return 0;
+        }
+        if ((mods == 0 || mods == MOD_SHIFT) && vk == VK_TAB) {
+          moveSelectionBy(0, mods == MOD_SHIFT ? -1 : 1, false);
+          return 0;
+        }
+        if (mods == 0 && vk == VK_DELETE && g->selRow >= 0 && g->selCol >= 0) {
+          clearSelectedCells();
+          return 0;
+        }
+        if (mods == 0 && vk == VK_BACK && g->selRow >= 0 && g->selCol >= 0) {
+          beginCellEdit(g->selRow, g->selCol, /*clearFirst=*/true, /*inFormulaBar=*/false, 0);
+          return 0;
+        }
+        if (vk == VK_HOME && g->selRow >= 0) {
+          if (mods == MOD_CONTROL) {
+            g->selRow = g->selEndRow = 0;
+            g->selCol = g->selEndCol = 0;
+          } else if (mods == 0) {
+            g->selCol = g->selEndCol = 0;
+            g->selEndRow = g->selRow;
+          }
+          ensureCellVisible(g->selRow, g->selCol);
+          InvalidateRect(hwnd, nullptr, FALSE);
+          return 0;
+        }
+        if (vk == VK_END && g->selRow >= 0) {
+          if (mods == MOD_CONTROL) {
+            g->selRow = g->selEndRow = (int)g->grid.size() - 1;
+            g->selCol = g->selEndCol = (int)g->colWidths.size() - 1;
+          } else if (mods == 0) {
+            g->selCol = g->selEndCol = (int)g->colWidths.size() - 1;
+            g->selEndRow = g->selRow;
+          }
+          ensureCellVisible(g->selRow, g->selCol);
+          InvalidateRect(hwnd, nullptr, FALSE);
           return 0;
         }
         if ((mods == MOD_CONTROL || mods == (MOD_CONTROL | MOD_SHIFT)) &&
@@ -15134,44 +16916,12 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
           onCommand(kCtrlTableZoom100);
           return 0;
         }
-        if (mods == 0 && (vk == VK_UP || vk == VK_DOWN || vk == VK_LEFT || vk == VK_RIGHT)) {
-          const int rows = (int)g->grid.size();
-          const int cols = (int)g->colWidths.size();
-          if (rows > 0 && cols > 0) {
-            int nr = g->selRow < 0 ? 0 : g->selRow;
-            int nc = g->selCol < 0 ? 0 : g->selCol;
-            if (g->selRow >= 0 && g->selCol >= 0) {
-              tr::CellSpan cur = gridSpanAt(nr, nc);
-              const int dr = (vk == VK_DOWN) ? 1 : (vk == VK_UP ? -1 : 0);
-              const int dc = (vk == VK_RIGHT) ? 1 : (vk == VK_LEFT ? -1 : 0);
-              if (dr > 0) nr = std::min(rows - 1, nr + std::max(1, cur.rowspan));
-              else if (dr < 0) nr = std::max(0, nr - 1);
-              if (dc > 0) nc = std::min(cols - 1, nc + std::max(1, cur.colspan));
-              else if (dc < 0) nc = std::max(0, nc - 1);
-              tr::CellSpan dst = gridSpanAt(nr, nc);
-              if (dst.anchorRow >= 0) {
-                nr = dst.anchorRow;
-                nc = dst.anchorCol;
-              }
-            }
-            g->selRow = nr;
-            g->selCol = nc;
-            TableMetrics tm = computeTableMetrics(g->layout.tableBody);
-            if (nr + 1 < (int)tm.rowY.size() && nc + 1 < (int)tm.colX.size()) {
-              const float cellTop = tm.rowY[nr];
-              const float cellBot = tm.rowY[nr + 1];
-              const float cellLeft = tm.colX[nc];
-              const float cellRight = tm.colX[nc + 1];
-              if (cellTop < g->scrollY) g->scrollY = cellTop;
-              else if (cellBot > g->scrollY + tm.viewH) g->scrollY = cellBot - tm.viewH;
-              if (cellLeft < g->scrollX) g->scrollX = cellLeft;
-              else if (cellRight > g->scrollX + tm.viewW) g->scrollX = cellRight - tm.viewW;
-              g->scrollX = std::clamp(g->scrollX, 0.0f, tm.maxScrollX);
-              g->scrollY = std::clamp(g->scrollY, 0.0f, tm.maxScrollY);
-            }
-            InvalidateRect(hwnd, nullptr, FALSE);
-            return 0;
-          }
+        if ((mods == 0 || mods == MOD_SHIFT) &&
+            (vk == VK_UP || vk == VK_DOWN || vk == VK_LEFT || vk == VK_RIGHT)) {
+          const int dr = (vk == VK_DOWN) ? 1 : (vk == VK_UP ? -1 : 0);
+          const int dc = (vk == VK_RIGHT) ? 1 : (vk == VK_LEFT ? -1 : 0);
+          moveSelectionBy(dr, dc, mods == MOD_SHIFT);
+          return 0;
         }
       }
       if (msg == WM_SYSKEYDOWN) break;  // let DefWindowProcW handle Alt+F4 / Alt+Space
@@ -15237,6 +16987,30 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
         if (g->splitterDragging || ptInRect(g->layout.splitter, dp.x, dp.y)) {
           SetCursor(LoadCursorW(nullptr, IDC_SIZEWE));
           return TRUE;
+        }
+        if (!g->busy && !g->grid.empty()) {
+          int rIdx = -1;
+          if (g->gridDrag == AppState::GridDragMode::ResizeCol ||
+              hitTableColResizeBorder(dp.x, dp.y, rIdx)) {
+            SetCursor(LoadCursorW(nullptr, IDC_SIZEWE));
+            return TRUE;
+          }
+          if (g->gridDrag == AppState::GridDragMode::ResizeRow ||
+              hitTableRowResizeBorder(dp.x, dp.y, rIdx)) {
+            SetCursor(LoadCursorW(nullptr, IDC_SIZENS));
+            return TRUE;
+          }
+          if (g->gridDrag == AppState::GridDragMode::FillHandle ||
+              hitTableFillHandle(dp.x, dp.y)) {
+            SetCursor(LoadCursorW(nullptr, IDC_CROSS));
+            return TRUE;
+          }
+          if (ptInRect(g->layout.tableFormulaInput, dp.x, dp.y) ||
+              (g->cellEditing && !g->cellEditInFormulaBar &&
+               ptInRect(g->activeCellEditorRect, dp.x, dp.y))) {
+            SetCursor(LoadCursorW(nullptr, IDC_IBEAM));
+            return TRUE;
+          }
         }
         if (g->panningPreview || (g->editBarOpen && g->spacePanActive &&
                                   ptInRect(g->layout.previewCanvas, dp.x, dp.y))) {
