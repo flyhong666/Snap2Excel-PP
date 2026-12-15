@@ -4731,6 +4731,7 @@ bool sendTableToWps(const std::vector<std::vector<std::string>>& grid,
                     const std::vector<std::vector<tr::CellSpan>>& spans,
                     const tr::SheetLayout& layout, bool visualStyle,
                     std::wstring& error, long& wpsHwnd) {
+  error.clear();
   wpsHwnd = 0;
   if (grid.empty()) {
     error = L"没有可写入的表格内容。";
@@ -5927,6 +5928,7 @@ void activateTable(int idx) {
   for (double v : t.rowPx) g->rawRowPx.push_back((float)v);
   g->sheetLayout = tr::SheetLayout::autoFit(t.grid, &t.spans, g->xlsxVisualStyle, &t.colPx,
                                             &t.rowPx);
+  recomputeColumnWidths();
   g->scrollX = g->scrollY = 0.0f;
   g->hoverRow = g->hoverCol = -1;
   g->selRow = g->selCol = -1;
