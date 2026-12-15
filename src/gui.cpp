@@ -1122,7 +1122,7 @@ struct AppState {
   tr::CleanupPrecompCache previewCleanupCache;
   tr::SmartCleanupSuggestion smartHint;
   // Contextual floating banner after a SmartBrush stroke or initial interference detection
-  enum class SmartBannerKind { None = 0, AutoDetected, RedStamp, ColorSample, Watermark };
+  enum class SmartBannerKind { None = 0, AutoDetected, RedStamp, ColorSample, Watermark, Notice };
   SmartBannerKind smartBannerKind = SmartBannerKind::None;
   tr::ColorSample smartBannerSample{};
   tr::WatermarkSample smartBannerWmSample{};
@@ -5385,7 +5385,8 @@ void pushEditUndo() {
 }
 
 void applySmartBannerToAll() {
-  if (g->smartBannerKind == AppState::SmartBannerKind::None) return;
+  if (g->smartBannerKind == AppState::SmartBannerKind::None ||
+      g->smartBannerKind == AppState::SmartBannerKind::Notice) return;
   if (g->previewRawBgr.empty()) return;
   pushEditUndo();
   if (g->smartBannerKind == AppState::SmartBannerKind::AutoDetected) {
@@ -7309,12 +7310,14 @@ void paintPreviewCard() {
         (g->editTool == AppState::EditTool::SmartBrush ||
          g->editTool == AppState::EditTool::PickWatermark) &&
         g->smartBannerKind != AppState::SmartBannerKind::None && !g->smartBannerText.empty()) {
+      const bool hasAction = (g->smartBannerKind != AppState::SmartBannerKind::Notice);
       const std::wstring actionLbl =
           (g->smartBannerKind == AppState::SmartBannerKind::AutoDetected) ? L"一键清理" : L"应用到全图";
       const float txtW = textWidth(g->smartBannerText, g->fmtCaption);
-      const float actW = textWidth(actionLbl, g->fmtCaption) + 18.0f;
+      const float actW = hasAction ? (textWidth(actionLbl, g->fmtCaption) + 18.0f) : 0.0f;
       const float clsW = 22.0f;
-      const float totalW = std::min(canvas.right - canvas.left - 24.0f, txtW + actW + clsW + 32.0f);
+      const float totalW = std::min(canvas.right - canvas.left - 24.0f,
+                                    txtW + actW + clsW + (hasAction ? 32.0f : 24.0f));
       const float ph = 32.0f;
       const float pcx = (canvas.left + canvas.right) * 0.5f;
       const float topRef = (g->layout.previewPageDock.top > canvas.top + 40.0f)
@@ -7331,17 +7334,21 @@ void paintPreviewCard() {
       strokeRound(ban, ph * 0.5f, 1.0f, g->theme.cardStroke);
       g->layout.previewSmartCloseBtn =
           D2D1::RectF(ban.right - clsW - 5.0f, ban.top + 5.0f, ban.right - 5.0f, ban.bottom - 5.0f);
-      g->layout.previewSmartApplyBtn =
-          D2D1::RectF(g->layout.previewSmartCloseBtn.left - actW - 4.0f, ban.top + 4.0f,
-                      g->layout.previewSmartCloseBtn.left - 4.0f, ban.bottom - 4.0f);
+      float textRight = g->layout.previewSmartCloseBtn.left - 6.0f;
+      if (hasAction) {
+        g->layout.previewSmartApplyBtn =
+            D2D1::RectF(g->layout.previewSmartCloseBtn.left - actW - 4.0f, ban.top + 4.0f,
+                        g->layout.previewSmartCloseBtn.left - 4.0f, ban.bottom - 4.0f);
+        textRight = g->layout.previewSmartApplyBtn.left - 6.0f;
+        fillRound(g->layout.previewSmartApplyBtn, 12.0f,
+                  g->smartBannerApplyHot ? g->theme.accentHover : g->theme.accent);
+        drawText(actionLbl, g->fmtCaptionWrapCenter, g->layout.previewSmartApplyBtn,
+                 rgba(255, 255, 255, 1.0f));
+      }
       drawText(g->smartBannerText, g->fmtCaption,
-               D2D1::RectF(ban.left + 12.0f, ban.top, g->layout.previewSmartApplyBtn.left - 6.0f,
+               D2D1::RectF(ban.left + 12.0f, ban.top, textRight,
                            ban.bottom),
                g->theme.textPrimary);
-      fillRound(g->layout.previewSmartApplyBtn, 12.0f,
-                g->smartBannerApplyHot ? g->theme.accentHover : g->theme.accent);
-      drawText(actionLbl, g->fmtCaptionWrapCenter, g->layout.previewSmartApplyBtn,
-               rgba(255, 255, 255, 1.0f));
       if (g->smartBannerCloseHot) {
         fillRound(g->layout.previewSmartCloseBtn, 11.0f,
                   g->dark ? rgba(255, 255, 255, 0.12f) : rgba(0, 0, 0, 0.08f));
@@ -13758,6 +13765,7 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
       if (wasAuxDrag) {
         if (finishedPersistedDrag) saveHotkeySettings();
         if (finishedStroke) {
+          bool cleanupChanged = true;
           if (!g->imageCleanup.strokes.empty() &&
               g->imageCleanup.strokes.back().kind == tr::CleanupStrokeKind::PickWatermark) {
             const tr::CleanupStroke pickSt = g->imageCleanup.strokes.back();
@@ -13774,13 +13782,12 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
               g->smartBannerKind = AppState::SmartBannerKind::Watermark;
               g->smartBannerWmSample = wmSample;
               g->smartBannerText = L"已按 " + rgbTxt + L" 连续去除水印块";
-              setInfoBar(InfoSeverity::Success,
-                         L"已按 " + rgbTxt +
-                             L" 连续去除所选水印块（拖动「容差」微调，点击下方「应用到全图」可扩展至全图同类水印）。");
             } else {
               if (!g->editUndoStack.empty()) g->editUndoStack.pop_back();
-              setInfoBar(InfoSeverity::Info,
-                         L"未在所选位置检测到明显水印像素，请直接点在水印笔画或色块上。");
+              g->smartBannerKind = AppState::SmartBannerKind::Notice;
+              g->smartBannerText =
+                  L"未在所选位置检测到明显水印像素，请直接点在水印笔画或色块上。";
+              cleanupChanged = false;
             }
           } else if (!g->imageCleanup.strokes.empty() &&
                      g->imageCleanup.strokes.back().kind == tr::CleanupStrokeKind::SmartErase &&
@@ -13802,9 +13809,11 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
               g->smartBannerText = L"已消除局部水印";
             }
           }
-          rebuildEditedPreviewBitmap();
-          syncControlStates();
-          layoutUI();
+          if (cleanupChanged) {
+            rebuildEditedPreviewBitmap();
+            syncControlStates();
+            layoutUI();
+          }
         } else if (finishedCrop) {
           if (!g->imageCleanup.hasValidCrop()) {
             g->imageCleanup.cropX0 = 0.04f;
