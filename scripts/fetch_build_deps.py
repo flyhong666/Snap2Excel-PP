@@ -23,6 +23,11 @@ DL = ROOT / "out" / "deps"
 ORT_VER = "1.24.4"
 DML_VER = "1.15.4"
 OV_VER = "2026.3.1"
+OPENCL_SDK_VER = "v2026.05.29"
+OPENCL_SDK_URL = (
+    f"https://github.com/KhronosGroup/OpenCL-SDK/releases/download/"
+    f"{OPENCL_SDK_VER}/OpenCL-SDK-{OPENCL_SDK_VER}-Win-x64.zip"
+)
 
 ORT_DML_NUPKG_URL = (
     f"https://api.nuget.org/v3-flatcontainer/"
@@ -159,6 +164,21 @@ def provision_openvino(keep_archive: bool) -> None:
     print(f"[ok  ] third_party/openvino provisioned (OpenVINO {OV_VER})")
 
 
+def provision_opencl_icd(keep_archive: bool) -> None:
+    dst = ROOT / "third_party" / "openvino" / "bin" / "OpenCL.dll"
+    if dst.is_file() and dst.stat().st_size > 0:
+        print("[skip] third_party/openvino/bin/OpenCL.dll already provisioned")
+        return
+
+    sdk_zip = DL / f"OpenCL-SDK-{OPENCL_SDK_VER}-Win-x64.zip"
+    curl(OPENCL_SDK_URL, sdk_zip)
+    if not extract_member_suffix(sdk_zip, "bin/OpenCL.dll", dst):
+        raise SystemExit(f"missing bin/OpenCL.dll in {sdk_zip.name}")
+    if not keep_archive:
+        sdk_zip.unlink(missing_ok=True)
+    print(f"[ok  ] OpenCL 3.0 ICD loader provisioned ({OPENCL_SDK_VER})")
+
+
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--keep-archive", action="store_true")
@@ -167,6 +187,7 @@ def main() -> int:
     DL.mkdir(parents=True, exist_ok=True)
     provision_ort_dml(args.keep_archive)
     provision_openvino(args.keep_archive)
+    provision_opencl_icd(args.keep_archive)
     return 0
 
 

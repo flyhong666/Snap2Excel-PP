@@ -196,6 +196,7 @@ bool readList(const std::string& path, std::vector<std::string>* images, std::st
 }  // namespace
 
 int main(int argc, char** argv) {
+  SetErrorMode(SEM_FAILCRITICALERRORS | SEM_NOOPENFILEERRORBOX);
   Args args = parseArgs(argc, argv);
   tr::LogConfig logCfg;
   logCfg.appName = "cli";

@@ -51,7 +51,7 @@ FULL_ZIP = RELEASE / "Snap2Excel-PP-win64-cuda-full.zip"
 ORT_RUNTIME = [
     "onnxruntime.dll", "onnxruntime_providers_shared.dll", "DirectML.dll",
     "openvino_c.dll", "openvino.dll", "openvino_intel_cpu_plugin.dll",
-    "openvino_intel_gpu_plugin.dll", "cache.json",
+    "openvino_intel_gpu_plugin.dll", "OpenCL.dll", "cache.json",
     "openvino_onnx_frontend.dll", "tbb12.dll", "tbbbind_2_5.dll", "tbbmalloc.dll",
 ]
 REQUIRED = ORT_RUNTIME + [

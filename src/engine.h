@@ -257,6 +257,7 @@ struct OpenVinoApi {
   using PartialShapeFreeFn = void(__cdecl*)(OvPartialShape*);
 
   HMODULE dll = nullptr;
+  HMODULE openclDll = nullptr;
   OvCoreOpaque* core = nullptr;
   bool ready = false;
   bool gpuAvailable = false;
@@ -301,6 +302,17 @@ struct OpenVinoApi {
 
  private:
   OpenVinoApi() {
+    DWORD prevErrMode = 0;
+    const bool errModeSet =
+        SetThreadErrorMode(SEM_FAILCRITICALERRORS | SEM_NOOPENFILEERRORBOX, &prevErrMode) != 0;
+    struct ErrModeGuard {
+      DWORD prev;
+      bool active;
+      ~ErrModeGuard() {
+        if (active) SetThreadErrorMode(prev, nullptr);
+      }
+    } errModeGuard{prevErrMode, errModeSet};
+
     const std::wstring dir = exeDirPath();
     const std::wstring path = dir.empty() ? std::wstring(L"openvino_c.dll") : dir + L"\\openvino_c.dll";
     if (GetFileAttributesW(path.c_str()) == INVALID_FILE_ATTRIBUTES) return;
@@ -353,15 +365,36 @@ struct OpenVinoApi {
         cacheDirUtf8 = narrowUtf8(cdir);
       }
       if (coreGetAvailDevs && availDevsFree && fileExistsNearExe(L"openvino_intel_gpu_plugin.dll")) {
-        OvAvailableDevices devs{};
-        if (coreGetAvailDevs(core, &devs) == kOk) {
-          for (size_t i = 0; i < devs.size; ++i) {
-            if (devs.devices && devs.devices[i] && std::strncmp(devs.devices[i], "GPU", 3) == 0) {
-              gpuAvailable = true;
-              break;
+        // Pre-load our bundled Khronos OpenCL 3.0 ICD loader next to the exe when present
+        // so machines with a newer GPU driver but an outdated System32\OpenCL.dll can still
+        // use OpenVINO Intel GPU. If neither copy exports OpenCL 3.0's
+        // clCreateBufferWithProperties, skip GPU probing cleanly without loading the plugin.
+        HMODULE hOpenCl = nullptr;
+        const std::wstring localOpenCl = dir.empty() ? std::wstring() : dir + L"\\OpenCL.dll";
+        if (!localOpenCl.empty() &&
+            GetFileAttributesW(localOpenCl.c_str()) != INVALID_FILE_ATTRIBUTES) {
+          hOpenCl = LoadLibraryExW(localOpenCl.c_str(), nullptr,
+                                   LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR |
+                                       LOAD_LIBRARY_SEARCH_DEFAULT_DIRS);
+        }
+        if (!hOpenCl) {
+          hOpenCl = LoadLibraryExW(L"OpenCL.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
+        }
+        if (hOpenCl && GetProcAddress(hOpenCl, "clCreateBufferWithProperties") != nullptr) {
+          openclDll = hOpenCl;
+          OvAvailableDevices devs{};
+          if (coreGetAvailDevs(core, &devs) == kOk) {
+            for (size_t i = 0; i < devs.size; ++i) {
+              if (devs.devices && devs.devices[i] &&
+                  std::strncmp(devs.devices[i], "GPU", 3) == 0) {
+                gpuAvailable = true;
+                break;
+              }
             }
+            availDevsFree(&devs);
           }
-          availDevsFree(&devs);
+        } else if (hOpenCl) {
+          FreeLibrary(hOpenCl);
         }
       }
     }
