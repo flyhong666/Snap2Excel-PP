@@ -1,55 +1,54 @@
-# 从源码构建与技术实现
+# 从源码构建与技术说明
 
 ## 1. 从源码构建
 
-### 依赖准备
+### 依赖目录（`third_party/`）
 
-构建依赖位于 `third_party/` 目录，项目已从早期 Paddle Inference 全面迁移至 **ONNX Runtime DirectML + OpenVINO + 可选 CUDA 12 EP + 原生进程内 llama.cpp**，零 Python 运行时依赖：
+本地推理使用 ONNX Runtime DirectML + OpenVINO + 可选 CUDA 12 EP + 进程内 `llama.cpp`，运行时无 Python 依赖：
 
-| 依赖 | 说明 / 来源 |
+| 依赖 | 位置与说明 |
 | --- | --- |
-| ONNX Runtime DirectML 1.24.4 + DirectML 1.15.4 | 置于 `third_party/onnxruntime`（含 `include/`、`lib/onnxruntime.lib`、`bin/onnxruntime.dll`、`bin/onnxruntime_providers_shared.dll`、`bin/DirectML.dll`） |
-| OpenVINO C CPU / GPU 运行时（推荐） | 置于 `third_party/openvino/bin`（`openvino_c.dll`、`openvino.dll`、`openvino_intel_cpu_plugin.dll`、`openvino_intel_gpu_plugin.dll`、`openvino_onnx_frontend.dll`、`cache.json`、`tbb12.dll`、`tbbbind_2_5.dll`、`tbbmalloc.dll`）；运行时动态加载，为卷积密集模型（det / cell）提供 2–3.8× FP32 加速与 Intel GPU 静态形状快路径 |
-| ONNX Runtime CUDA 12 EP（可选） | `onnxruntime_providers_cuda.dll` + CUDA 12 / cuDNN 9 运行时，与 VLM 共享同一套 CUDA 12 运行时；发布时通过 `Snap2Excel-PP-cuda-ocr.zip` 覆盖部署 |
-| OpenCV 5.0.0 静态库（`core`/`geometry`/`imgproc`/`imgcodecs`/`flann`/`features`） | 运行 `build_opencv5.bat <OpenCV 5.0.0 源码目录>` 构建至 `third_party/opencv5_install` |
-| PDFium (Windows x64 prebuilt, BSD) | 已随仓库内置在 `third_party/pdfium`（含 `bin/pdfium.dll`、`include/`、`lib/`）；如需升级或重新下载，运行 `python tools\fetch_pdfium.py` |
-| llama.cpp Windows x64 SDK（可选，VLM 后端） | 运行 `python tools\fetch_llama.py --backend vulkan` 下载 CPU / Vulkan / CUDA 运行时、头文件与导入库至 `third_party/llama`；存在 `llama.h` / `mtmd.h` / `llama.lib` / `mtmd.lib` 时自动启用原生进程内 VLM 后端（`SNAP2EXCEL_ENABLE_LLAMA=1`） |
-| MinerU2.5-Pro-1.2B GGUF（可选，VLM 权重） | `python tools\fetch_llama.py --skip-runtime --download-model`，或首次使用 VLM 时由程序自动下载至 `models\MinerU2.5-Pro-1.2B\` |
-| Clipper 6.4.2 | 已内置于 `third_party/`（来自 `pyclipper 1.3.0.post6` 的 `clipper.cpp` / `clipper.hpp`，保证 DB `unclip` 截断一致性） |
-| nlohmann/json 3.11.3 | 已内置于 `third_party/nlohmann/json.hpp` |
-| miniz 3.0.2 | 已内置于 `third_party/miniz/`（读取 Release 更新包，MIT） |
-| microtar 0.1.0 | 已内置于 `third_party/microtar/`（读取旧版 tar 模型包，MIT） |
+| ONNX Runtime DirectML 1.24.4 + DirectML 1.15.4 | `third_party/onnxruntime`（`include/`、`lib/onnxruntime.lib`、`bin/onnxruntime.dll`、`bin/onnxruntime_providers_shared.dll`、`bin/DirectML.dll`） |
+| OpenVINO C CPU / GPU 运行时 | `third_party/openvino/bin`（`openvino_c.dll`、`openvino.dll`、`openvino_intel_cpu_plugin.dll`、`openvino_intel_gpu_plugin.dll`、`openvino_onnx_frontend.dll`、`cache.json`、`tbb12.dll`、`tbbbind_2_5.dll`、`tbbmalloc.dll`），运行时动态加载 |
+| ONNX Runtime CUDA 12 EP（可选） | `onnxruntime_providers_cuda.dll` + CUDA 12 / cuDNN 9 运行时，与 VLM 共用 CUDA 12，发布时单独打成 `Snap2Excel-PP-cuda-ocr.zip` |
+| OpenCV 5.0.0 静态库 | 跑 `build_opencv5.bat <OpenCV 5.0.0 源码目录>` 编译到 `third_party/opencv5_install`（仅编 `core`/`geometry`/`imgproc`/`imgcodecs`/`flann`/`features`） |
+| PDFium (Windows x64, BSD) | 仓库已内置在 `third_party/pdfium`；更新或重下跑 `python tools\fetch_pdfium.py` |
+| llama.cpp Windows x64 SDK（可选） | 跑 `python tools\fetch_llama.py --backend vulkan` 下载到 `third_party/llama`；检测到头文件和库文件时自动启用 `SNAP2EXCEL_ENABLE_LLAMA=1` |
+| MinerU2.5-Pro-1.2B GGUF（可选） | `python tools\fetch_llama.py --skip-runtime --download-model`，或运行时自动下载到 `models\MinerU2.5-Pro-1.2B\` |
+| Clipper 6.4.2 | 内置于 `third_party/`（取自 `pyclipper 1.3.0.post6`，保证 DB `unclip` 整数截断一致） |
+| nlohmann/json 3.11.3 | 内置于 `third_party/nlohmann/json.hpp` |
+| miniz 3.0.2 / microtar 0.1.0 | 内置于 `third_party/miniz/` 与 `third_party/microtar/`（MIT） |
 
-### 编译命令
+### 编译
 
-推荐使用 CMake（Ninja + MSVC `cl`，开启 `/utf-8 /W4 /WX` 严格编译），构建完成后自动复制 ONNX Runtime、DirectML、OpenVINO、PDFium 及 `llama.cpp` 运行时 DLL 至构建目录：
+使用 CMake（Ninja + MSVC `cl`，`/utf-8 /W4 /WX`）或批处理脚本编译。CMake 构建完会自动把运行时 DLL 复制到输出目录：
 
 ```bat
-rem 方式 1（推荐）：使用 CMake（Ninja + cl）一次性构建 GUI 与 CLI -> build_cmake\
+rem CMake 一次编出 GUI 和 CLI -> build_cmake\
 build_cmake.bat
 
-rem 方式 2：直接使用 MSVC 命令行脚本 -> build\
-build.bat        rem 构建 CLI -> build\Snap2Excel-PP-cli.exe
-build_gui.bat    rem 构建 GUI -> build\Snap2Excel-PP.exe
+rem 或直接用 MSVC 脚本 -> build\
+build.bat        rem CLI -> build\Snap2Excel-PP-cli.exe
+build_gui.bat    rem GUI -> build\Snap2Excel-PP.exe
 ```
 
-> 构建脚本以脚本所在目录为根、使用相对路径，无需修改任何路径。若未自动找到 MSVC 工具链，请在 **Developer Command Prompt** 中运行，或设置环境变量 `VCVARS64` 指向 `vcvars64.bat` 的完整路径。
+脚本按相对路径查找依赖。若未自动定位到 MSVC，在 Developer Command Prompt 里运行，或把环境变量 `VCVARS64` 指到 `vcvars64.bat`。
 
-两个 exe 均以 `/MANIFEST:NO /WX /DELAYLOAD:onnxruntime.dll` 链接（`delayimp.lib`；启用原生 VLM 后端时同时 `/DELAYLOAD:llama.dll /DELAYLOAD:mtmd.dll`），启动时不静态加载推理运行时；首次本地识别前由 `src/runtime_check.h` 在 SEH 保护下做 DLL 预检，把 `0xc0000142` / `0xc000001d` 转成界面 / stderr 上的可读提示。
+两个 exe 均以 `/MANIFEST:NO /WX /DELAYLOAD:onnxruntime.dll` 链接（启用 VLM 时同时延迟加载 `llama.dll` 和 `mtmd.dll`）。首次本地识别前由 `src/runtime_check.h` 在 SEH 保护下做 DLL 预检，把 `0xc0000142` / `0xc000001d` 转成可读报错。
 
-### 性能分析与自适应并发模型
+### 耗时分析与线程调度
 
-- **分阶段耗时**：设置环境变量 `SNAP2EXCEL_PROFILE=1` 后，CLI 会把每个阶段的 `load_*` / `run_*` 耗时（毫秒）打印到 stderr：
+- 设环境变量 `SNAP2EXCEL_PROFILE=1` 后，CLI 会把各阶段的 `load_*` / `run_*` 毫秒耗时打到 stderr：
 
 ```bat
 set SNAP2EXCEL_PROFILE=1
 build_cmake\Snap2Excel-PP-cli.exe table.png --models models --out result.xlsx
 ```
 
-- **硬件画像与自适应并发（`HardwareProfile`）**：`src/engine.h` 中的 `detectHardwareProfile()` 通过 `GetLogicalProcessorInformationEx` 与 `GlobalMemoryStatusEx` 探测物理核数、大小核（P-core `EfficiencyClass`）与可用内存，自动调整执行策略而不牺牲精度：
-  - **低内存模式（可用内存 < 3 GB）**：关闭双支路并发，文本识别 worker 限制为 1–2，高分辨率检测上限降至 1280 px，避免换页抖动；
-  - **常规 / 高内存模式（物理核 ≥ 4）**：文本支路（检测 → 识别）与表格支路（分类 → 结构 → 单元格）只读共享 `bgr` 并行执行；高内存（≥ 8 GB）下 `recWorkers` 扩展至最多 16 个并行会话；
-  - **CPU 混合加速路径**：`Auto` 模式下若无 CUDA 12 EP，则对卷积密集的 `det` / `cell` 动态走 OpenVINO FP32 插件（实测 CPU 提速 2–3.8×，且保持 FP32 精度一致），其余轻量模型走 ONNX Runtime CPU EP。
+- `src/engine.h` 的 `detectHardwareProfile()` 通过 `GetLogicalProcessorInformationEx` 和 `GlobalMemoryStatusEx` 读取物理核、P-Core 和可用内存：
+  - 可用内存 < 3 GB 时关闭文本/表格双路并发，识别 worker 限到 1–2，高分检测上限压到 1280 px；
+  - 物理核 ≥ 4 时文本支路（det → rec）与表格支路（cls → struct → cell）只读共享 `bgr` 并行，可用内存 ≥ 8 GB 时 `recWorkers` 最多开到 16；
+  - `Auto` 模式下无 CUDA 12 EP 时，`det` / `cell` 动态走 OpenVINO FP32，其余轻量模型走 ONNX Runtime CPU EP。
 
 ### 发布前校验
 
@@ -59,32 +58,28 @@ build_cmake\Snap2Excel-PP-cli.exe table.png --models models --out result.xlsx
 python tools\verify_release_bundle.py --dir build_cmake
 ```
 
-脚本会逐项校验主包必需的 **22 个核心文件**（`Snap2Excel-PP.exe`、ONNX Runtime / DirectML / OpenVINO / TBB / PDFium / ggml / llama / mtmd / MSVC 运行时）、`llama\ggml-cpu-*.dll` 与 `llama\ggml-vulkan.dll` 是否齐全且均为 64 位 AMD64 PE 镜像，并检查 `Snap2Excel-PP.exe` 的普通导入表**不含** `onnxruntime.dll`、延迟导入表**包含** `onnxruntime.dll`。任一项不通过则退出码非 0，不得打包发布。
+脚本检查主包必需的 22 个文件、`llama\ggml-cpu-*.dll` 与 `llama\ggml-vulkan.dll` 是否齐全、是否都是 AMD64 PE，并验证 `Snap2Excel-PP.exe` 的普通导入表不含 `onnxruntime.dll`、延迟导入表包含 `onnxruntime.dll`。
 
-## 2. 默认推荐模型组合（自研 / MinerU v4.4.1 共用）
+## 2. 默认模型组合（自研 / MinerU v4.4.1 共用）
 
-以下 ONNX 组合经过逐单元格一致性验证，为自研算法（默认推荐）与 MinerU v4.4.1 共用的默认配置：
-
-| 模块 | 模型 / 配置 |
+| 模块 | 模型 / 参数 |
 | --- | --- |
-| 表格结构识别 | `SLANet_plus`（`model.onnx` + `inference.yml`） |
+| 表格结构 | `SLANet_plus`（`model.onnx` + `inference.yml`） |
 | 文本检测 | `PP-OCRv6_medium_det`（960 / max / thresh 0.3 / box_thresh 0.4 / unclip 1.5；长边 > 1600 px 时 1440） |
 | 文本识别 | `PP-OCRv6_small_rec` |
 | 表格分类 | `PP-LCNet_x1_0_table_cls` |
 | 单元格检测 | `RT-DETR-L_wired/wireless_table_cell_det`（threshold 0.3，NMS IoU 0.3） |
-| 推理精度 | 默认 CPU 混合路径严格保持 FP32，与 Golden Test 逐格一致 |
+| 精度 | 默认 CPU 混合路径保持 FP32 |
 
-## 3. 验收与 Golden Test
+## 3. Golden Test
 
-每次改动识别核心、模型前后处理或表格重建逻辑后，需执行逐单元格对比验证：
+改动识别核心、前后处理或表格重建后运行逐单元格对比：
 
 ```bat
-rem 1. 先完成构建，确保 build_cmake\Snap2Excel-PP-cli.exe（或 build\Snap2Excel-PP-cli.exe）是最新产物
-rem 2. 在仓库根目录运行：
 python tools\verify_golden.py
 ```
 
-脚本会扫描 `verify\public\`（已提交的公开语料）与 `verify\private\`（本地语料）下的每张图片 / PDF 运行 CLI（固定 `--algorithm self`），把实际结果写到 `out\verify_actual\`，再与图片同目录的 `<图片名>.xlsx` 逐单元格比对；MinerU v4.4.1 与 VLM 算法单独验收。
+脚本对 `verify\public\` 和本地 `verify\private\` 下的样例运行 CLI（`--algorithm self`），输出写到 `out\verify_actual\`，再与同目录的参考 `.xlsx` 逐格比对。MinerU v4.4.1 和 VLM 单独验收。
 
 ```text
 skip (not strict): verify/private/bank_statement_complex_terminal_scan_2p.pdf — 扫描件无文本层且红章压字…
@@ -107,102 +102,79 @@ skip (not strict): verify/private/bank_statement_complex_terminal_scan_2p.pdf �
 8/8 image(s) match, 0 failed
 ```
 
-`verify\` 当前包含 6 张 PNG（公开）与 3 个 PDF（本地 `verify\private\`）；其中 `bank_statement_complex_terminal_scan_2p.pdf`（无文本层、红章压字的扫描件）在 `SKIP_STRICT` 中列为人工样例，不计入 8/8。需要额外参数的样例登记在 `IMAGE_ARGS`（加密 PDF 使用 `--pdf-password`，带水印考评表使用 `--enhance-watermark`）。单张图片也可用 `run_golden.bat <图片> <参考.xlsx>` 快速比对。
+需要额外参数的样例登记在 `tools\verify_golden.py` 的 `IMAGE_ARGS`（加密 PDF 传 `--pdf-password`，水印考评表传 `--enhance-watermark`）。单张图可用 `run_golden.bat <图片> <参考.xlsx>` 快速对比。详细规则见 [AGENTS.md](../AGENTS.md)。
 
-> `verify\public\` 为已提交的公开语料（含 `复杂表格80` 基准集），`verify\private\` 下的图片与参考 `.xlsx` 属于本地测试语料（已在 `.gitignore` 中忽略）。详细验收约束见 [AGENTS.md](../AGENTS.md)。
-
-## 4. 项目结构
+## 4. 目录结构
 
 ```text
 Snap2Excel-PP/
 ├── src/
-│   ├── engine.h             # ONNX Runtime（CPU / DirectML / CUDA 12 EP）+ 动态 OpenVINO 封装与 HardwareProfile
-│   ├── yaml_lite.h          # 轻量 YAML 解析器（覆盖 inference.yml 所需子集）
-│   ├── image_decode.h       # 图片读取与解码（OpenCV 优先，WebP/TIFF/HEIC 回退 WIC，含 EXIF 方向）
-│   ├── image_editor.h       # 亚 10ms 交互式图像净化编辑器（智能消除 / 橡皮擦 / 裁剪 / 红蓝印章恢复 / FFT 水印）
-│   ├── preprocess.h         # 4 组 14 项细粒度纯 CV 预处理（裁剪、透视矫正、倾斜、反色、水印、印章、低质增强）
-│   ├── orientation.h        # 图像 0°/90°/180°/270° 自动方向判定
-│   ├── win_path.h           # 非 ASCII 路径的宽字符 Win32 I/O
-│   ├── runtime_check.h      # 启动前 SEH 延迟加载 DLL 预检（onnxruntime / DirectML）
-│   ├── logger.h             # 分级滚动日志器（logs\snap2excel-*.log）
-│   ├── profile.h            # SNAP2EXCEL_PROFILE 分阶段耗时统计
-│   ├── models.h             # DB 文本检测、CTC 文本识别、SLANet 表格结构模型及前后处理
-│   ├── pipeline.h           # 表格分类、RT-DETR 单元格检测、OCR 流水线、单元格匹配与 HTML 生成
-│   ├── wired_grid.h         # 有线表网格线检测、行列聚簇与合并单元格并查集重建
-│   ├── self_wired.h         # 自研有线/无线表高阶结构恢复（极长表、复选框、换行中文格）
-│   ├── pdf_render.h/.cpp    # PDFium 加载、密码打开与高 DPI 页面渲染（预览 + 识别）
-│   ├── pdf_text.h/.cpp      # 电子版 PDF 原生文本层 → 表格（全角符号 / 换行 / 单元格定位）
-│   ├── pdf_merge.h          # 跨页续表合并、去重表头、过滤页码页脚、CellSpan 重锚定
-│   ├── mineru_table.h/.cpp  # MinerU v4.4.1 PP-OCR 表格流水线 C++ 移植（TableMatch / TableRecover）
-│   ├── mineru_vlm.h/.cpp    # MinerU2.5-Pro VLM（进程内 llama.cpp + mtmd / 远程 OpenAI 兼容服务）+ OTSL→HTML
-│   ├── recognizer.h/.cpp    # 可复用的端到端识别流水线（CLI 与 GUI 共用，含 PDF / 算法分派）
-│   ├── cloud_ocr.h/.cpp     # 可选云端 OCR（百度 AI Studio 异步任务 API）
-│   ├── http_client.h        # WinHTTP 请求封装（云端 OCR 共用）
-│   ├── tencent_ocr.h/.cpp   # 腾讯云表格识别 v1/v2/v3（TC3 签名、单元格 → TableResult）
-│   ├── model_fetch.h/.cpp   # 模型清单、校验、解包与断点续传（ONNX + MinerU VLM GGUF）
-│   ├── mirror_fetch.h/.cpp  # GitHub 镜像测速、分段下载与清单多源校验
-│   ├── binary_delta.h       # S2ED 二进制差分增量更新补丁应用器
-│   ├── xlsx.h               # 无依赖 XLSX 写出器（inline string + stored ZIP + 样式化数值单元格）
-│   ├── main.cpp             # CLI 入口（单张 / 批量 / PDF / 算法 / VLM / 14 项增强）
-│   └── gui.cpp              # Win32 + Direct2D 图形界面（含交互式图像净化编辑器、PDF 预览与设置页）
-├── resources/
-│   ├── models.json          # 模型清单（ModelScope ONNX 权重、size、sha256、VLM 下载源）
-│   ├── pipeline.json        # 流水线生效参数
-│   ├── config.json          # 算法 / 模型下拉选项、OCR 来源、更新仓库配置
-│   ├── app_version.h        # 版本号唯一来源（1.3.0）
-│   ├── app.manifest         # UTF-8 活动代码页 / 兼容性清单
-│   ├── app.rc / app.ico     # 窗口与可执行文件图标（GUI 与 CLI 共用）
-│   └── resource.h           # 资源 ID 定义
-├── tools/
-│   ├── fetch_models.py      # 下载、校验并准备本地模型至 ./models
-│   ├── fetch_llama.py       # 下载 llama.cpp 运行时 / 头文件 / 导入库与 MinerU VLM GGUF
-│   ├── fetch_pdfium.py      # 下载解包 PDFium 至 third_party/pdfium
-│   ├── verify_golden.py     # 批量运行 verify/{public,private}/ 语料（含 PDF）并逐单元格比对
-│   ├── verify_release_bundle.py # 发布前校验 22 项核心二进制完整性与 onnxruntime.dll 延迟加载导入表
-│   ├── compare_xlsx.py      # 逐单元格比对两个 XLSX
-│   └── make_icon.py         # 生成 resources/app.ico
-├── guides/                  # 详细用户与开发文档（使用、云端、排障、构建与技术备注）
-├── docs/                    # 官网静态页面（GitHub Pages / Cloudflare Pages 发布目录，含 DEPLOY.md）
-├── functions/               # Cloudflare Pages Functions（/releases/* 下载中转）
-├── scripts/                 # 官网构建（build-pages.sh）与多变体打包脚本（package_release.py、build_diff.py）
-├── assets/                  # README 与官网实机截图及架构图
-├── third_party/             # ONNX Runtime / OpenVINO / OpenCV 5 / PDFium / llama / Clipper / nlohmann_json / miniz / microtar
-├── CMakeLists.txt           # CMake 构建配置
-├── build.bat / build_gui.bat / build_cmake.bat / build_opencv5.bat
-├── run_golden.bat           # 单图 Golden 对比脚本
-├── wrangler.toml            # Cloudflare Pages 配置
-├── AGENTS.md                # 自动化测试与基线约束
-├── verify/                  # public/ 公开 Golden 语料与 private/ 本地测试语料
-├── build_cmake/ / build/    # 构建产物目录（git 忽略）
-└── models/                  # 已下载的模型目录（git 忽略）
+│   ├── engine.h             # ONNX Runtime（CPU / DirectML / CUDA 12）+ 动态 OpenVINO 与 HardwareProfile
+│   ├── yaml_lite.h          # inference.yml 轻量解析
+│   ├── image_decode.h       # 图片解码（OpenCV 优先，其余回退 WIC，含 EXIF 方向）
+│   ├── image_editor.h       # 图像清理编辑器（智能消除 / 橡皮擦 / 裁剪 / 红蓝章恢复 / FFT 水印）
+│   ├── preprocess.h         # 14 项 CV 预处理
+│   ├── orientation.h        # 0°/90°/180°/270° 自动方向判断
+│   ├── win_path.h           # 宽字符 Win32 文件 I/O
+│   ├── runtime_check.h      # SEH 延迟加载 DLL 预检
+│   ├── logger.h             # 滚动日志（logs\snap2excel-*.log）
+│   ├── profile.h            # SNAP2EXCEL_PROFILE 阶段计时
+│   ├── models.h             # DB 检测、CTC 识别、SLANet 结构模型前后处理
+│   ├── pipeline.h           # 表格分类、RT-DETR 单元格检测、匹配与 HTML 生成
+│   ├── wired_grid.h         # 有线表框线检测、行列聚簇与并查集合并重建
+│   ├── self_wired.h         # 自研有线/无线表结构恢复
+│   ├── pdf_render.h/.cpp    # PDFium 加载、解密与页面渲染
+│   ├── pdf_text.h/.cpp      # 电子 PDF 文本层提取与表格聚类
+│   ├── pdf_merge.h          # 跨页续表合并、表头去重与页脚过滤
+│   ├── mineru_table.h/.cpp  # MinerU v4.4.1 PP-OCR 表格流水线 C++ 移植
+│   ├── mineru_vlm.h/.cpp    # MinerU2.5-Pro VLM（进程内 llama.cpp / 远程服务）+ OTSL→HTML
+│   ├── recognizer.h/.cpp    # 识别主入口（CLI 与 GUI 共用）
+│   ├── cloud_ocr.h/.cpp     # 百度 AI Studio 异步 OCR
+│   ├── http_client.h        # WinHTTP 封装
+│   ├── tencent_ocr.h/.cpp   # 腾讯云表格识别 v1/v2/v3
+│   ├── model_fetch.h/.cpp   # 模型下载、校验与断点续传
+│   ├── mirror_fetch.h/.cpp  # GitHub 镜像测速与多源校验
+│   ├── binary_delta.h       # S2ED 差分补丁应用
+│   ├── xlsx.h               # 无依赖 XLSX 写出（inline string + stored ZIP）
+│   ├── main.cpp             # CLI 入口
+│   └── gui.cpp              # Win32 + Direct2D 界面
+├── resources/               # models.json、pipeline.json、config.json、版本号、图标与 manifest
+├── tools/                   # 模型/依赖拉取脚本、verify_golden.py、verify_release_bundle.py 等
+├── guides/                  # 用户与开发文档
+├── docs/                    # 官网静态页与 DEPLOY.md
+├── functions/               # Cloudflare Pages Functions（/releases/* 中转）
+├── scripts/                 # build-pages.sh、package_release.py、build_diff.py
+├── assets/                  # 截图与架构图
+├── third_party/             # 第三方依赖
+├── verify/                  # public/ 公开语料与 private/ 本地语料
+└── CMakeLists.txt / *.bat / wrangler.toml / AGENTS.md
 ```
 
-## 5. 关键算法与工程实现备注
+## 5. 实现备注
 
-### 合并单元格异常兜底策略
+### 合并单元格修正
 
-`rowspan` / `colspan` 取自结构模型的 `pred_html`；列宽 / 行高不直接使用 `pred_html`（匹配不到 OCR 文本的单元格会被整格丢弃，导致下标错位），而是遍历结构模型 token 流，按每个 `<td` 与 `bbox` 的一一对应关系统计边界坐标。结构模型与单元格检测不一致时，走以下修正：
+`rowspan` / `colspan` 取自结构模型的 `pred_html`；列宽 / 行高则遍历结构 token 流，按 `<td` 与 `bbox` 的对应关系统计边界坐标（避免空单元格在 `pred_html` 匹配中被丢弃导致错位）。结构模型与单元格检测不一致时的处理：
 
-| 异常 | 修正方式 |
+| 情况 | 处理 |
 | --- | --- |
-| 结构模型漏判 `rowspan`，某行少一列、后续单元格左移 | 行列数仍取自 token；把单元格检测框的边吸附到恰好这么多条网格线，由每个框覆盖的行列范围恢复 `rowspan` / `colspan`。 |
-| RT-DETR 把上下相邻两格检测成一个跨行框 | token 结构规整且每格为 1×1 时，若某个检测框与两个以上网格格大半重叠，判定为误合并，改用结构模型 bbox 重建网格。 |
-| RT-DETR 在表格范围外多检出一行 | token 各行等宽时，按行中心 y 过滤到结构 bbox 纵向范围内，使检测行与 token 行一一对应，避免整行文字被挤进上一行。 |
+| 结构模型漏判 `rowspan`，某行少一列导致后续左移 | 行列数仍取自 token，把单元格检测框的边吸附到对应网格线，按覆盖范围恢复 `rowspan` / `colspan`。 |
+| RT-DETR 把上下两格误合成一个跨行框 | token 结构规整且每格 1×1 时，若检测框与两格以上大半重叠，改用结构 bbox 重建网格。 |
+| RT-DETR 在表外多检出一行 | token 各行等宽时，按行中心 y 过滤到结构 bbox 纵向范围内，使检测行与 token 行对齐。 |
 
-### 数值对齐与桌面端核心工程细节
+### 数值对齐与工程细节
 
-1. **输入通道顺序差异**：运行时 `det` / `rec` / `struct` 的预处理使用 `BGR`，而 `table_cls` 与 `cell_det` 使用 `RGB`。
-2. **`cv::Mat - 0.5` 语义差异**：OpenCV C++ 中 `Mat - 0.5` 仅对首通道生效，需逐像素计算 `(x / 255.0 - 0.5) / 0.5`。
-3. **`pyclipper` 坐标截断**：`pyclipper`（Cython `cInt`）会将浮点坐标直接截断为整数，`unclip` 必须使用截断而非四舍五入。
-4. **单元格匹配 IoU 分母**：`cells_det_results_reprocessing` 中 IoU 的分母为 OCR 文本框面积，而非单元格面积。
-5. **SLANet_plus 坐标缩放**：按 `_get_bbox_scales` 逻辑，非 `SLANet` 时采用 `pad / ratio` 缩放，且截断取整。
-6. **首尾空行清理**：`SLANet_plus` 可能多预测 `<tr><td colspan="7"></td></tr>`，导出前按 `pipeline.json` 中的 tag 规则剔除。
-7. **RT-DETR 多类型输出**：第二路输出（box 数量）为 `int64`，读取 ONNX 张量时需按元素类型分派，不可统一按 `float32` 解析。
-8. **ONNX Runtime + OpenVINO 混合执行**：`src/engine.h` 通过 `Ort::Session` 加载 `model.onnx`，对 `det` / `cell` 在 CPU 自动路径下通过 `openvino_c.dll` 动态加载 OpenVINO FP32 执行器（保留静态形状缓存 `cache.json`），在不改变输出精度的前提下实现 2–3.8× 提速；`Gpu` 模式下优先 CUDA 12 EP，无 CUDA 时无缝切换 DirectML EP。
-9. **非 ASCII（中文）路径**：所有文件读写均经 `src/win_path.h` 的宽字符 Win32 API；OpenCV 改为读入字节后 `imdecode`；ONNX Runtime 传入 `std::wstring` 宽路径，并内嵌 `<activeCodePage>UTF-8</activeCodePage>` manifest，彻底避免中文目录乱码或加载失败。
-10. **WebP / TIFF / HEIC 解码回退**：随包 OpenCV 5.0.0 静态库内置 JPEG / PNG 解码器，`src/image_decode.h` 在 `imdecode` 返回空时自动回退 Windows Imaging Component（WIC，`GUID_WICPixelFormat24bppBGR`），并按 `System.Photo.Orientation` 应用 EXIF 方向。
-11. **超宽 / 极长有线表的结构重建**：`SLANet_plus` 将输入长边缩放到 488 px，对宽表或长页容易并合行或丢列。`src/wired_grid.h` 与 `src/self_wired.h` 在原图分辨率下融合中性色与局部自适应阈值提取横 / 竖框线掩码，投影聚簇得到行列线，用并查集还原合并单元格，并复用整图 OCR 框按面积规则归位；仅当结构指标与字符总量满足严格阈值时才替换，确保安全不回归。
-12. **高分辨率扫描与跨列线切分**：文本检测长边默认 960，长边超过 1600 px 时提至 1440（低内存机器上限 1280）；紧贴竖框线的相邻两列文字被 DB 连成单个多边形时，按线掩码识别覆盖高度 ≥ 80% 的真实竖线并在两侧均有墨迹时切开分别识别。
-13. **亚 10ms 交互式图像净化编辑器（`src/image_editor.h`）**：打开编辑时一次性预计算纸张底色图、CIE Lab 通道及文本/表格线保护掩码，画笔拖拽仅在脏矩形（dirty rect）内局部更新，保证高分辨率 A4 扫描件下仍维持 60+ FPS；红/蓝印章恢复通过透明通道剥离印章色度并保留底层深色字形，水印消除采用二维 FFT 自相关周期检测。
-14. **MinerU v4.4.1 与 MinerU2.5-Pro VLM**：`src/mineru_table.cpp` 完整 C++ 移植 MinerU v4.4.1 的 `TableMatch` / `TableRecover` 与自研启发式解耦；`src/mineru_vlm.cpp` 移植 OTSL→HTML 与布局检测，默认走进程内 `llama.cpp` + `mtmd`（Vulkan / CUDA 12 / CPU 自动回退），也可连接远程 OpenAI 兼容 VLM 服务。
-15. **PDF 原生文本层与跨页合并**：电子版 PDF 经 PDFium 逐页提取字符与坐标，按行列聚类重建表格（保留全角符号与换行）；扫描件回退高 DPI 渲染 + OCR。跨页合并按表头相似度去重、过滤页码与打印时间页脚，并重锚定 `CellSpan`；结构不兼容的表自动保留为独立工作表。
+1. **通道顺序**：`det` / `rec` / `struct` 预处理用 `BGR`，`table_cls` 和 `cell_det` 用 `RGB`。
+2. **`cv::Mat - 0.5`**：OpenCV C++ 中 `Mat - 0.5` 只减首通道，需逐通道算 `(x / 255.0 - 0.5) / 0.5`。
+3. **`pyclipper` 截断**：`pyclipper`（Cython `cInt`）直接截断浮点坐标，`unclip` 必须截断取整而不是四舍五入。
+4. **匹配 IoU 分母**：`cells_det_results_reprocessing` 中 IoU 分母是 OCR 文本框面积，不是单元格面积。
+5. **SLANet_plus 坐标缩放**：按 `_get_bbox_scales`，非 `SLANet` 用 `pad / ratio` 缩放并截断取整。
+6. **首尾空行**：导出前按 `pipeline.json` 的 tag 规则剔除 `SLANet_plus` 多预测的空行。
+7. **RT-DETR 输出类型**：第二路输出（box 数）为 `int64`，读取张量时按元素类型分派。
+8. **中文路径**：文件读写走 `src/win_path.h` 宽字符 Win32 API，OpenCV 读字节流后 `imdecode`，ONNX Runtime 传 `std::wstring`，并内嵌 `<activeCodePage>UTF-8</activeCodePage>` manifest。
+9. **图片解码回退**：OpenCV 5.0.0 静态库编了 JPEG / PNG；`src/image_decode.h` 在 `imdecode` 为空时回退 WIC（`GUID_WICPixelFormat24bppBGR`）并应用 `System.Photo.Orientation`。
+10. **宽表与长表**：`SLANet_plus` 会把长边缩到 488 px，容易并合行或丢列。`src/wired_grid.h` 和 `src/self_wired.h` 在原图分辨率提取横竖线掩码，投影聚簇行列并用并查集还原合并格；满足结构与字符量阈值时才替换。
+11. **高分检测与跨列线切分**：文本检测长边默认 960，原图长边 > 1600 px 时提至 1440（低内存上限 1280）；DB 把跨竖线的相邻两列连成一框时，若竖线覆盖高度 ≥ 80% 且两侧均有墨迹则切开分识。
+12. **图像清理编辑器**：进入编辑时预计算纸张底色、CIE Lab 和文字/框线保护掩码，画笔拖拽只更新脏矩形；去红/蓝章走透光通道剥离，平铺水印用二维 FFT 自相关检测。
+13. **MinerU 路径**：`src/mineru_table.cpp` 移植 MinerU v4.4.1 的 `TableMatch` / `TableRecover`，与自研启发式隔离；`src/mineru_vlm.cpp` 移植 OTSL→HTML 和布局检测，走进程内 `llama.cpp` + `mtmd` 或远程 OpenAI 兼容服务。
+14. **PDF 文本层与跨页合并**：电子版 PDF 由 PDFium 提取字符与坐标后聚类成表；跨页合并按表头相似度去重、过滤页眉页脚并重锚定 `CellSpan`，结构不兼容的表拆成独立工作表。

@@ -5,10 +5,10 @@
   <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
   <meta name="theme-color" content="#fafaf8" media="(prefers-color-scheme: light)" />
   <meta name="theme-color" content="#121416" media="(prefers-color-scheme: dark)" />
-  <title>Snap2Excel-PP — 原生离线 Windows 表格识别工具</title>
-  <meta name="description" content="Snap2Excel-PP 是一款默认完全离线的 Windows 原生 C++ 表格识别工具：基于 ONNX Runtime、OpenVINO、DirectML、llama.cpp 与 PDFium，支持四档识别引擎、60 FPS 交互式去水印去红章与多页 PDF 跨页合并，运行时零 Python 依赖。" />
-  <meta property="og:title" content="Snap2Excel-PP — 把截图与多页 PDF 表格，逐格还原为可编辑 Excel" />
-  <meta property="og:description" content="默认完全离线的 Windows 原生 C++ 表格识别工具。ONNX Runtime + OpenVINO + DirectML + VLM / 60 FPS 图像净化 / 多页 PDF 跨页合并 / 零 Python 依赖。" />
+  <title>Snap2Excel-PP — Windows 离线表格识别工具</title>
+  <meta name="description" content="Snap2Excel-PP 是基于 C++17、ONNX Runtime、OpenVINO、DirectML、llama.cpp 与 PDFium 的 Windows 离线表格识别工具，将图片、截图和多页 PDF 表格转为可编辑 Excel，运行时无 Python 依赖。" />
+  <meta property="og:title" content="Snap2Excel-PP — Windows 离线表格识别工具" />
+  <meta property="og:description" content="把截图、照片和多页 PDF 里的表格转成可编辑 .xlsx，支持图像去章去水印、跨页合并与后台剪贴板识别。" />
   <meta property="og:type" content="website" />
   <link rel="icon" type="image/svg+xml" href="favicon.svg" />
   <link rel="alternate icon" href="favicon.ico" />
@@ -32,9 +32,9 @@
       </a>
 
       <nav class="topnav" aria-label="主导航">
-        <a href="#engines">引擎与架构</a>
+        <a href="#engines">识别引擎</a>
         <a href="#precision">合并单元格</a>
-        <a href="#workflow">交互与工具链</a>
+        <a href="#workflow">使用与命令行</a>
         <a href="#download">下载与校验</a>
       </nav>
 
@@ -58,9 +58,9 @@
     </div>
     <nav class="mobilenav" aria-label="移动端快捷导航">
       <div class="container mobilenav-inner">
-        <a href="#engines">引擎与架构</a>
+        <a href="#engines">识别引擎</a>
         <a href="#precision">合并单元格</a>
-        <a href="#workflow">交互与工具链</a>
+        <a href="#workflow">使用与命令行</a>
         <a href="#download">下载与校验</a>
       </div>
     </nav>
@@ -74,9 +74,9 @@
           <div class="eyebrow-row">
             <span>Windows 10 / 11 x64</span>
             <span class="dot-sep" aria-hidden="true"></span>
-            <span>原生 C++17 · Win32 + Direct2D</span>
+            <span>C++17 · Win32 / Direct2D</span>
             <span class="dot-sep" aria-hidden="true"></span>
-            <span>默认完全离线 · 零 Python 依赖</span>
+            <span>默认离线 · 无 Python 依赖</span>
             <span class="dot-sep" aria-hidden="true"></span>
             <span class="route-pill" id="hero-route-tag">
               <span class="route-dot" aria-hidden="true"></span>
@@ -84,10 +84,10 @@
             </span>
           </div>
 
-          <h1>把截图、照片与多页 PDF 表格，<br />逐格还原为可编辑 Excel</h1>
+          <h1>图片、截图与多页 PDF 表格，<br />直接转成可编辑 Excel</h1>
 
           <p class="hero-lead">
-            基于 ONNX Runtime、OpenVINO、DirectML 与进程内 llama.cpp 构建的桌面表格识别工具。内置四档识别引擎、60 FPS 交互式去水印/去红章编辑器与加密 PDF 跨页合并，解压即用，随手一按 <kbd>Ctrl</kbd>+<kbd>Win</kbd>+<kbd>V</kbd> 后台直出表格。
+            基于 ONNX Runtime、OpenVINO、DirectML、进程内 llama.cpp 与 PDFium 的 Windows 本地表格识别工具。支持多档识别引擎、去红章去水印和加密 PDF 跨页合并，解压即用，按 <kbd>Ctrl</kbd>+<kbd>Win</kbd>+<kbd>V</kbd> 可在后台识别剪贴板图片。
           </p>
 
           <div class="hero-actions">
@@ -106,43 +106,43 @@
           <div class="hero-submeta">
             <span id="hero-asset-size">Snap2Excel-PP-win64.zip (108.7 MB)</span>
             <span>·</span>
-            <span>自带全部运行时 DLL，免装 VC++</span>
+            <span>自带运行时 DLL，无需安装 VC++</span>
             <span>·</span>
             <span>首次按需下载模型并校验 SHA-256</span>
           </div>
         </div>
 
-        <!-- Real Metrics Ledger -->
-        <div class="ledger" aria-label="核心实测指标">
+        <!-- Metrics -->
+        <div class="ledger" aria-label="关键指标">
           <div class="ledger-item">
             <div class="ledger-value is-ok">8 / 8 零错格</div>
             <div class="ledger-label">Golden Test 逐单元格比对 0 mismatched</div>
           </div>
           <div class="ledger-item">
             <div class="ledger-value">~0.1 s</div>
-            <div class="ledger-label">3 页加密电子 PDF 原生文本层 + 跨页合并</div>
+            <div class="ledger-label">3 页加密电子 PDF 文本层提取与跨页合并</div>
           </div>
           <div class="ledger-item">
-            <div class="ledger-value">60+ FPS</div>
-            <div class="ledger-label">亚 10 ms 交互式去红章、FFT 周期去水印</div>
+            <div class="ledger-value">本地图像清理</div>
+            <div class="ledger-label">去红/蓝章、FFT 周期去水印、裁剪与旋转</div>
           </div>
           <div class="ledger-item">
-            <div class="ledger-value">4 后端加速</div>
+            <div class="ledger-value">4 种加速后端</div>
             <div class="ledger-label">OpenVINO · DirectML · CUDA 12 · Vulkan</div>
           </div>
         </div>
 
-        <!-- Interactive Multi-View Product Stage -->
+        <!-- Product Stage -->
         <div class="stage">
           <div class="stage-bar">
-            <div class="stage-tabs" role="tablist" aria-label="切换软件真实界面视图">
-              <button type="button" class="stage-tab active" data-view="light" role="tab" aria-selected="true">亮色主界面</button>
-              <button type="button" class="stage-tab" data-view="dark" role="tab" aria-selected="false">暗色主界面</button>
-              <button type="button" class="stage-tab" data-view="cleanup" role="tab" aria-selected="false">图像净化编辑器</button>
-              <button type="button" class="stage-tab" data-view="pdf" role="tab" aria-selected="false">多页 PDF 合并</button>
+            <div class="stage-tabs" role="tablist" aria-label="切换软件界面截图">
+              <button type="button" class="stage-tab active" data-view="light" role="tab" aria-selected="true">亮色界面</button>
+              <button type="button" class="stage-tab" data-view="dark" role="tab" aria-selected="false">暗色界面</button>
+              <button type="button" class="stage-tab" data-view="cleanup" role="tab" aria-selected="false">图像清理</button>
+              <button type="button" class="stage-tab" data-view="pdf" role="tab" aria-selected="false">多页 PDF</button>
             </div>
             <div class="stage-tools">
-              <span class="stage-file" id="stage-file-label">测试图.png · 43×15 密集表</span>
+              <span class="stage-file" id="stage-file-label">测试图.png · 43×15</span>
               <button type="button" class="stage-zoom" id="hero-zoom-btn" title="放大查看原图">
                 <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
                   <polyline points="15 3 21 3 21 9"></polyline>
@@ -159,14 +159,14 @@
             <img
               id="hero-preview-img"
               src="assets/screenshot-light.png"
-              alt="Snap2Excel-PP 亮色模式实拍：左侧识别配置、中间 43 行 × 15 列密集销售表预览、右侧逐单元格表格结果"
+              alt="Snap2Excel-PP 亮色界面：左侧识别配置、中间 43 行 × 15 列销售表预览、右侧识别结果"
               loading="eager"
             />
           </div>
 
           <div class="stage-foot">
-            <span id="stage-caption">原生 Win32 + Direct2D 界面实拍：43 行 × 15 列密集销售明细表，右侧逐单元格还原合并表头与区域分组。</span>
-            <span class="stage-hint">点击图片可放大查看 · 支持 ← / → 切换视图</span>
+            <span id="stage-caption">亮色界面：43 行 × 15 列销售明细表，右侧还原合并表头与区域分组。</span>
+            <span class="stage-hint">点击图片放大 · 支持 ← / → 切换</span>
           </div>
         </div>
       </div>
@@ -176,27 +176,27 @@
     <section class="section" id="engines">
       <div class="container">
         <div class="section-head">
-          <div class="section-kicker">多引擎与硬件自适应</div>
-          <h2>从日常清晰截图到极端复杂版式，一套工具全覆盖</h2>
-          <p>按文档类型自动匹配推理路径，同时根据本机物理核 / P-Core 与可用内存动态调度线程和内存峰值，不依赖 Python 与重型运行时。</p>
+          <div class="section-kicker">识别引擎</div>
+          <h2>本地多引擎与可选云端</h2>
+          <p>按表格和文档类型选择对应引擎；程序按本机物理核数和可用内存分配线程与并发数，不依赖 Python。</p>
         </div>
 
         <div class="engine-workbench">
-          <div class="engine-nav" role="tablist" aria-label="四档识别引擎与云端通道">
+          <div class="engine-nav" role="tablist" aria-label="识别引擎列表">
             <button type="button" class="engine-btn active" data-engine="self" role="tab" aria-selected="true">
               <div class="engine-btn-top">
                 <span class="engine-name">自研算法</span>
-                <span class="tag-default">默认推荐</span>
+                <span class="tag-default">默认</span>
               </div>
-              <span class="engine-brief">PP-OCRv6 + SLANet_plus + RT-DETR + 深度 CV 网格</span>
+              <span class="engine-brief">PP-OCRv6 + SLANet_plus + RT-DETR + CV 网格重建</span>
             </button>
 
             <button type="button" class="engine-btn" data-engine="mineru" role="tab" aria-selected="false">
               <div class="engine-btn-top">
                 <span class="engine-name">MinerU v4.4.1</span>
-                <span class="tag-subtle">轻量高速</span>
+                <span class="tag-subtle">C++ 移植</span>
               </div>
-              <span class="engine-brief">纯 C++ 移植的 MinerU 有线表流水线</span>
+              <span class="engine-brief">MinerU PP-OCR 表格流水线</span>
             </button>
 
             <button type="button" class="engine-btn" data-engine="vlm" role="tab" aria-selected="false">
@@ -204,13 +204,13 @@
                 <span class="engine-name">MinerU2.5-Pro VLM</span>
                 <span class="tag-subtle">Standard / Advanced</span>
               </div>
-              <span class="engine-brief">内置 llama.cpp 进程内推理 1.2B 视觉语言模型</span>
+              <span class="engine-brief">进程内 llama.cpp 运行 1.2B 视觉语言模型</span>
             </button>
 
             <button type="button" class="engine-btn" data-engine="cloud" role="tab" aria-selected="false">
               <div class="engine-btn-top">
-                <span class="engine-name">可选云端通道</span>
-                <span class="tag-subtle">按需切换</span>
+                <span class="engine-name">云端通道</span>
+                <span class="tag-subtle">可选</span>
               </div>
               <span class="engine-brief">百度 AI Studio（PP-OCRv6/v5）与腾讯云 V1–V3</span>
             </button>
@@ -224,12 +224,12 @@
                 <span class="engine-pill is-ok">Golden Test 8/8 · 0 错格</span>
               </div>
               <p class="engine-desc">
-                针对国内真实办公与财务报表专项打磨的默认引擎：结合神经网络表格结构预测与原图级 CV 网格重建，覆盖超长有线表、无线表 / 学术三线表（booktabs）、紧凑窄列、复选框与换行中文单元格。
+                默认引擎，结合结构模型预测与原图 CV 网格重建，覆盖常规截图、超长有线表、无线表 / 三线表、窄列、复选框与多行中文单元格。
               </p>
               <dl class="spec-dl">
-                <div><dt>核心模型</dt><dd><code>PP-OCRv6_medium_det</code> · <code>PP-OCRv6_small_rec</code> · <code>SLANet_plus</code> · <code>RT-DETR-L</code></dd></div>
-                <div><dt>硬件加速</dt><dd>OpenVINO FP32（Intel/AMD CPU 提速 2–3.8× 及 Intel GPU 静态图）、DirectML 全品牌 GPU、可选 CUDA 12</dd></div>
-                <div><dt>电子 PDF</dt><dd>自动走原生文本层提取（约 0.1 s），扫描件无缝回退高 DPI 渲染与 OCR</dd></div>
+                <div><dt>默认模型</dt><dd><code>PP-OCRv6_medium_det</code> · <code>PP-OCRv6_small_rec</code> · <code>SLANet_plus</code> · <code>RT-DETR-L</code></dd></div>
+                <div><dt>推理后端</dt><dd>OpenVINO FP32（CPU / Intel GPU 静态图）、DirectML、可选 CUDA 12</dd></div>
+                <div><dt>电子 PDF</dt><dd>直接提取原生文本层（约 0.1 s），扫描件自动渲染后走 OCR</dd></div>
               </dl>
             </div>
 
@@ -237,44 +237,44 @@
             <div class="engine-panel" id="engine-mineru" role="tabpanel">
               <div class="engine-panel-head">
                 <h3>MinerU v4.4.1 C++ 移植（<code>mineru</code>）</h3>
-                <span class="engine-pill">独立解耦流水线</span>
+                <span class="engine-pill">独立流水线</span>
               </div>
               <p class="engine-desc">
-                将 MinerU v4.4.1 的 PP-OCR 表格流水线（<code>SLANet_plus</code> TableMatch + 有线表 TableRecover + 跨格文本切分）完整移植到原生 C++，与自研启发式规则完全解耦，适合常规密集有线表与对照验证。
+                将 MinerU v4.4.1 的 PP-OCR 表格流水线（<code>SLANet_plus</code> TableMatch + 有线表 TableRecover + 跨格文本切分）移植为 C++，与自研规则隔离。
               </p>
               <dl class="spec-dl">
-                <div><dt>适用场景</dt><dd>标准密集有线表格、需要与 MinerU 原版逻辑一致的批量任务</dd></div>
-                <div><dt>运行开销</dt><dd>不依赖 VLM 权重，共享本地 ONNX Runtime / OpenVINO 运行时</dd></div>
+                <div><dt>适用场景</dt><dd>常规密集有线表，或需要与 MinerU 原版逻辑对照的任务</dd></div>
+                <div><dt>运行开销</dt><dd>不需要 VLM 权重，复用本地 ONNX Runtime / OpenVINO 运行时</dd></div>
               </dl>
             </div>
 
             <!-- Panel: vlm -->
             <div class="engine-panel" id="engine-vlm" role="tabpanel">
               <div class="engine-panel-head">
-                <h3>MinerU2.5-Pro 1.2B 视觉语言模型</h3>
+                <h3>MinerU2.5-Pro 1.2B VLM</h3>
                 <span class="engine-pill">Standard 混合 / Advanced 全量</span>
               </div>
               <p class="engine-desc">
-                进程内直接集成 <code>llama.cpp</code>（支持 Vulkan / CUDA / CPU），首次使用时按需从 ModelScope / HF-Mirror 自动下载 Q8_0 GGUF 权重。Standard 模式在电子 PDF 下优先走文本层、复杂图片自动回退 VLM；Advanced 模式全量端到端推理。
+                进程内集成 <code>llama.cpp</code>（Vulkan / CUDA / CPU），首次使用时按需从 ModelScope / HF-Mirror 下载约 1.2 GB 的 Q8_0 GGUF 权重。Standard 对电子 PDF 优先读文本层、扫描件和图片走 VLM；Advanced 全部走 VLM。
               </p>
               <dl class="spec-dl">
-                <div><dt>适用场景</dt><dd>跨栏混排、无线复杂版式、倾斜拍照或传统结构模型难以拆分的异形表</dd></div>
-                <div><dt>GPU 支持</dt><dd>主包内置 Vulkan 跨平台 GPU 加速；NVIDIA 用户可叠加 CUDA VLM 加速包</dd></div>
+                <div><dt>适用场景</dt><dd>跨栏混排、无线复杂版式、倾斜拍照或传统模型拆不开的异形表</dd></div>
+                <div><dt>GPU 支持</dt><dd>主包内置 Vulkan；NVIDIA 显卡可叠加 CUDA VLM 扩展包</dd></div>
               </dl>
             </div>
 
             <!-- Panel: cloud -->
             <div class="engine-panel" id="engine-cloud" role="tabpanel">
               <div class="engine-panel-head">
-                <h3>可选云端直连通道</h3>
-                <span class="engine-pill">DPAPI 本地加密凭据</span>
+                <h3>可选云端通道</h3>
+                <span class="engine-pill">DPAPI 本地加密</span>
               </div>
               <p class="engine-desc">
-                默认完全离线运行，不上传任何图片。需要云端兜底或在无 AVX 老旧机器上使用时，可在左侧栏一键切换百度 AI Studio（仅云端 OCR、结构仍在本地）或腾讯云表格识别 V3 / V2 / V1（支持单图多表自动分 Sheet）。
+                默认完全离线，不上传图片。需要云端识别或在无 AVX 机器上使用时，可在左侧栏切到百度 AI Studio（仅云端 OCR、表格结构仍在本地）或腾讯云表格识别 V3 / V2 / V1（支持单图多表分 Sheet）。
               </p>
               <dl class="spec-dl">
-                <div><dt>隐私与存储</dt><dd>API Token / SecretKey 经 Windows DPAPI 加密存于程序目录 <code>settings.json</code>，永不明文落盘</dd></div>
-                <div><dt>零本地依赖</dt><dd>腾讯云整表模式无需下载本地模型，也不要求 CPU 支持 AVX 指令集</dd></div>
+                <div><dt>密钥存储</dt><dd>Token / SecretKey 经 Windows DPAPI 加密存在程序目录 <code>settings.json</code></dd></div>
+                <div><dt>硬件要求</dt><dd>腾讯云整表模式不需要本地模型，也不要求 CPU 支持 AVX</dd></div>
               </dl>
             </div>
           </div>
@@ -288,20 +288,20 @@
                 id="arch-img"
                 src="assets/architecture-pipeline.png"
                 data-fallback="https://raw.githubusercontent.com/x500x/Snap2Excel-PP/main/assets/architecture-pipeline.png"
-                alt="Snap2Excel-PP 原生 C++ 多引擎识别与自适应硬件加速架构图"
+                alt="Snap2Excel-PP 识别流程与推理后端架构图"
                 loading="lazy"
               />
             </div>
-            <figcaption>全链路零 Python 原生架构与自适应硬件加速层（点击放大）</figcaption>
+            <figcaption>识别流程与本地推理后端架构（点击放大）</figcaption>
           </figure>
 
           <div class="verify-card">
             <div class="verify-head">
-              <span>Golden Test 回归基线</span>
+              <span>Golden Test 回归测试</span>
               <span class="verify-pass">PASS 8 / 8</span>
             </div>
             <p class="verify-desc">
-              每次改动识别核心都执行逐单元格严格比对，覆盖密集表、考评表、剪贴板截图与加密电子 PDF。
+              改动识别核心后逐单元格比对参考结果，覆盖密集表、考评表、剪贴板截图和加密电子 PDF。
             </p>
             <pre class="terminal"><code><span class="t-dim">$</span> python tools/verify_golden.py
 bank_statement_online_6m.pdf   52×7   <span class="t-ok">0 mismatched</span>
@@ -323,28 +323,28 @@ Clipboard_20261206_204203.png  12×6   <span class="t-ok">0 mismatched</span>
       <div class="container">
         <div class="split-showcase">
           <div class="split-copy">
-            <div class="section-kicker">结构还原精度</div>
-            <h2>复杂合并单元格与列宽行高，逐格还原</h2>
+            <div class="section-kicker">表格结构</div>
+            <h2>合并单元格与列宽行高还原</h2>
             <p class="split-lead">
-              不止把字认出来，更根据结构 token 流、单元格检测框与原图框线几何，精确重建 <code>rowspan</code> / <code>colspan</code> 与自适应列宽行高。
+              结合结构 token 流、单元格检测框和原图框线，还原 <code>rowspan</code> / <code>colspan</code>，并按文本宽度与换行写入列宽行高。
             </p>
 
             <ul class="editorial-list">
               <li>
-                <strong>19 行 × 12 列 · 22 处合并完整还原</strong>
-                <span>右侧为最新版对 <code>04_合并单元格表_01.png</code> 实际导出的 <code>.xlsx</code> 渲染对比，跨列主标题、多级嵌套表头与纵向合并分组全部精准对齐。</span>
+                <strong>19 行 × 12 列 · 22 处合并单元格</strong>
+                <span>右侧是对 <code>04_合并单元格表_01.png</code> 实际导出的 <code>.xlsx</code> 渲染对比，跨列主标题、多级表头和纵向分组均保持对齐。</span>
               </li>
               <li>
-                <strong>结构漏判自动吸附修正</strong>
-                <span>当某行因漏判 <code>rowspan</code> 导致后续列整体左移时，自动按检测框几何边界吸附修复，避免整行错位。</span>
+                <strong>漏判 <code>rowspan</code> 自动修正</strong>
+                <span>结构模型漏判 <code>rowspan</code> 导致后续列左移时，按检测框边界吸附到网格线恢复行列跨度。</span>
               </li>
               <li>
-                <strong>超长有线表原图网格重建</strong>
-                <span>面对高密度长表，绕过低分辨率缩放瓶颈，直接基于原图横竖框线重建合并区域，不丢行、不粘列。</span>
+                <strong>长表原图网格重建</strong>
+                <span>高密度长表在原图分辨率下提取横竖框线并用并查集重建合并区域，避免缩放到 488 px 丢行粘列。</span>
               </li>
               <li>
-                <strong>内容自适应导出与 WPS 后台直写</strong>
-                <span>导出 <code>.xlsx</code> 自动按文本宽度与版式写入列宽行高；一键写入 WPS 采用后台线程单次 <code>Range.Value2</code> 批量写入，大表不卡界面。</span>
+                <strong>自适应导出与 WPS 写入</strong>
+                <span>导出 <code>.xlsx</code> 按内容计算列宽行高；写入 WPS 走后台线程单次 <code>Range.Value2</code> 批量写入。</span>
               </li>
             </ul>
           </div>
@@ -355,11 +355,11 @@ Clipboard_20261206_204203.png  12×6   <span class="t-ok">0 mismatched</span>
                 id="merged-demo-img"
                 src="assets/merged-cells-demo.png"
                 data-fallback="https://raw.githubusercontent.com/x500x/Snap2Excel-PP/main/assets/merged-cells-demo.png"
-                alt="合并单元格实测还原效果：上方为原始输入截图，下方为导出 XLSX 的 19 行 × 12 列、22 处合并单元格网格预览"
+                alt="合并单元格识别对比：上方为原始截图，下方为导出 XLSX 的 19 行 × 12 列、22 处合并单元格网格"
                 loading="lazy"
               />
             </div>
-            <figcaption>上方为原始截图，下方为最新版实际导出的 XLSX 单元格与 22 处合并区域（蓝色高亮，点击放大）</figcaption>
+            <figcaption>上方为原图，下方为导出 XLSX 的网格与 22 处合并区域（蓝色高亮，点击放大）</figcaption>
           </figure>
         </div>
       </div>
@@ -369,50 +369,50 @@ Clipboard_20261206_204203.png  12×6   <span class="t-ok">0 mismatched</span>
     <section class="section" id="workflow">
       <div class="container">
         <div class="section-head">
-          <div class="section-kicker">日常效率与自动化</div>
-          <h2>从随手截一张图，到批量脚本流水线</h2>
-          <p>原生 Win32 桌面交互、60 FPS 无损图像净化与双模命令行共享同一套 C++ 识别内核。</p>
+          <div class="section-kicker">使用方式</div>
+          <h2>快捷键、图像清理与命令行</h2>
+          <p>图形界面、图像清理编辑器与命令行模式共用同一套 C++ 识别内核。</p>
         </div>
 
         <div class="tabs-bar" role="tablist" aria-label="功能参考切换">
-          <button type="button" class="tab-btn active" data-tab="gui" role="tab" aria-selected="true">快捷键与桌面体验</button>
-          <button type="button" class="tab-btn" data-tab="cleanup" role="tab" aria-selected="false">图像净化与 14 项增强</button>
-          <button type="button" class="tab-btn" data-tab="cli" role="tab" aria-selected="false">脚本化与命令行</button>
+          <button type="button" class="tab-btn active" data-tab="gui" role="tab" aria-selected="true">快捷键与桌面端</button>
+          <button type="button" class="tab-btn" data-tab="cleanup" role="tab" aria-selected="false">图像清理与预处理</button>
+          <button type="button" class="tab-btn" data-tab="cli" role="tab" aria-selected="false">脚本与命令行</button>
         </div>
 
         <!-- Tab 1: GUI -->
         <div class="tab-panel active" id="tab-gui" role="tabpanel">
           <p class="panel-note">
-            所有快捷键均可在标题栏「设置」或托盘右键菜单中自定义或清空，并持久化到程序目录 <code>settings.json</code>。窗口支持 Win11 Mica / Acrylic、亮暗色跟随系统、每显示器 DPI 缩放与任务栏进度条。
+            快捷键均可在标题栏「设置」或托盘右键菜单里修改或清空，保存在程序目录 <code>settings.json</code>。支持亮暗色跟随系统、多显示器 DPI 与任务栏进度条。
           </p>
           <div class="table-wrap">
             <table class="clean-table">
               <thead>
                 <tr>
                   <th class="col-key">默认快捷键</th>
-                  <th>作用说明</th>
+                  <th>说明</th>
                 </tr>
               </thead>
               <tbody>
                 <tr>
                   <td class="col-key"><kbd>Ctrl</kbd> + <kbd>Win</kbd> + <kbd>V</kbd></td>
-                  <td><strong>全局后台快识</strong>：在任意程序中直接识别剪贴板最新图片；最小化到托盘同样生效，可选自动复制 TSV 或弹出导出选项。</td>
+                  <td><strong>全局后台识别</strong>：在任意程序中识别剪贴板最新图片；最小化到托盘同样有效，可选自动复制 TSV 或弹出导出选项。</td>
                 </tr>
                 <tr>
                   <td class="col-key"><kbd>Ctrl</kbd> + <kbd>O</kbd> / <kbd>Ctrl</kbd> + <kbd>V</kbd></td>
-                  <td>打开本地图片或 PDF（支持 PNG / JPG / WebP / TIFF / HEIC / 加密 PDF），或直接粘贴剪贴板截图。</td>
+                  <td>打开本地图片或 PDF（PNG / JPG / WebP / TIFF / HEIC / 加密 PDF），或粘贴剪贴板截图。</td>
                 </tr>
                 <tr>
                   <td class="col-key"><kbd>F5</kbd> / <kbd>Esc</kbd></td>
-                  <td>开始识别当前文档；<code>Esc</code> 随时取消识别、关闭下拉框或取消单元格选中。</td>
+                  <td>开始识别；<code>Esc</code> 取消识别、关闭下拉框或取消单元格选中。</td>
                 </tr>
                 <tr>
                   <td class="col-key"><kbd>Ctrl</kbd> + <kbd>S</kbd> / <kbd>Ctrl</kbd> + <kbd>C</kbd></td>
-                  <td>导出自适应列宽的 <code>.xlsx</code>；复制选中单元格，未选中时复制整表 TSV（另支持带合并信息的 HTML）。</td>
+                  <td>导出 <code>.xlsx</code>；复制选中单元格，未选中时复制整表 TSV（另支持带合并信息的 HTML）。</td>
                 </tr>
                 <tr>
                   <td class="col-key"><kbd>PageUp</kbd> / <kbd>PageDown</kbd></td>
-                  <td>在多页 PDF 预览中快速翻页，支持指定页码范围（如 <code>1-3,5</code>）、仅当前页与跨页自动合并。</td>
+                  <td>多页 PDF 翻页；预览栏支持指定页码范围（如 <code>1-3,5</code>）、仅当前页与跨页合并。</td>
                 </tr>
               </tbody>
             </table>
@@ -422,23 +422,23 @@ Clipboard_20261206_204203.png  12×6   <span class="t-ok">0 mismatched</span>
         <!-- Tab 2: Cleanup & 14 Enhancements -->
         <div class="tab-panel" id="tab-cleanup" role="tabpanel">
           <p class="panel-note">
-            交互式图像净化编辑器预计算纸张底色、CIE Lab 与文字/格线保护掩码，所有滑块与笔刷操作在 10 ms 内实时响应（60+ FPS）；底层另提供 4 组 14 项精细增强开关，常规清晰截图零干预直通。
+            图像清理编辑器预计算纸张底色、CIE Lab 与文字/框线保护掩码，拖拽涂抹仅重绘局部脏矩形；底层另有 14 项可选预处理开关，默认全部关闭。
           </p>
           <div class="enhance-grid">
             <div class="enhance-col">
-              <h4>交互式无损净化（预览区「清理」）</h4>
+              <h4>图像清理编辑器（预览区「清理」）</h4>
               <ul>
-                <li><strong>一键去红章 / 蓝章</strong>：利用高饱和印泥的最优透光通道，剥离红章同时保留压在章下的黑字，并自动保护发票红色框线。</li>
-                <li><strong>FFT 周期平铺水印消除</strong>：基于频域自相关剥离斜向平铺水印，不误伤浅色表格线与细小笔画。</li>
-                <li><strong>3 模式工具栏</strong>：智能消除画笔、纸张底色橡皮擦、90° 旋转与自由裁剪，右键或保护笔随时无条件恢复原图，支持多页 PDF 同步应用。</li>
+                <li><strong>去红章 / 蓝章</strong>：按透光通道剥离印泥色度、保留章下黑字，同时保护发票红色框线。</li>
+                <li><strong>FFT 周期去水印</strong>：用二维频域自相关消除斜向平铺水印。</li>
+                <li><strong>三种模式</strong>：智能消除、纸张底色橡皮擦、90° 旋转与裁剪；右键或保护笔恢复原图，支持同步应用到多页 PDF。</li>
               </ul>
             </div>
             <div class="enhance-col">
-              <h4>4 组 14 项自适应增强开关</h4>
+              <h4>14 项可选预处理开关</h4>
               <ul>
-                <li><strong>几何与裁剪</strong>：纯色留白裁剪、霍夫倾斜纠偏（0.6°–15°）、透视形变矫正、表格 ROI 区域裁剪与窗口边框剥离。</li>
-                <li><strong>干扰消除</strong>：自动去水印、自动去红章、彩色低对比框线增强。</li>
-                <li><strong>成像与反色</strong>：深色模式自动反色、扫描阴影匀光、椒盐去噪、淡字增强、模糊锐化与低置信度文本框二次精识。</li>
+                <li><strong>几何与裁剪</strong>：纯色留白裁剪、霍夫倾斜校正（0.6°–15°）、透视矫正、表格 ROI 裁剪、去窗口边框。</li>
+                <li><strong>干扰处理</strong>：自动去水印、自动去红章、低对比彩色框线检测。</li>
+                <li><strong>画质与反色</strong>：深色反色、阴影归一化、去噪、淡印增强、锐化、低置信度文本框二次识别。</li>
               </ul>
             </div>
           </div>
@@ -447,20 +447,20 @@ Clipboard_20261206_204203.png  12×6   <span class="t-ok">0 mismatched</span>
         <!-- Tab 3: CLI & Scripting -->
         <div class="tab-panel" id="tab-cli" role="tabpanel">
           <p class="panel-note">
-            发布包自带的双模 <code>Snap2Excel-PP.exe</code> 可直接通过命令行脚本化调用，识别完成并写出 <code>.xlsx</code> 后自动退出；如需大批量路径清单批处理，可从源码构建独立 <code>Snap2Excel-PP-cli.exe</code>。
+            发布包自带的 <code>Snap2Excel-PP.exe</code> 支持命令行脚本化调用，写出 <code>.xlsx</code> 后自动退出；批量清单处理用的独立 <code>Snap2Excel-PP-cli.exe</code> 可从源码编译。
           </p>
           <div class="code-card">
             <div class="code-head">
               <span>Windows Command Prompt / PowerShell</span>
               <button type="button" class="copy-btn" data-copy-target="cli-code">复制命令</button>
             </div>
-            <pre id="cli-code"><code><span class="t-dim">rem 使用发布包内的双模 exe 脚本化识别并自动导出退出</span>
+            <pre id="cli-code"><code><span class="t-dim">rem 使用发布包内的 exe 脚本化识别并导出退出</span>
 Snap2Excel-PP.exe --models models --image table.png --run 1 --export result.xlsx
 
-<span class="t-dim">rem 指定加密 PDF 密码与页码范围，自动跨页合并</span>
+<span class="t-dim">rem 加密 PDF 传密码与页码范围，自动跨页合并</span>
 Snap2Excel-PP.exe --models models --image bill.pdf --pdf-password 123456 --pdf-pages 1-3 --run 1 --export bill.xlsx
 
-<span class="t-dim">rem 源码构建的独立 CLI：批量目录/清单识别（模型仅加载一次）</span>
+<span class="t-dim">rem 源码编译的独立 CLI：按清单批量识别（模型仅加载一次）</span>
 Snap2Excel-PP-cli.exe --models models --list images.txt --styled --out-dir out</code></pre>
           </div>
         </div>
@@ -471,9 +471,9 @@ Snap2Excel-PP-cli.exe --models models --list images.txt --styled --out-dir out</
     <section class="section section-alt" id="download">
       <div class="container">
         <div class="section-head">
-          <div class="section-kicker">绿色便携分发</div>
-          <h2>下载与完整性校验</h2>
-          <p>所有发布包均源自 GitHub Releases；部署在 Cloudflare Pages 时提供 <code>/releases/*</code> 边缘中转加速，页面加载零 Workers 消耗。</p>
+          <div class="section-kicker">下载</div>
+          <h2>安装包与 SHA-256 校验</h2>
+          <p>发布包均来自 GitHub Releases；部署在 Cloudflare Pages 时支持通过同源 <code>/releases/*</code> 中转下载。</p>
         </div>
 
         <div class="dl-grid">
@@ -486,7 +486,7 @@ Snap2Excel-PP-cli.exe --models models --list images.txt --styled --out-dir out</
               </div>
 
               <div class="route-box">
-                <span class="route-text" id="route-status-text">GitHub Releases 官方直连</span>
+                <span class="route-text" id="route-status-text">GitHub Releases 直连</span>
                 <div class="seg-mini is-hidden" id="route-switcher" role="tablist" aria-label="下载线路切换">
                   <button type="button" class="active" data-route="proxy" role="tab" aria-selected="true">CF 中转</button>
                   <button type="button" data-route="direct" role="tab" aria-selected="false">GitHub 直连</button>
@@ -495,7 +495,7 @@ Snap2Excel-PP-cli.exe --models models --list images.txt --styled --out-dir out</
             </div>
 
             <p class="dl-desc">
-              主包含双模 <code>Snap2Excel-PP.exe</code> 与 ONNX Runtime / OpenVINO / DirectML / Vulkan / PDFium 全部运行时，纯绿色便携、删除目录即可彻底卸载。内置 GitHub 多镜像测速与 S2ED 二进制差分增量更新。
+              包含 <code>Snap2Excel-PP.exe</code> 与 ONNX Runtime / OpenVINO / DirectML / Vulkan / PDFium 运行时，不写注册表，删目录即可卸载。内置多镜像测速与 S2ED 差分更新。
             </p>
 
             <div class="dl-actions">
@@ -543,28 +543,28 @@ Snap2Excel-PP-cli.exe --models models --list images.txt --styled --out-dir out</
               <h3>系统与硬件要求</h3>
               <ul class="req-list">
                 <li><strong>系统</strong>：Windows 10 1803+ / Windows 11（64 位）</li>
-                <li><strong>依赖</strong>：随包内含全部运行时 DLL，无需安装 Python 或 VC++ 运行库</li>
-                <li><strong>本地 CPU</strong>：需支持 <strong>AVX</strong> 指令集（虚拟机需透传 AVX 与 XSAVE）</li>
-                <li><strong>GPU 加速</strong>：主包已内置 DirectML / OpenVINO Intel GPU / Vulkan；NVIDIA 显卡可按需叠加 CUDA 12 加速包</li>
-                <li><strong>无 AVX 机器</strong>：程序可正常启动，可切换腾讯云表格识别使用</li>
+                <li><strong>依赖</strong>：自带全部运行时 DLL，无需安装 Python 或 VC++ 运行库</li>
+                <li><strong>CPU</strong>：本地推理需支持 <strong>AVX</strong> 指令集（虚拟机需透传 AVX 与 XSAVE）</li>
+                <li><strong>GPU</strong>：主包内置 DirectML / OpenVINO Intel GPU / Vulkan；N 卡可叠加 CUDA 12 扩展包</li>
+                <li><strong>无 AVX 机器</strong>：程序可正常启动，可切腾讯云表格识别使用</li>
               </ul>
             </div>
 
             <div class="aside-block">
               <div class="aside-head-row">
-                <h3>首次解压提示</h3>
+                <h3>解压说明</h3>
                 <button type="button" class="copy-btn" data-copy-target="unblock-cmd">复制命令</button>
               </div>
               <p class="aside-text">
-                请将压缩包<strong>完整解压到本地英文路径</strong>，切勿在压缩软件预览中直接双击运行。若系统提示已锁定，解压目录内执行：
+                请将压缩包完整解压到本地目录，不要在压缩软件预览中直接双击运行。若提示已锁定，解压目录内执行：
               </p>
               <pre class="mini-code" id="unblock-cmd"><code>Get-ChildItem -Recurse | Unblock-File</code></pre>
             </div>
 
             <a class="archive-card" href="https://github.com/x500x/Snap2Excel-PP/releases" target="_blank" rel="noopener noreferrer">
               <div>
-                <strong>历史版本与完整变更日志</strong>
-                <span>前往 GitHub Releases 查看全部历史归档</span>
+                <strong>历史版本与更新记录</strong>
+                <span>前往 GitHub Releases 查看历史版本</span>
               </div>
               <span aria-hidden="true">↗</span>
             </a>
