@@ -3879,6 +3879,7 @@ inline bool extractWatermarkSampleFromMask(const cv::Mat& workBgr, const cv::Mat
   struct RawDelta {
     int rx = 0, ry = 0;
     uint8_t pb = 0, pg = 0, pr = 0;
+    bool guarded = false;
     float db = 0.0f, dg = 0.0f, dr = 0.0f, dmax = 0.0f;
   };
   const bool hasUserAnchor = (anchorNormX >= 0.0f && anchorNormY >= 0.0f);
@@ -3895,20 +3896,28 @@ inline bool extractWatermarkSampleFromMask(const cv::Mat& workBgr, const cv::Mat
     const uchar* sp = bandSmooth.ptr<uchar>(by) + sBox.x * 3;
     const uchar* bp = bandBg.ptr<uchar>(by) + sBox.x * 3;
     for (int rx = 0; rx < sBox.width; ++rx) {
-      if (mp[rx] == 0 || grdp[rx] != 0) continue;
-      const int bgLum = ((int)bp[3 * rx] + (int)bp[3 * rx + 1] * 2 + (int)bp[3 * rx + 2]) >> 2;
-      if (bgLum < 150) continue;
+      if (mp[rx] == 0) continue;
       const int b = sp[3 * rx], g = sp[3 * rx + 1], r = sp[3 * rx + 2];
       const int spread = std::max({b, g, r}) - std::min({b, g, r});
+      const bool isGuarded = (grdp[rx] != 0);
+      if (isGuarded) {
+        // For auto-sweep keep strict guard; for explicit user clicks allow chromatic seals/stamps
+        // (spread >= 28) and medium-heavy gray watermarks (gray >= 126), while still blocking dark
+        // neutral text strokes and their dark antialiased halos.
+        if (!hasUserAnchor || (gp[rx] < 126 && spread < 28)) continue;
+      }
+      const int bgLum = ((int)bp[3 * rx] + (int)bp[3 * rx + 1] * 2 + (int)bp[3 * rx + 2]) >> 2;
+      if (bgLum < 150) continue;
       const float db = (float)std::max(0, (int)bp[3 * rx] - b);
       const float dg = (float)std::max(0, (int)bp[3 * rx + 1] - g);
       const float dr = (float)std::max(0, (int)bp[3 * rx + 2] - r);
       const float dmax = std::max({db, dg, dr});
-      if (dmax < (float)minCandD || dmax > 190.0f) continue;
-      if (gp[rx] >= 114 || spread >= 38) {
-        cands.push_back({rx, ry, (uint8_t)b, (uint8_t)g, (uint8_t)r, db, dg, dr, dmax});
+      const float maxCandD = hasUserAnchor ? 245.0f : 190.0f;
+      if (dmax < (float)minCandD || dmax > maxCandD) continue;
+      if (gp[rx] >= 114 || spread >= (hasUserAnchor ? 28 : 38)) {
+        cands.push_back({rx, ry, (uint8_t)b, (uint8_t)g, (uint8_t)r, isGuarded, db, dg, dr, dmax});
       } else if (gp[rx] >= 72) {
-        darkerCands.push_back({rx, ry, (uint8_t)b, (uint8_t)g, (uint8_t)r, db, dg, dr, dmax});
+        darkerCands.push_back({rx, ry, (uint8_t)b, (uint8_t)g, (uint8_t)r, isGuarded, db, dg, dr, dmax});
       }
     }
   }
@@ -3920,29 +3929,42 @@ inline bool extractWatermarkSampleFromMask(const cv::Mat& workBgr, const cv::Mat
   }
   if (cands.size() < minReqCands) return false;
 
-  // When the user explicitly clicked/picked a point, anchor the sampled RGB to the watermark pixel
-  // closest to their click so adjacent headers/borders inside the sampling patch cannot pollute it.
+  // When the user explicitly clicked/picked a point, snap the anchor to the strongest clean
+  // (unguarded or chromatic) watermark pixel within <= 3 px of their click so a 1-2 px offset onto
+  // a faint AA edge doesn't dilute the RGB, while nearby dark text halos never hijack the anchor.
   if (hasUserAnchor) {
     const int ax = std::clamp((int)std::lround(anchorNormX * (float)(w - 1)), 0, w - 1) - sBox.x;
     const int ay = std::clamp((int)std::lround(anchorNormY * (float)(h - 1)), 0, h - 1) - sBox.y;
     int bestDistSq = INT_MAX;
-    size_t bestIdx = 0;
+    size_t closestIdx = 0;
+    float bestChromaD = -1.0f;
+    size_t bestChromaIdx = SIZE_MAX;
     for (size_t i = 0; i < cands.size(); ++i) {
       const int dx = cands[i].rx - ax;
       const int dy = cands[i].ry - ay;
       const int dSq = dx * dx + dy * dy;
+      const int spI = std::max({(int)cands[i].pb, (int)cands[i].pg, (int)cands[i].pr}) -
+                      std::min({(int)cands[i].pb, (int)cands[i].pg, (int)cands[i].pr});
       if (dSq < bestDistSq) {
         bestDistSq = dSq;
-        bestIdx = i;
+        closestIdx = i;
+      }
+      if (dSq <= 9 && spI >= 24 && cands[i].dmax > bestChromaD) {
+        bestChromaD = cands[i].dmax;
+        bestChromaIdx = i;
       }
     }
-    const RawDelta& anc = cands[bestIdx];
+    const size_t pickIdx = (bestChromaIdx != SIZE_MAX) ? bestChromaIdx : closestIdx;
+    const RawDelta& anc = cands[pickIdx];
+    const int ancSpread = std::max({(int)anc.pb, (int)anc.pg, (int)anc.pr}) -
+                          std::min({(int)anc.pb, (int)anc.pg, (int)anc.pr});
+    const int maxL1 = (ancSpread >= 24) ? 140 : 60;
     std::vector<RawDelta> nearAnc;
     nearAnc.reserve(cands.size());
     for (const auto& c : cands) {
       const int rgbL1 = std::abs((int)c.pb - (int)anc.pb) + std::abs((int)c.pg - (int)anc.pg) +
                         std::abs((int)c.pr - (int)anc.pr);
-      if (rgbL1 <= 54) nearAnc.push_back(c);
+      if (rgbL1 <= maxL1) nearAnc.push_back(c);
     }
     if (nearAnc.size() >= minReqCands) {
       cands = std::move(nearAnc);
@@ -4184,31 +4206,75 @@ inline bool removeUserSampledWatermark(cv::Mat& img, const cv::Mat& grayIn,
   const float minSeedProj = std::max(
       noiseFloor,
       std::min(sample.medProj * 0.44f, sample.p85Proj * 0.30f) / std::sqrt(strength));
-  const float maxAllowProj =
-      std::min(210.0f, sample.p98Proj * (1.28f + 0.35f * strength) + 10.0f);
+  const float maxAllowProj = sample.hasSeedRgb
+                                 ? std::min(255.0f, std::max(sample.p98Proj * (1.45f + 0.35f * strength) + 20.0f,
+                                                             tolerance * 2.4f))
+                                 : std::min(210.0f, sample.p98Proj * (1.28f + 0.35f * strength) + 10.0f);
   const float baseTauPerp =
       std::max(4.5f, (sample.orthSpread * 1.65f + 3.5f + (float)noiseBias * 1.6f) *
                          (0.72f + 0.34f * strength));
-  const float rgbTol = std::clamp(tolerance * 0.85f + (float)noiseBias * 2.0f, 10.0f, 95.0f);
+  const float rgbTol = std::clamp(tolerance * 1.05f + (float)noiseBias * 2.5f, 12.0f, 115.0f);
   const float rgbTolSq = rgbTol * rgbTol;
-  const float rgbWideSq = (rgbTol * 1.55f) * (rgbTol * 1.55f);
+  const float rgbWideSq = (rgbTol * 1.65f) * (rgbTol * 1.65f);
   const bool hasScope = !scopeMask.empty() && scopeMask.size() == img.size();
-  int minPxLum = isChromatic ? 88 : std::clamp((int)std::lround(235.0f - maxAllowProj * 1.15f), 112, 165);
+  const int seedLum = sample.hasSeedRgb
+                          ? (((int)sample.seedB + (int)sample.seedG * 2 + (int)sample.seedR) >> 2)
+                          : 200;
+  int minPxLum = isChromatic
+                     ? (sample.hasSeedRgb ? 64 : 88)
+                     : std::clamp((int)std::lround(235.0f - maxAllowProj * 1.15f), 112, 165);
   if (sample.hasSeedRgb) {
-    const int seedLum = ((int)sample.seedB + (int)sample.seedG * 2 + (int)sample.seedR) >> 2;
-    minPxLum = std::min(minPxLum, std::max(56, seedLum - 32));
+    minPxLum = std::min(minPxLum, std::max(isChromatic ? 48 : 74, seedLum - 36));
+  }
+
+  // Build sample-aware effective guard: protect genuine dark black text/gridlines, while un-guarding
+  // heavy gray watermarks and colored seals/stamps whose RGB matches the user's clicked watermark.
+  cv::Mat effGuard = guard;
+  if (sample.hasSeedRgb && !guard.empty()) {
+    effGuard = guard.clone();
+    const float unguardSq = (rgbTol * 1.35f) * (rgbTol * 1.35f);
+    for (int y = 0; y < h; ++y) {
+      const uchar* sp = smooth.ptr<uchar>(y);
+      uchar* egp = effGuard.ptr<uchar>(y);
+      for (int x = 0; x < w; ++x) {
+        if (egp[x] == 0) continue;
+        const int b = sp[3 * x], g = sp[3 * x + 1], r = sp[3 * x + 2];
+        const int pxLum = (b + g * 2 + r) >> 2;
+        const int spread = std::max({b, g, r}) - std::min({b, g, r});
+        // Never un-guard genuine dark neutral ink (body text & dark borders).
+        if (pxLum < 72 && spread < 32) continue;
+        const float rb = (float)b - (float)sample.seedB;
+        const float rg = (float)g - (float)sample.seedG;
+        const float rr = (float)r - (float)sample.seedR;
+        const float dSq = rb * rb + rg * rg + rr * rr;
+        if (isChromatic) {
+          const float db = (float)rowBg.at<cv::Vec3b>(y, x)[0] - (float)b;
+          const float dg = (float)rowBg.at<cv::Vec3b>(y, x)[1] - (float)g;
+          const float dr = (float)rowBg.at<cv::Vec3b>(y, x)[2] - (float)r;
+          const float dPar = db * uVec[0] + dg * uVec[1] + dr * uVec[2];
+          const float dPerpSq = std::max(0.0f, db * db + dg * dg + dr * dr - dPar * dPar);
+          const float tauC = std::max(baseTauPerp * 1.2f, 0.34f * dPar);
+          if (spread >= 24 && (dSq <= unguardSq || (dPar >= minSeedProj && dPerpSq <= tauC * tauC))) {
+            egp[x] = 0;
+          }
+        } else {
+          if (pxLum >= std::max(84, seedLum - 26) && dSq <= rgbTolSq) egp[x] = 0;
+        }
+      }
+    }
   }
 
   cv::Mat seedCand = cv::Mat::zeros(h, w, CV_8U);
   for (int y = 0; y < h; ++y) {
     const uchar* sp = smooth.ptr<uchar>(y);
     const uchar* bp = rowBg.ptr<uchar>(y);
-    const uchar* grdp = guard.ptr<uchar>(y);
+    const uchar* grdp = effGuard.ptr<uchar>(y);
     const uchar* tep = textExcl3.ptr<uchar>(y);
     const uchar* scp = hasScope ? scopeMask.ptr<uchar>(y) : nullptr;
     uchar* dst = seedCand.ptr<uchar>(y);
     for (int x = 0; x < w; ++x) {
-      if (grdp[x] != 0 || (!isChromatic && tep[x] != 0) || (scp && scp[x] == 0)) continue;
+      if (grdp[x] != 0 || (scp && scp[x] == 0)) continue;
+      if (!isChromatic && !sample.hasSeedRgb && tep[x] != 0) continue;
       const int bgLum = ((int)bp[3 * x] + (int)bp[3 * x + 1] * 2 + (int)bp[3 * x + 2]) >> 2;
       const int pxLum = ((int)sp[3 * x] + (int)sp[3 * x + 1] * 2 + (int)sp[3 * x + 2]) >> 2;
       if (bgLum < 155 || pxLum < minPxLum) continue;
@@ -4226,11 +4292,17 @@ inline bool removeUserSampledWatermark(cv::Mat& img, const cv::Mat& grayIn,
         const float rr = (float)sp[3 * x + 2] - (float)sample.seedR;
         const float rgbDistSq = rb * rb + rg * rg + rr * rr;
         const bool directRgb = (rgbDistSq <= rgbTolSq);
+        if (!isChromatic && tep[x] != 0 && (!directRgb || pxLum < std::max(104, seedLum - 20))) {
+          continue;
+        }
         const float reqMinPar = directRgb ? std::min(minSeedProj, noiseFloor + 1.5f) : minSeedProj;
         if (dPar < reqMinPar) continue;
         if (directRgb) {
-          if (dPerpSq <= (tau * 1.35f) * (tau * 1.35f)) dst[x] = 255;
-        } else if (rgbDistSq <= rgbWideSq && dPerpSq <= (tau * 0.72f) * (tau * 0.72f)) {
+          if (dPerpSq <= (tau * 1.65f) * (tau * 1.65f)) dst[x] = 255;
+        } else if (isChromatic && dPerpSq <= (tau * 0.95f) * (tau * 0.95f)) {
+          dst[x] = 255;
+        } else if ((rgbDistSq <= rgbWideSq || std::fabs(dPar - sample.medProj) <= rgbTol * 0.85f) &&
+                   dPerpSq <= (tau * 0.85f) * (tau * 0.85f)) {
           dst[x] = 255;
         }
       } else {
@@ -4255,7 +4327,7 @@ inline bool removeUserSampledWatermark(cv::Mat& img, const cv::Mat& grayIn,
     seedCand.setTo(0, hSeg);
     seedCand.setTo(0, vSeg);
   }
-  if (rawNoise >= 1) {
+  if (rawNoise >= 1 && !sample.connectedOnly) {
     cv::morphologyEx(seedCand, seedCand, cv::MORPH_OPEN,
                      cv::getStructuringElement(cv::MORPH_RECT, cv::Size(2, 2)));
   }
@@ -4399,13 +4471,14 @@ inline bool removeUserSampledWatermark(cv::Mat& img, const cv::Mat& grayIn,
   cv::Mat bridged, dil5;
   cv::morphologyEx(accCore, bridged, cv::MORPH_CLOSE,
                    cv::getStructuringElement(cv::MORPH_ELLIPSE, cv::Size(7, 7)));
-  cv::dilate(bridged, dil5, cv::getStructuringElement(cv::MORPH_ELLIPSE, cv::Size(5, 5)));
+  const int dilK = sample.hasSeedRgb ? 7 : 5;
+  cv::dilate(bridged, dil5, cv::getStructuringElement(cv::MORPH_ELLIPSE, cv::Size(dilK, dilK)));
   cv::Mat accMask = accCore.clone();
   const float fringeMin = (rawNoise == 0) ? 1.2f : std::max(2.0f, (float)noiseBias * 1.5f + 1.0f);
   for (int y = 0; y < h; ++y) {
     const uchar* dp = dil5.ptr<uchar>(y);
     const uchar* brp = bridged.ptr<uchar>(y);
-    const uchar* grdp = guard.ptr<uchar>(y);
+    const uchar* grdp = effGuard.ptr<uchar>(y);
     const uchar* scp = hasScope ? scopeMask.ptr<uchar>(y) : nullptr;
     const uchar* sp = smooth.ptr<uchar>(y);
     const uchar* bp = rowBg.ptr<uchar>(y);
@@ -4413,18 +4486,20 @@ inline bool removeUserSampledWatermark(cv::Mat& img, const cv::Mat& grayIn,
     for (int x = 0; x < w; ++x) {
       if (ap[x] != 0 || dp[x] == 0 || grdp[x] != 0 || (scp && scp[x] == 0)) continue;
       const int pxLum = ((int)sp[3 * x] + (int)sp[3 * x + 1] * 2 + (int)sp[3 * x + 2]) >> 2;
-      if (!isChromatic && pxLum < (brp[x] != 0 ? 106 : 126)) continue;
+      const int minFringeLum = sample.hasSeedRgb ? minPxLum : (brp[x] != 0 ? 106 : 126);
+      if (!isChromatic && pxLum < minFringeLum) continue;
       const float db = (float)bp[3 * x] - (float)sp[3 * x];
       const float dg = (float)bp[3 * x + 1] - (float)sp[3 * x + 1];
       const float dr = (float)bp[3 * x + 2] - (float)sp[3 * x + 2];
       const float dPar = db * uVec[0] + dg * uVec[1] + dr * uVec[2];
-      if (dPar < fringeMin || dPar > maxAllowProj * 1.12f) continue;
+      if (dPar < fringeMin || dPar > maxAllowProj * (sample.hasSeedRgb ? 1.18f : 1.12f)) continue;
       const float dPerpSq = std::max(0.0f, db * db + dg * dg + dr * dr - dPar * dPar);
-      const float tau = std::max(baseTauPerp * 1.22f, 0.36f * dPar);
+      const float tau = std::max(baseTauPerp * (sample.hasSeedRgb ? 1.55f : 1.22f),
+                                 (sample.hasSeedRgb ? 0.48f : 0.36f) * dPar);
       if (dPerpSq <= tau * tau) ap[x] = 255;
     }
   }
-  if (!guard.empty()) accMask.setTo(0, guard);
+  if (!effGuard.empty()) accMask.setTo(0, effGuard);
 
   const cv::Rect bounds = cv::boundingRect(accMask);
   if (bounds.width <= 0 || bounds.height <= 0) return false;
@@ -4438,8 +4513,20 @@ inline bool removeUserSampledWatermark(cv::Mat& img, const cv::Mat& grayIn,
     const uchar* smp = smooth.ptr<uchar>(y) + bounds.x * 3;
     const uchar* bp = cleanBg.ptr<uchar>(ry);
     const uchar* mp = accMask.ptr<uchar>(y) + bounds.x;
+    const uchar* ndp = nearDark3.ptr<uchar>(y) + bounds.x;
     for (int rx = 0; rx < bounds.width; ++rx) {
       if (mp[rx] == 0) continue;
+      if (sample.hasSeedRgb && ndp[rx] == 0) {
+        // Open-paper user-picked watermark pixel: restore directly to clean background + paper
+        // grain so JPEG ringing, antialiasing, or chromatic off-line residuals vanish completely.
+        for (int c = 0; c < 3; ++c) {
+          const float orig = (float)p[3 * rx + c];
+          const float grain = (rawNoise >= 1) ? (orig - (float)smp[3 * rx + c]) : 0.0f;
+          const float rest = std::max(orig, (float)bp[3 * rx + c] + grain);
+          p[3 * rx + c] = (uchar)std::clamp((int)std::lround(rest), 0, 255);
+        }
+        continue;
+      }
       const float db = (float)bp[3 * rx] - (float)smp[3 * rx];
       const float dg = (float)bp[3 * rx + 1] - (float)smp[3 * rx + 1];
       const float dr = (float)bp[3 * rx + 2] - (float)smp[3 * rx + 2];
