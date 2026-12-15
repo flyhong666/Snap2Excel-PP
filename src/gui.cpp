@@ -58,6 +58,7 @@
 #include "image_decode.h"
 #include "mineru_vlm.h"
 #include "model_fetch.h"
+#include "offline_bundle.h"
 #include "pdf_merge.h"
 #include "pdf_render.h"
 #include "recognizer.h"
@@ -95,6 +96,8 @@ constexpr UINT WM_APP_UPDATE_STAGE_DONE = WM_APP + 9;
 constexpr UINT WM_APP_PDF_PAGE_READY = WM_APP + 10;
 constexpr UINT WM_APP_WPS_DONE = WM_APP + 11;
 constexpr UINT WM_APP_CLEANUP_DONE = WM_APP + 12;
+constexpr UINT WM_APP_OFFLINE_PROGRESS = WM_APP + 13;
+constexpr UINT WM_APP_OFFLINE_DONE = WM_APP + 14;
 
 // Global hotkey (Ctrl+Win+V), tray icon and its context menu. The hotkey id is
 // thread-local to this process; menu ids live well above the control ids (101-122).
@@ -216,6 +219,20 @@ constexpr int kUpdHitSecondary = 2;
 constexpr int kUpdHitClose = 3;
 constexpr int kUpdHitLink = 4;
 
+enum class OfflineDialogPhase {
+  Config,
+  Running,
+  Done,
+  Error,
+};
+
+constexpr int kOffHitNone = 0;
+constexpr int kOffHitClose = 1;
+constexpr int kOffHitPrimary = 2;
+constexpr int kOffHitSecondary = 3;
+constexpr int kOffHitPresetBase = 10;  // 10..12: 3 model presets
+constexpr int kOffHitFormatBase = 20;  // 20..21: Zip / Folder
+
 constexpr int kInpHitNone = 0;
 constexpr int kInpHitPrimary = 1;
 constexpr int kInpHitSecondary = 2;
@@ -227,6 +244,7 @@ constexpr int kSetHitAutoCopyTsvBackground = 15;
 constexpr int kSetHitPdfTextLayer = 16;
 constexpr int kSetHitPdfMergePages = 17;
 constexpr int kSetHitPdfStripNoise = 18;
+constexpr int kSetHitOfflineExport = 19;
 constexpr int kSetHitTabBase = 50;          // 50..54: left nav tabs
 constexpr int kSetHitCloseActionBase = 60;  // 60..62: 3-way segmented control
 constexpr int kSetHitThemeModeBase = 70;    // 70..72: 3-way segmented control
@@ -1340,6 +1358,8 @@ struct AppState {
   D2D1_RECT_F settingsCacheSegRects[3]{};
   D2D1_RECT_F settingsAutoUpdateRect{};
   D2D1_RECT_F settingsNotifyBgRect{};
+  D2D1_RECT_F settingsOfflineCardRect{};
+  D2D1_RECT_F settingsOfflineBtnRect{};
   // Shared footer/header buttons
   D2D1_RECT_F settingsResetBtn{};
   D2D1_RECT_F settingsDoneBtn{};
@@ -1430,6 +1450,32 @@ struct AppState {
   int startupConfigVersion = 0;
   int startupModelsVersion = 0;
 
+  // One-click offline portable package builder worker + modal state.
+  std::thread offlineWorker;
+  std::atomic<bool> offlineCancel{false};
+  bool offlineRunning = false;
+  bool offlineDialogOpen = false;
+  OfflineDialogPhase offlinePhase = OfflineDialogPhase::Config;
+  tr::OfflineModelPreset offlinePreset = tr::OfflineModelPreset::RecommendedOcr;
+  tr::OfflineOutputFormat offlineFormat = tr::OfflineOutputFormat::Zip;
+  tr::OfflinePlan offlinePlans[3]{};
+  int offlineDialogHot = kOffHitNone;
+  int offlineDialogDown = kOffHitNone;
+  D2D1_RECT_F offlineDialogRect{};
+  D2D1_RECT_F offlineDialogCloseBtn{};
+  D2D1_RECT_F offlinePresetRects[3]{};
+  D2D1_RECT_F offlineFormatSegRects[2]{};
+  D2D1_RECT_F offlineDialogPrimaryBtn{};
+  D2D1_RECT_F offlineDialogSecondaryBtn{};
+  int offlineProgressPct = -1;
+  float animOfflineProgressPct = 0.0f;
+  float offlineSpinPhase = 0.0f;
+  std::wstring offlineProgressStage;
+  std::wstring offlineOutputPath;
+  long long offlineOutputBytes = 0;
+  int offlineFileCount = 0;
+  std::wstring offlineErrorMessage;
+
   Layout layout{};
 
   ~AppState() {
@@ -1440,6 +1486,8 @@ struct AppState {
     if (wpsWriter.joinable()) wpsWriter.join();
     updateCancel = true;
     if (updater.joinable()) updater.join();
+    offlineCancel = true;
+    if (offlineWorker.joinable()) offlineWorker.join();
     if (pdfRenderCancel) pdfRenderCancel->store(true);
     if (pdfRenderWorker.joinable()) pdfRenderWorker.join();
     for (auto& cp : pdfPageCache) release(cp.bmp);
@@ -4134,6 +4182,72 @@ void layoutModals() {
     }
   }
 
+  // One-click offline portable builder dialog (unified Fluent card-modal proportions).
+  {
+    const float dlgW = std::min(528.0f, W - 40.0f);
+    const float dlgH = (g->offlinePhase == OfflineDialogPhase::Config) ? 454.0f : 300.0f;
+    const float footerH = 58.0f;
+    const float headerH = 52.0f;
+    const float dcx = W * 0.5f, dcy = H * 0.5f;
+    D2D1_RECT_F& d = g->offlineDialogRect;
+    d = D2D1::RectF(dcx - dlgW * 0.5f, dcy - dlgH * 0.5f, dcx + dlgW * 0.5f, dcy + dlgH * 0.5f);
+    g->offlineDialogCloseBtn =
+        D2D1::RectF(d.right - 40.0f, d.top + 12.0f, d.right - 12.0f, d.top + 40.0f);
+
+    const float padL = d.left + 22.0f;
+    const float padR = d.right - 22.0f;
+    float py = d.top + headerH + 86.0f;
+    for (int i = 0; i < 3; ++i) {
+      g->offlinePresetRects[i] = D2D1::RectF(padL, py, padR, py + 58.0f);
+      py += 64.0f;
+    }
+    const float fmtCardTop = py + 12.0f;
+    const float fmtCardBot = fmtCardTop + 52.0f;
+    const float fmtTrackR = padR - 14.0f;
+    const float fmtTrackW = 248.0f;
+    const float fmtTrackL = fmtTrackR - fmtTrackW;
+    const float fmtMidY = (fmtCardTop + fmtCardBot) * 0.5f;
+    const float fmtSegW = (fmtTrackW - 6.0f) * 0.5f;
+    for (int k = 0; k < 2; ++k) {
+      const float x0 = fmtTrackL + 3.0f + static_cast<float>(k) * fmtSegW;
+      g->offlineFormatSegRects[k] = D2D1::RectF(x0, fmtMidY - 13.0f, x0 + fmtSegW, fmtMidY + 13.0f);
+    }
+
+    const float bH = 34.0f, bGap = 10.0f, bPadR = 22.0f;
+    const float footerMidY = d.bottom - footerH * 0.5f;
+    const float btnTop = footerMidY - bH * 0.5f;
+    const float btnBottom = footerMidY + bH * 0.5f;
+    const float btnRight = d.right - bPadR;
+    float priW = 148.0f;
+    float secW = 88.0f;
+    bool hasSec = true;
+    switch (g->offlinePhase) {
+      case OfflineDialogPhase::Config:
+        priW = 152.0f;
+        secW = 84.0f;
+        break;
+      case OfflineDialogPhase::Running:
+        priW = 112.0f;
+        hasSec = false;
+        break;
+      case OfflineDialogPhase::Done:
+        priW = 132.0f;
+        secW = 84.0f;
+        break;
+      case OfflineDialogPhase::Error:
+        priW = 112.0f;
+        secW = 84.0f;
+        break;
+    }
+    g->offlineDialogPrimaryBtn = D2D1::RectF(btnRight - priW, btnTop, btnRight, btnBottom);
+    if (hasSec) {
+      g->offlineDialogSecondaryBtn =
+          D2D1::RectF(btnRight - priW - bGap - secW, btnTop, btnRight - priW - bGap, btnBottom);
+    } else {
+      g->offlineDialogSecondaryBtn = D2D1::RectF(0.0f, 0.0f, 0.0f, 0.0f);
+    }
+  }
+
   // Settings dialog: WinUI 3 two-pane Fluent layout (left nav rail + right content pane).
   {
     const float setW = std::min(744.0f, W - 40.0f);
@@ -4233,9 +4347,10 @@ void layoutModals() {
           D2D1::RectF(fieldR - 28.0f, cy - 12.0f, fieldR - 4.0f, cy + 12.0f);
     }
 
-    // Tab 3: 常规 (segmented cards + update toggle)
-    auto layoutSegCard = [&](D2D1_RECT_F& card, D2D1_RECT_F segs[3], float top, float totalW) {
-      card = D2D1::RectF(contentL, top, contentR, top + 62.0f);
+    // Tab 3: 常规 (segmented cards + update toggle + offline export)
+    auto layoutSegCard = [&](D2D1_RECT_F& card, D2D1_RECT_F segs[3], float top, float totalW,
+                             float cardH = 56.0f) {
+      card = D2D1::RectF(contentL, top, contentR, top + cardH);
       const float trackR = card.right - 14.0f;
       const float trackL = trackR - totalW;
       const float midY = (card.top + card.bottom) * 0.5f;
@@ -4247,12 +4362,16 @@ void layoutModals() {
         segs[k] = D2D1::RectF(x0, segTop + 2.0f, x0 + segW, segBot - 2.0f);
       }
     };
-    layoutSegCard(g->settingsPdfDpiCardRect, g->settingsPdfDpiSegRects, T + 318.0f, 228.0f);
-    layoutSegCard(g->settingsCloseCardRect, g->settingsCloseSegRects, T + 96.0f, 246.0f);
-    layoutSegCard(g->settingsThemeCardRect, g->settingsThemeSegRects, T + 166.0f, 216.0f);
-    layoutSegCard(g->settingsCacheCardRect, g->settingsCacheSegRects, T + 270.0f, 228.0f);
-    g->settingsAutoUpdateRect = D2D1::RectF(contentL, T + 340.0f, contentR, T + 396.0f);
-    g->settingsNotifyBgRect = D2D1::RectF(contentL, T + 404.0f, contentR, T + 460.0f);
+    layoutSegCard(g->settingsPdfDpiCardRect, g->settingsPdfDpiSegRects, T + 318.0f, 228.0f, 62.0f);
+    layoutSegCard(g->settingsCloseCardRect, g->settingsCloseSegRects, T + 88.0f, 246.0f, 54.0f);
+    layoutSegCard(g->settingsThemeCardRect, g->settingsThemeSegRects, T + 148.0f, 216.0f, 54.0f);
+    layoutSegCard(g->settingsCacheCardRect, g->settingsCacheSegRects, T + 234.0f, 228.0f, 54.0f);
+    g->settingsAutoUpdateRect = D2D1::RectF(contentL, T + 294.0f, contentR, T + 346.0f);
+    g->settingsNotifyBgRect = D2D1::RectF(contentL, T + 352.0f, contentR, T + 404.0f);
+    g->settingsOfflineCardRect = D2D1::RectF(contentL, T + 436.0f, contentR, T + 492.0f);
+    const float offMidY = (g->settingsOfflineCardRect.top + g->settingsOfflineCardRect.bottom) * 0.5f;
+    g->settingsOfflineBtnRect = D2D1::RectF(contentR - 122.0f, offMidY - 16.0f, contentR - 14.0f,
+                                            offMidY + 16.0f);
   }
 
   // Unified in-app Fluent input modal (PDF password / page jump).
@@ -4350,6 +4469,18 @@ void tickAnimations() {
       keepRunning = true;
     } else {
       g->animUpdateProgressPct = (float)g->updateProgressPct;
+    }
+  }
+  if (g->offlineRunning) {
+    g->offlineSpinPhase = std::fmod(g->offlineSpinPhase + 6.5f, 360.0f);
+    keepRunning = true;
+    if (g->offlineProgressPct >= 0) {
+      float oDiff = (float)g->offlineProgressPct - g->animOfflineProgressPct;
+      if (std::fabs(oDiff) > 0.25f) {
+        g->animOfflineProgressPct += oDiff * 0.22f;
+      } else {
+        g->animOfflineProgressPct = (float)g->offlineProgressPct;
+      }
     }
   }
 
@@ -9300,6 +9431,227 @@ void paintResultPopup() {
                    IconKind::Check);
 }
 
+void paintOfflineDialog() {
+  if (!g->offlineDialogOpen) return;
+  const D2D1_RECT_F& dlg = g->offlineDialogRect;
+  const float headerH = 52.0f;
+  const float footerH = 58.0f;
+
+  paintModalSurface(dlg, g->offlineDialogCloseBtn, g->offlineDialogHot == kOffHitClose,
+                    g->offlineDialogDown == kOffHitClose && g->offlineDialogHot == kOffHitClose,
+                    footerH, 0.0f, headerH);
+
+  D2D1_COLOR_F badgeFg = g->theme.accent;
+  IconKind badgeIcon = IconKind::Export;
+  const wchar_t* titleText = L"一键制作离线版";
+  if (g->offlinePhase == OfflineDialogPhase::Running) {
+    titleText = L"正在制作离线版";
+  } else if (g->offlinePhase == OfflineDialogPhase::Done) {
+    badgeFg = g->theme.successAccent;
+    badgeIcon = IconKind::Check;
+    titleText = L"离线版制作完成";
+  } else if (g->offlinePhase == OfflineDialogPhase::Error) {
+    badgeFg = g->theme.errorAccent;
+    badgeIcon = IconKind::Info;
+    titleText = L"离线版制作失败";
+  }
+
+  drawIcon(badgeIcon, dlg.left + 30.0f, dlg.top + headerH * 0.5f, 15.0f, badgeFg);
+  drawText(titleText, g->fmtDialogTitle,
+           D2D1::RectF(dlg.left + 46.0f, dlg.top, dlg.right - 48.0f, dlg.top + headerH),
+           g->theme.textPrimary);
+
+  const float padL = dlg.left + 22.0f;
+  const float padR = dlg.right - 22.0f;
+
+  // Runtime summary card
+  const D2D1_RECT_F infoCard =
+      D2D1::RectF(padL, dlg.top + headerH + 12.0f, padR, dlg.top + headerH + 58.0f);
+  fillRound(infoCard, kRadiusInfoBar, g->theme.modalCardFill);
+  strokeRound(infoCard, kRadiusInfoBar, 1.0f, g->theme.cardStroke);
+  const std::wstring variantLabel = tr::variantDisplayName(tr::detectInstalledVariant(tr::exeDir()));
+  drawText(L"当前程序 · v" APP_VERSION_W L" · " + variantLabel, g->fmtBodyStrong,
+           D2D1::RectF(infoCard.left + 14.0f, infoCard.top + 6.0f, infoCard.right - 14.0f,
+                       infoCard.top + 25.0f),
+           g->theme.textPrimary);
+  drawText(L"将自动下载缺失模型、关闭启动检查更新，并打包成拷走即用的绿色离线版", g->fmtCaption,
+           D2D1::RectF(infoCard.left + 14.0f, infoCard.top + 26.0f, infoCard.right - 14.0f,
+                       infoCard.bottom - 6.0f),
+           g->theme.textTertiary);
+
+  if (g->offlinePhase == OfflineDialogPhase::Config) {
+    drawText(L"选择内置模型套餐", g->fmtSection,
+             D2D1::RectF(padL, dlg.top + headerH + 66.0f, padR, dlg.top + headerH + 84.0f),
+             g->theme.textPrimary);
+
+    const wchar_t* presetTitles[3] = {
+        L"默认推荐 OCR 套装",
+        L"含 VLM 完整离线",
+        L"当前已选模型",
+    };
+    const int curPreset = static_cast<int>(g->offlinePreset);
+    for (int i = 0; i < 3; ++i) {
+      const D2D1_RECT_F& r = g->offlinePresetRects[i];
+      const bool sel = (curPreset == i);
+      const bool hot = (g->offlineDialogHot == kOffHitPresetBase + i);
+      const bool down = hot && (g->offlineDialogDown == kOffHitPresetBase + i);
+      fillRound(r, kRadiusInfoBar,
+                sel ? g->theme.accentSubtle
+                    : (down ? g->theme.ctrlPressed
+                            : (hot ? g->theme.ctrlHover : g->theme.modalCardFill)));
+      strokeRound(r, kRadiusInfoBar, sel ? 1.5f : 1.0f,
+                  sel ? g->theme.accent : g->theme.cardStroke);
+
+      // Radio indicator
+      const float rcx = r.left + 20.0f;
+      const float rcy = (r.top + r.bottom) * 0.5f;
+      setBrush(sel ? g->theme.accent : g->theme.ctrlStroke);
+      g->dc->DrawEllipse(D2D1::Ellipse(D2D1::Point2F(rcx, rcy), 7.5f, 7.5f), g->brush,
+                         sel ? 2.0f : 1.25f);
+      if (sel) {
+        setBrush(g->theme.accent);
+        g->dc->FillEllipse(D2D1::Ellipse(D2D1::Point2F(rcx, rcy), 3.8f, 3.8f), g->brush);
+      }
+
+      drawText(presetTitles[i], g->fmtBodyStrong,
+               D2D1::RectF(r.left + 38.0f, r.top + 8.0f, r.right - 14.0f, r.top + 28.0f),
+               sel ? g->theme.accent : g->theme.textPrimary);
+      const std::wstring& sub = g->offlinePlans[i].summaryText;
+      drawText(sub.empty() ? L"正在计算模型信息…" : sub, g->fmtCaption,
+               D2D1::RectF(r.left + 38.0f, r.top + 29.0f, r.right - 14.0f, r.bottom - 6.0f),
+               g->theme.textSecondary);
+    }
+
+    // Output format segmented card
+    const float fmtTop = g->offlinePresetRects[2].bottom + 12.0f;
+    const D2D1_RECT_F fmtCard = D2D1::RectF(padL, fmtTop, padR, fmtTop + 52.0f);
+    fillRound(fmtCard, kRadiusInfoBar, g->theme.modalCardFill);
+    strokeRound(fmtCard, kRadiusInfoBar, 1.0f, g->theme.cardStroke);
+
+    const float trackL = g->offlineFormatSegRects[0].left - 3.0f;
+    const float trackR = g->offlineFormatSegRects[1].right + 3.0f;
+    const D2D1_RECT_F track = D2D1::RectF(trackL, g->offlineFormatSegRects[0].top - 2.0f, trackR,
+                                          g->offlineFormatSegRects[0].bottom + 2.0f);
+    drawText(L"输出形式", g->fmtBodyStrong,
+             D2D1::RectF(fmtCard.left + 14.0f, fmtCard.top + 8.0f, trackL - 10.0f,
+                         fmtCard.top + 27.0f),
+             g->theme.textPrimary);
+    drawText(L"大体积模型采用零压缩直存，打包极快", g->fmtCaption,
+             D2D1::RectF(fmtCard.left + 14.0f, fmtCard.top + 27.0f, trackL - 10.0f,
+                         fmtCard.bottom - 6.0f),
+             g->theme.textTertiary);
+    fillRound(track, kRadiusCtrl, g->theme.segTrackFill);
+    strokeRound(track, kRadiusCtrl, 1.0f, g->theme.cardStroke);
+
+    const wchar_t* fmtLabels[2] = {L"ZIP 压缩包", L"免解压文件夹"};
+    const int curFmt = static_cast<int>(g->offlineFormat);
+    for (int k = 0; k < 2; ++k) {
+      const bool sel = (curFmt == k);
+      const bool hot = (g->offlineDialogHot == kOffHitFormatBase + k);
+      const bool down = hot && (g->offlineDialogDown == kOffHitFormatBase + k);
+      if (sel) {
+        fillRound(g->offlineFormatSegRects[k], kRadiusCtrl - 1.5f,
+                  down ? g->theme.accentPressed : g->theme.accentSubtle);
+        strokeRound(g->offlineFormatSegRects[k], kRadiusCtrl - 1.5f, 1.0f,
+                    down ? g->theme.accentPressed : g->theme.accent);
+        drawText(fmtLabels[k], g->fmtCaptionWrapCenter, g->offlineFormatSegRects[k],
+                 down ? g->theme.textOnAccent : g->theme.accent);
+      } else {
+        if (hot) {
+          fillRound(g->offlineFormatSegRects[k], kRadiusCtrl - 1.5f,
+                    down ? g->theme.subtlePressed : g->theme.subtleHover);
+        }
+        drawText(fmtLabels[k], g->fmtCaptionWrapCenter, g->offlineFormatSegRects[k],
+                 hot ? g->theme.textPrimary : g->theme.textSecondary);
+      }
+    }
+  } else if (g->offlinePhase == OfflineDialogPhase::Running) {
+    const float bodyT = infoCard.bottom + 20.0f;
+    const bool cancelling = g->offlineCancel.load();
+    const bool isIndet = cancelling || g->offlineProgressPct < 0;
+    const std::wstring stage =
+        cancelling ? L"正在取消并清理临时文件…"
+                   : (g->offlineProgressStage.empty() ? L"正在准备离线版…" : g->offlineProgressStage);
+    drawText(stage, g->fmtBody, D2D1::RectF(padL, bodyT, padR - 52.0f, bodyT + 22.0f),
+             cancelling ? g->theme.warnAccent : g->theme.textPrimary);
+    if (!isIndet) {
+      wchar_t pctBuf[16]{};
+      swprintf_s(pctBuf, L"%d%%", std::clamp(g->offlineProgressPct, 0, 100));
+      drawText(pctBuf, g->fmtBodyCenter, D2D1::RectF(padR - 48.0f, bodyT, padR, bodyT + 22.0f),
+               g->theme.accent);
+    }
+
+    // Progress bar
+    const float barY = bodyT + 30.0f;
+    const float barH = 6.0f;
+    const float barW = std::max(1.0f, padR - padL);
+    fillRound(D2D1::RectF(padL, barY, padR, barY + barH), barH * 0.5f, g->theme.segTrackFill);
+    const D2D1_COLOR_F fillCol = cancelling ? g->theme.warnAccent : g->theme.accent;
+    if (isIndet) {
+      const float segW = barW * 0.30f;
+      const float t = std::fmod(g->offlineSpinPhase / 360.0f, 1.0f);
+      const float x1 = padL + (barW + segW) * t - segW;
+      const float cx1 = std::max(padL, x1);
+      const float cx2 = std::min(padR, x1 + segW);
+      if (cx2 > cx1 + 1.0f) {
+        fillRound(D2D1::RectF(cx1, barY, cx2, barY + barH), barH * 0.5f, fillCol);
+      }
+    } else {
+      const float w = barW * std::clamp(g->animOfflineProgressPct / 100.0f, 0.0f, 1.0f);
+      if (w > 1.0f) {
+        fillRound(D2D1::RectF(padL, barY, padL + w, barY + barH), barH * 0.5f, fillCol);
+      }
+    }
+
+    drawText(L"目标路径：" + g->offlineOutputPath, g->fmtCaption,
+             D2D1::RectF(padL, barY + 18.0f, padR, barY + 56.0f), g->theme.textTertiary);
+  } else if (g->offlinePhase == OfflineDialogPhase::Done) {
+    const float bodyT = infoCard.bottom + 16.0f;
+    const std::wstring meta =
+        L"共打包 " + std::to_wstring(g->offlineFileCount) + L" 个文件 · " +
+        tr::formatOfflineBytes(g->offlineOutputBytes);
+    drawText(meta, g->fmtBodyStrong, D2D1::RectF(padL, bodyT, padR, bodyT + 22.0f),
+             g->theme.successAccent);
+    drawText(L"保存位置：" + g->offlineOutputPath, g->fmtCaption,
+             D2D1::RectF(padL, bodyT + 26.0f, padR, bodyT + 64.0f), g->theme.textPrimary);
+    drawText(L"已写入离线配置（关闭自动检查更新、默认本地模型），拷到内网电脑解压即可运行。",
+             g->fmtCaption, D2D1::RectF(padL, bodyT + 66.0f, padR, dlg.bottom - footerH - 8.0f),
+             g->theme.textTertiary);
+  } else {
+    const float bodyT = infoCard.bottom + 16.0f;
+    const std::wstring err =
+        g->offlineErrorMessage.empty() ? L"制作离线版失败，请检查网络或磁盘空间。"
+                                       : g->offlineErrorMessage;
+    drawText(err, g->fmtCellWrap, D2D1::RectF(padL, bodyT, padR, dlg.bottom - footerH - 12.0f),
+             g->theme.errorAccent);
+  }
+
+  const wchar_t* priLabel = L"选择位置并制作";
+  const wchar_t* secLabel = L"取消";
+  bool priAccent = true;
+  if (g->offlinePhase == OfflineDialogPhase::Running) {
+    priLabel = g->offlineCancel.load() ? L"正在取消…" : L"取消制作";
+    priAccent = false;
+  } else if (g->offlinePhase == OfflineDialogPhase::Done) {
+    priLabel = L"打开所在位置";
+    secLabel = L"关闭";
+  } else if (g->offlinePhase == OfflineDialogPhase::Error) {
+    priLabel = L"返回修改";
+    secLabel = L"关闭";
+  }
+
+  if (g->offlineDialogSecondaryBtn.right > g->offlineDialogSecondaryBtn.left) {
+    paintModalButton(g->offlineDialogSecondaryBtn, secLabel, false,
+                     g->offlineDialogHot == kOffHitSecondary,
+                     g->offlineDialogDown == kOffHitSecondary &&
+                         g->offlineDialogHot == kOffHitSecondary);
+  }
+  paintModalButton(g->offlineDialogPrimaryBtn, priLabel, priAccent,
+                   g->offlineDialogHot == kOffHitPrimary,
+                   g->offlineDialogDown == kOffHitPrimary &&
+                       g->offlineDialogHot == kOffHitPrimary);
+}
+
 void paintSettings() {
   if (!g->settingsOpen) return;
   const D2D1_RECT_F& d = g->settingsRect;
@@ -9651,13 +10003,13 @@ void paintSettings() {
       paintShortcutRow(i);
     }
   } else {
-    drawText(L"常规", g->fmtDialogTitle, D2D1::RectF(contentL, T + 14.0f, R - 48.0f, T + 42.0f),
+    drawText(L"常规", g->fmtDialogTitle, D2D1::RectF(contentL, T + 12.0f, R - 48.0f, T + 38.0f),
              g->theme.textPrimary);
-    drawText(L"管理窗口关闭行为、界面主题、本地模型内存缓存与更新检查。", g->fmtCaption,
-             D2D1::RectF(contentL, T + 44.0f, contentR, T + 62.0f), g->theme.textTertiary);
+    drawText(L"管理窗口行为、主题、模型缓存、更新检查与离线便携版打包。", g->fmtCaption,
+             D2D1::RectF(contentL, T + 40.0f, contentR, T + 58.0f), g->theme.textTertiary);
 
     drawText(L"窗口与外观", g->fmtSection,
-             D2D1::RectF(contentL, T + 72.0f, contentR, T + 92.0f), g->theme.textPrimary);
+             D2D1::RectF(contentL, T + 66.0f, contentR, T + 84.0f), g->theme.textPrimary);
     const wchar_t* closeLabels[3] = {L"每次询问", L"最小化托盘", L"直接退出"};
     paintSegmentedCard(g->settingsCloseCardRect, g->settingsCloseSegRects, kSetHitCloseActionBase,
                        L"点击关闭按钮时", L"控制关闭主窗口时的默认行为", closeLabels,
@@ -9668,7 +10020,7 @@ void paintSettings() {
                        g->themeMode);
 
     drawText(L"性能与更新", g->fmtSection,
-             D2D1::RectF(contentL, T + 246.0f, contentR, T + 266.0f), g->theme.textPrimary);
+             D2D1::RectF(contentL, T + 212.0f, contentR, T + 230.0f), g->theme.textPrimary);
     const wchar_t* cacheLabels[3] = {L"立即释放", L"5 分钟", L"常驻内存"};
     paintSegmentedCard(g->settingsCacheCardRect, g->settingsCacheSegRects, kSetHitCachePolicyBase,
                        L"本地模型缓存策略", L"控制识别完成后本地模型在内存中的保留时长",
@@ -9678,6 +10030,26 @@ void paintSettings() {
     paintToggleCard(g->settingsNotifyBgRect, kSetHitNotifyWhenBackground, L"后台任务系统通知",
                     L"窗口未在前台显示时，任务开始、完成或失败均发送系统通知",
                     g->notifyWhenBackground);
+
+    drawText(L"离线部署", g->fmtSection,
+             D2D1::RectF(contentL, T + 414.0f, contentR, T + 432.0f), g->theme.textPrimary);
+    {
+      const D2D1_RECT_F& cr = g->settingsOfflineCardRect;
+      const bool hot = (g->settingsHot == kSetHitOfflineExport);
+      const bool down = hot && (g->settingsDown == kSetHitOfflineExport);
+      fillRound(cr, kRadiusInfoBar, g->theme.modalCardFill);
+      strokeRound(cr, kRadiusInfoBar, 1.0f, g->theme.cardStroke);
+      drawText(L"一键制作离线版", g->fmtBodyStrong,
+               D2D1::RectF(cr.left + 14.0f, cr.top + 8.0f, g->settingsOfflineBtnRect.left - 12.0f,
+                           cr.top + 28.0f),
+               g->theme.textPrimary);
+      drawText(L"打包当前程序与所选本地模型为 .zip 或免解压目录，拷到内网即用", g->fmtCaption,
+               D2D1::RectF(cr.left + 14.0f, cr.top + 29.0f, g->settingsOfflineBtnRect.left - 12.0f,
+                           cr.bottom - 6.0f),
+               g->theme.textTertiary);
+      paintModalButton(g->settingsOfflineBtnRect,
+                       g->offlineRunning ? L"查看进度…" : L"制作离线版…", true, hot, down);
+    }
   }
 
   const wchar_t* resetLabel =
@@ -9783,7 +10155,7 @@ void paintInputModal() {
 }
 
 void paintTooltip() {
-  if (g->closeDialogOpen || g->updateDialogOpen || g->settingsOpen || g->inputModal.open ||
+  if (g->closeDialogOpen || g->updateDialogOpen || g->offlineDialogOpen || g->settingsOpen || g->inputModal.open ||
       g->openCombo >= 0)
     return;
   if (g->hotCtrl < 0 || g->hotCtrl >= (int)g->controls.size()) return;
@@ -9868,6 +10240,7 @@ void paint() {
   paintTooltip();
   paintCloseDialog();
   paintUpdateDialog();
+  paintOfflineDialog();
   paintSettings();
   paintInputModal();
 
@@ -9959,6 +10332,24 @@ int hitUpdateDialogElement(float x, float y) {
   return kUpdHitNone;
 }
 
+int hitOfflineDialogElement(float x, float y) {
+  if (!g->offlineDialogOpen) return kOffHitNone;
+  if (ptInRect(g->offlineDialogCloseBtn, x, y)) return kOffHitClose;
+  if (ptInRect(g->offlineDialogPrimaryBtn, x, y)) return kOffHitPrimary;
+  if (g->offlineDialogSecondaryBtn.right > g->offlineDialogSecondaryBtn.left &&
+      ptInRect(g->offlineDialogSecondaryBtn, x, y))
+    return kOffHitSecondary;
+  if (g->offlinePhase == OfflineDialogPhase::Config) {
+    for (int i = 0; i < 3; ++i) {
+      if (ptInRect(g->offlinePresetRects[i], x, y)) return kOffHitPresetBase + i;
+    }
+    for (int k = 0; k < 2; ++k) {
+      if (ptInRect(g->offlineFormatSegRects[k], x, y)) return kOffHitFormatBase + k;
+    }
+  }
+  return kOffHitNone;
+}
+
 int hitExportDialogElement(float x, float y) {
   if (!g->resultPopupOpen) return kExpHitNone;
   if (ptInRect(g->popupCloseBtn, x, y)) return kExpHitClose;
@@ -10015,6 +10406,7 @@ int hitSettingsElement(float x, float y) {
     }
     if (ptInRect(g->settingsAutoUpdateRect, x, y)) return kSetHitAutoCheckUpdate;
     if (ptInRect(g->settingsNotifyBgRect, x, y)) return kSetHitNotifyWhenBackground;
+    if (ptInRect(g->settingsOfflineCardRect, x, y)) return kSetHitOfflineExport;
   }
   return kSetHitNone;
 }
@@ -10625,6 +11017,7 @@ void openSettings() {
   closeResultPopup();
   g->closeDialogOpen = false;
   g->updateDialogOpen = false;
+  g->offlineDialogOpen = false;
   g->settingsOpen = true;
   g->capturingSlot = -1;
   g->capturingMods = 0;
@@ -10901,6 +11294,7 @@ void openUpdateDialog(bool bringToFront) {
   closeResultPopup();
   g->closeDialogOpen = false;
   if (g->settingsOpen) closeSettings();
+  g->offlineDialogOpen = false;
   g->updateDialogOpen = true;
   g->updateDialogHot = kUpdHitNone;
   g->updateDialogDown = kUpdHitNone;
@@ -11139,15 +11533,205 @@ void showTrayMenu() {
   DestroyMenu(menu);
 }
 
+struct OfflineProgressMsg {
+  int pct = -1;
+  std::wstring stage;
+};
+
+struct OfflineBuildOutcome {
+  tr::OfflineBuildResult result;
+};
+
+tr::OfflineSelectionContext currentOfflineSelection() {
+  tr::OfflineSelectionContext sel;
+  sel.tableAlgorithm = static_cast<int>(g->tableAlgorithm);
+  sel.structureModel = g->structureModel;
+  sel.detModel = g->detModel;
+  sel.recModel = g->recModel;
+  return sel;
+}
+
+void refreshOfflinePlans() {
+  tr::ModelCatalog cat;
+  tr::loadModelCatalog(cat);
+  const std::wstring exeD = tr::exeDir();
+  const tr::OfflineSelectionContext sel = currentOfflineSelection();
+  for (int i = 0; i < 3; ++i) {
+    g->offlinePlans[i] = tr::planOfflineBundle(
+        g_config, cat, exeD, g->modelsDir, static_cast<tr::OfflineModelPreset>(i), sel);
+  }
+}
+
+void openOfflineDialog() {
+  if (g->settingsOpen) closeSettings();
+  g->closeDialogOpen = false;
+  g->updateDialogOpen = false;
+  g->openCombo = -1;
+  if (!g->offlineRunning) {
+    g->offlinePhase = OfflineDialogPhase::Config;
+    g->offlineErrorMessage.clear();
+    refreshOfflinePlans();
+  }
+  g->offlineDialogOpen = true;
+  g->offlineDialogHot = kOffHitNone;
+  g->offlineDialogDown = kOffHitNone;
+  layoutModals();
+  InvalidateRect(g->hwnd, nullptr, FALSE);
+}
+
+void closeOfflineDialog() {
+  if (!g->offlineDialogOpen) return;
+  g->offlineDialogOpen = false;
+  g->offlineDialogHot = kOffHitNone;
+  g->offlineDialogDown = kOffHitNone;
+  InvalidateRect(g->hwnd, nullptr, FALSE);
+}
+
+bool pickOfflineOutputPath(std::wstring& outPath) {
+  const wchar_t* presetTag = L"ocr";
+  if (g->offlinePreset == tr::OfflineModelPreset::FullWithVlm) {
+    presetTag = L"full";
+  } else if (g->offlinePreset == tr::OfflineModelPreset::CurrentSelection) {
+    presetTag = L"custom";
+  }
+  const std::wstring baseName =
+      std::wstring(L"Snap2Excel-PP-v" APP_VERSION_W L"-offline-") + presetTag;
+
+  if (g->offlineFormat == tr::OfflineOutputFormat::Zip) {
+    IFileSaveDialog* dlg = nullptr;
+    if (FAILED(CoCreateInstance(CLSID_FileSaveDialog, nullptr, CLSCTX_INPROC_SERVER,
+                                IID_PPV_ARGS(&dlg)))) {
+      setInfoBar(InfoSeverity::Error, L"无法打开保存对话框。");
+      return false;
+    }
+    COMDLG_FILTERSPEC filters[] = {
+        {L"ZIP 压缩包 (*.zip)", L"*.zip"},
+    };
+    dlg->SetTitle(L"选择离线版压缩包保存位置");
+    dlg->SetFileTypes(ARRAYSIZE(filters), filters);
+    dlg->SetDefaultExtension(L"zip");
+    dlg->SetFileName((baseName + L".zip").c_str());
+    bool picked = false;
+    if (SUCCEEDED(dlg->Show(g->hwnd))) {
+      IShellItem* item = nullptr;
+      if (SUCCEEDED(dlg->GetResult(&item))) {
+        PWSTR path = nullptr;
+        if (SUCCEEDED(item->GetDisplayName(SIGDN_FILESYSPATH, &path))) {
+          outPath = path;
+          CoTaskMemFree(path);
+          picked = true;
+        }
+        release(item);
+      }
+    }
+    release(dlg);
+    return picked;
+  }
+
+  IFileOpenDialog* dlg = nullptr;
+  if (FAILED(CoCreateInstance(CLSID_FileOpenDialog, nullptr, CLSCTX_INPROC_SERVER,
+                              IID_PPV_ARGS(&dlg)))) {
+    setInfoBar(InfoSeverity::Error, L"无法打开文件夹选择对话框。");
+    return false;
+  }
+  DWORD opts = 0;
+  if (SUCCEEDED(dlg->GetOptions(&opts))) {
+    dlg->SetOptions(opts | FOS_PICKFOLDERS | FOS_FORCEFILESYSTEM);
+  }
+  dlg->SetTitle(L"选择离线版输出目录（将在其下创建便携版文件夹）");
+  bool picked = false;
+  if (SUCCEEDED(dlg->Show(g->hwnd))) {
+    IShellItem* item = nullptr;
+    if (SUCCEEDED(dlg->GetResult(&item))) {
+      PWSTR path = nullptr;
+      if (SUCCEEDED(item->GetDisplayName(SIGDN_FILESYSPATH, &path))) {
+        std::wstring parent = path;
+        CoTaskMemFree(path);
+        while (parent.size() > 3 && (parent.back() == L'\\' || parent.back() == L'/')) {
+          parent.pop_back();
+        }
+        outPath = parent + L"\\" + baseName;
+        picked = true;
+      }
+      release(item);
+    }
+  }
+  release(dlg);
+  return picked;
+}
+
+void startOfflineBuild() {
+  if (g->offlineRunning) return;
+  if (g->offlineWorker.joinable()) g->offlineWorker.join();
+
+  std::wstring outPath;
+  if (!pickOfflineOutputPath(outPath) || outPath.empty()) return;
+
+  tr::OfflineBuildRequest req;
+  req.exeDirectory = tr::exeDir();
+  req.modelsDirectory = g->modelsDir;
+  req.outputPath = outPath;
+  req.preset = g->offlinePreset;
+  req.format = g->offlineFormat;
+  req.selection = currentOfflineSelection();
+  req.appVersion = APP_VERSION_STRING;
+
+  g->offlineRunning = true;
+  g->offlineCancel = false;
+  g->offlinePhase = OfflineDialogPhase::Running;
+  g->offlineProgressPct = 0;
+  g->animOfflineProgressPct = 0.0f;
+  g->offlineProgressStage = L"正在检查本地模型与程序文件…";
+  g->offlineOutputPath = outPath;
+  g->offlineOutputBytes = 0;
+  g->offlineFileCount = 0;
+  g->offlineErrorMessage.clear();
+  layoutModals();
+  ensureAnimTimer();
+  InvalidateRect(g->hwnd, nullptr, FALSE);
+
+  const HWND hwnd = g->hwnd;
+  const tr::AppConfig cfgCopy = g_config;
+  g->offlineWorker = std::thread([hwnd, cfgCopy, req]() {
+    tr::ModelCatalog cat;
+    tr::loadModelCatalog(cat);
+    auto prog = [hwnd](int pct, const std::wstring& stage) {
+      auto* msg = new OfflineProgressMsg{pct, stage};
+      if (!PostMessageW(hwnd, WM_APP_OFFLINE_PROGRESS, 0, reinterpret_cast<LPARAM>(msg))) {
+        delete msg;
+      }
+    };
+    auto* outcome = new OfflineBuildOutcome{};
+    outcome->result = tr::buildOfflineBundle(cfgCopy, cat, req, prog, &g->offlineCancel);
+    if (!PostMessageW(hwnd, WM_APP_OFFLINE_DONE, 0, reinterpret_cast<LPARAM>(outcome))) {
+      delete outcome;
+    }
+  });
+}
+
+void cancelOfflineBuild() {
+  if (!g->offlineRunning) return;
+  g->offlineCancel = true;
+  InvalidateRect(g->hwnd, nullptr, FALSE);
+}
+
+void revealOfflineOutput() {
+  if (g->offlineOutputPath.empty()) return;
+  const std::wstring arg = L"/select,\"" + g->offlineOutputPath + L"\"";
+  ShellExecuteW(g->hwnd, L"open", L"explorer.exe", arg.c_str(), nullptr, SW_SHOWNORMAL);
+}
+
 void requestExit() {
   g->closeDialogOpen = false;
   g->updateDialogOpen = false;
+  g->offlineDialogOpen = false;
   DestroyWindow(g->hwnd);
 }
 
 void minimizeToTray() {
   g->closeDialogOpen = false;
   g->updateDialogOpen = false;
+  g->offlineDialogOpen = false;
   ShowWindow(g->hwnd, SW_HIDE);
   // Remind once per session that a staged update waits for exit (the tray menu keeps
   // showing it on every open, so repeating the balloon on each minimize would nag).
@@ -11600,6 +12184,7 @@ void openCloseDialog() {
   if (g->closeDialogOpen) return;
   closeResultPopup();
   g->updateDialogOpen = false;
+  g->offlineDialogOpen = false;
   g->closeDialogOpen = true;
   g->closeDialogHot = 0;
   g->closeDialogDown = 0;
@@ -11625,6 +12210,7 @@ void openResultPopup(bool returnToTray) {
   if (g->grid.empty()) return;
   g->closeDialogOpen = false;
   g->updateDialogOpen = false;
+  g->offlineDialogOpen = false;
   if (g->settingsOpen) closeSettings();
   g->popupReturnToTray = returnToTray;
   g->popupHot = kExpHitNone;
@@ -12682,7 +13268,8 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
       ScreenToClient(hwnd, &pt);
       D2D1_POINT_2F dp = clientPxToDip(pt);
 
-      if (g->closeDialogOpen || g->updateDialogOpen || g->settingsOpen || g->inputModal.open)
+      if (g->closeDialogOpen || g->updateDialogOpen || g->offlineDialogOpen || g->settingsOpen ||
+          g->inputModal.open)
         return HTCLIENT;  // modal: no drag / resize
 
       if (!IsZoomed(hwnd)) {
@@ -12807,6 +13394,14 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
         int h = hitUpdateDialogElement(dp.x, dp.y);
         if (h != g->updateDialogHot) {
           g->updateDialogHot = h;
+          InvalidateRect(hwnd, nullptr, FALSE);
+        }
+        return 0;
+      }
+      if (g->offlineDialogOpen) {
+        int h = hitOfflineDialogElement(dp.x, dp.y);
+        if (h != g->offlineDialogHot) {
+          g->offlineDialogHot = h;
           InvalidateRect(hwnd, nullptr, FALSE);
         }
         return 0;
@@ -13223,6 +13818,17 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
         }
         return 0;
       }
+      if (g->offlineDialogOpen) {
+        int b = hitOfflineDialogElement(dp.x, dp.y);
+        if (b != kOffHitNone) {
+          g->offlineDialogDown = b;
+          g->offlineDialogHot = b;
+          InvalidateRect(hwnd, nullptr, FALSE);
+        } else if (!ptInRect(g->offlineDialogRect, dp.x, dp.y)) {
+          closeOfflineDialog();
+        }
+        return 0;
+      }
       if (g->settingsOpen) {
         if (!ptInRect(g->settingsRect, dp.x, dp.y)) {
           closeSettings();
@@ -13480,7 +14086,8 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
         }
         return 0;
       }
-      if (g->closeDialogOpen || g->updateDialogOpen || g->settingsOpen) return 0;
+      if (g->closeDialogOpen || g->updateDialogOpen || g->offlineDialogOpen || g->settingsOpen)
+        return 0;
       POINT pt{GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)};
       D2D1_POINT_2F dp = clientPxToDip(pt);
       if (ptInRect(g->layout.previewCanvas, dp.x, dp.y) && g->previewBmp) {
@@ -13506,7 +14113,8 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
     }
 
     case WM_RBUTTONDOWN: {
-      if (g->closeDialogOpen || g->updateDialogOpen || g->settingsOpen || g->inputModal.open)
+      if (g->closeDialogOpen || g->updateDialogOpen || g->offlineDialogOpen || g->settingsOpen ||
+          g->inputModal.open)
         return 0;
       POINT pt{GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)};
       D2D1_POINT_2F dp = clientPxToDip(pt);
@@ -13536,7 +14144,8 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
     }
 
     case WM_RBUTTONUP: {
-      if (g->closeDialogOpen || g->updateDialogOpen || g->settingsOpen || g->inputModal.open)
+      if (g->closeDialogOpen || g->updateDialogOpen || g->offlineDialogOpen || g->settingsOpen ||
+          g->inputModal.open)
         return 0;
       if (g->editingStroke && g->rightRestoringStroke) {
         g->editingStroke = false;
@@ -13564,7 +14173,8 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
     }
 
     case WM_MBUTTONDOWN: {
-      if (g->closeDialogOpen || g->updateDialogOpen || g->settingsOpen || g->inputModal.open)
+      if (g->closeDialogOpen || g->updateDialogOpen || g->offlineDialogOpen || g->settingsOpen ||
+          g->inputModal.open)
         return 0;
       POINT pt{GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)};
       D2D1_POINT_2F dp = clientPxToDip(pt);
@@ -13670,6 +14280,45 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
         InvalidateRect(hwnd, nullptr, FALSE);
         return 0;
       }
+      if (g->offlineDialogOpen) {
+        POINT pt{GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)};
+        D2D1_POINT_2F dp = clientPxToDip(pt);
+        int b = hitOfflineDialogElement(dp.x, dp.y);
+        int down = g->offlineDialogDown;
+        g->offlineDialogDown = kOffHitNone;
+        ReleaseCapture();
+        if (b != kOffHitNone && b == down) {
+          if (b == kOffHitClose) {
+            closeOfflineDialog();
+          } else if (b >= kOffHitPresetBase && b < kOffHitPresetBase + 3) {
+            g->offlinePreset = static_cast<tr::OfflineModelPreset>(b - kOffHitPresetBase);
+          } else if (b >= kOffHitFormatBase && b < kOffHitFormatBase + 2) {
+            g->offlineFormat = static_cast<tr::OfflineOutputFormat>(b - kOffHitFormatBase);
+          } else if (b == kOffHitPrimary) {
+            switch (g->offlinePhase) {
+              case OfflineDialogPhase::Config:
+                startOfflineBuild();
+                break;
+              case OfflineDialogPhase::Running:
+                cancelOfflineBuild();
+                break;
+              case OfflineDialogPhase::Done:
+                revealOfflineOutput();
+                break;
+              case OfflineDialogPhase::Error:
+                g->offlinePhase = OfflineDialogPhase::Config;
+                g->offlineErrorMessage.clear();
+                refreshOfflinePlans();
+                layoutModals();
+                break;
+            }
+          } else if (b == kOffHitSecondary) {
+            closeOfflineDialog();
+          }
+        }
+        InvalidateRect(hwnd, nullptr, FALSE);
+        return 0;
+      }
       if (g->settingsOpen) {
         POINT pt{GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)};
         D2D1_POINT_2F dp = clientPxToDip(pt);
@@ -13722,6 +14371,9 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
           } else if (b == kSetHitNotifyWhenBackground) {
             g->notifyWhenBackground = !g->notifyWhenBackground;
             saveHotkeySettings();
+          } else if (b == kSetHitOfflineExport) {
+            openOfflineDialog();
+            return 0;
           } else if (b >= kSetHitCloseActionBase && b < kSetHitCloseActionBase + 3) {
             g->closeAction = b - kSetHitCloseActionBase;
             saveHotkeySettings();
@@ -13898,7 +14550,7 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
         }
         return 0;
       }
-      if (g->closeDialogOpen || g->updateDialogOpen || g->inputModal.open)
+      if (g->closeDialogOpen || g->updateDialogOpen || g->offlineDialogOpen || g->inputModal.open)
         return 0;
       POINT pt{GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)};
       ScreenToClient(hwnd, &pt);
@@ -14188,6 +14840,23 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
               startUpdateCheck(true);
           } else {
             closeUpdateDialog();
+          }
+        }
+        return 0;
+      }
+      if (g->offlineDialogOpen) {
+        if (wParam == VK_ESCAPE) {
+          closeOfflineDialog();
+        } else if (wParam == VK_RETURN) {
+          if (g->offlinePhase == OfflineDialogPhase::Config) {
+            startOfflineBuild();
+          } else if (g->offlinePhase == OfflineDialogPhase::Done) {
+            revealOfflineOutput();
+          } else if (g->offlinePhase == OfflineDialogPhase::Error) {
+            g->offlinePhase = OfflineDialogPhase::Config;
+            refreshOfflinePlans();
+            layoutModals();
+            InvalidateRect(hwnd, nullptr, FALSE);
           }
         }
         return 0;
@@ -14537,6 +15206,16 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
         ScreenToClient(hwnd, &pt);
         D2D1_POINT_2F dp = clientPxToDip(pt);
         SetCursor(hitUpdateDialogElement(dp.x, dp.y) != kUpdHitNone
+                      ? LoadCursorW(nullptr, IDC_HAND)
+                      : LoadCursorW(nullptr, IDC_ARROW));
+        return TRUE;
+      }
+      if (g->offlineDialogOpen) {
+        POINT pt{};
+        GetCursorPos(&pt);
+        ScreenToClient(hwnd, &pt);
+        D2D1_POINT_2F dp = clientPxToDip(pt);
+        SetCursor(hitOfflineDialogElement(dp.x, dp.y) != kOffHitNone
                       ? LoadCursorW(nullptr, IDC_HAND)
                       : LoadCursorW(nullptr, IDC_ARROW));
         return TRUE;
@@ -15017,6 +15696,52 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
           InvalidateRect(hwnd, nullptr, FALSE);
         }
       }
+      return 0;
+    }
+
+    case WM_APP_OFFLINE_PROGRESS: {
+      std::unique_ptr<OfflineProgressMsg> offMsg(reinterpret_cast<OfflineProgressMsg*>(lParam));
+      if (offMsg && g->offlineRunning) {
+        g->offlineProgressPct = offMsg->pct;
+        if (!offMsg->stage.empty()) g->offlineProgressStage = offMsg->stage;
+        ensureAnimTimer();
+        InvalidateRect(hwnd, nullptr, FALSE);
+      }
+      return 0;
+    }
+
+    case WM_APP_OFFLINE_DONE: {
+      std::unique_ptr<OfflineBuildOutcome> outcome(reinterpret_cast<OfflineBuildOutcome*>(lParam));
+      if (g->offlineWorker.joinable()) g->offlineWorker.join();
+      g->offlineRunning = false;
+      const tr::OfflineBuildResult r = outcome ? outcome->result : tr::OfflineBuildResult{};
+      if (r.ok) {
+        g->offlinePhase = OfflineDialogPhase::Done;
+        g->offlineProgressPct = 100;
+        g->animOfflineProgressPct = 100.0f;
+        g->offlineOutputPath = r.outputPath;
+        g->offlineOutputBytes = r.outputBytes;
+        g->offlineFileCount = r.fileCount;
+        g->offlineErrorMessage.clear();
+        setInfoBar(InfoSeverity::Success,
+                   L"离线版制作完成（" + tr::formatOfflineBytes(r.outputBytes) + L"）：" +
+                       r.outputPath);
+        showTrayBalloon(L"离线版制作完成",
+                        L"已保存到：" + r.outputPath, NIIF_INFO);
+      } else if (r.cancelled) {
+        g->offlinePhase = OfflineDialogPhase::Config;
+        g->offlineProgressPct = -1;
+        g->animOfflineProgressPct = 0.0f;
+        g->offlineProgressStage.clear();
+        refreshOfflinePlans();
+        setInfoBar(InfoSeverity::Info, L"已取消制作离线版。");
+      } else {
+        g->offlinePhase = OfflineDialogPhase::Error;
+        g->offlineErrorMessage = r.error.empty() ? L"制作离线版失败。" : r.error;
+        setInfoBar(InfoSeverity::Error, L"制作离线版失败：" + g->offlineErrorMessage);
+      }
+      layoutModals();
+      InvalidateRect(hwnd, nullptr, FALSE);
       return 0;
     }
 
