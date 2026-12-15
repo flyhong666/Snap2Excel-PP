@@ -107,7 +107,7 @@ jobs:
           path: |
             third_party/onnxruntime
             third_party/openvino
-          key: ort-dml-1.24.4-dml-1.15.4-ov-2026.3.1-v1
+          key: ort-dml-1.24.4-dml-1.15.4-ov-2026.3.1-ocl2026.05.29-v2
 
       - name: Provision ONNX Runtime & OpenVINO runtimes
         if: steps.cache-ort-ov.outputs.cache-hit != 'true'
@@ -148,7 +148,7 @@ jobs:
           path: |
             out/cuda_ort/ort-gpu-lib
             out/cuda_ort/runtime
-          key: cuda-ocr-ort1.24.4-cu12.8-cudnn9.8-v1
+          key: cuda-ocr-ort1.24.4-cu12.8-cudnn9.11.1-v2
 
       - name: Provision CUDA 12 OCR runtime
         if: steps.cache-cuda-ocr.outputs.cache-hit != 'true'

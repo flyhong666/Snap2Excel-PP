@@ -32,6 +32,7 @@ REQUIRED = [
     "openvino.dll",
     "openvino_intel_cpu_plugin.dll",
     "openvino_intel_gpu_plugin.dll",
+    "OpenCL.dll",
     "cache.json",
     "openvino_onnx_frontend.dll",
     "tbb12.dll",
@@ -44,11 +45,29 @@ REQUIRED = [
     "llama.dll",
     "mtmd.dll",
     "MSVCP140.dll",
+    "MSVCP140_1.dll",
     "VCRUNTIME140.dll",
     "VCRUNTIME140_1.dll",
 ]
 EXES = ["Snap2Excel-PP.exe"]
 DELAYED_DLL = b"onnxruntime.dll"
+
+# Windows inbox system DLLs + optional GPU driver DLLs (loaded dynamically by backend plugins).
+SYSTEM_OR_DRIVER_DLLS = {
+    "kernel32.dll", "user32.dll", "gdi32.dll", "advapi32.dll", "shell32.dll", "ole32.dll",
+    "oleaut32.dll", "comdlg32.dll", "comctl32.dll", "shlwapi.dll", "ws2_32.dll", "winhttp.dll",
+    "crypt32.dll", "bcrypt.dll", "secur32.dll", "ncrypt.dll", "rpcrt4.dll", "version.dll",
+    "setupapi.dll", "dbghelp.dll", "psapi.dll", "iphlpapi.dll", "winmm.dll", "imm32.dll",
+    "dwmapi.dll", "uxtheme.dll", "d2d1.dll", "d3d11.dll", "d3d12.dll", "dwrite.dll", "dxgi.dll",
+    "dcomp.dll", "windowscodecs.dll", "propsys.dll", "shcore.dll", "ntdll.dll", "ucrtbase.dll",
+    "cfgmgr32.dll", "powrprof.dll", "netapi32.dll", "userenv.dll", "wintrust.dll", "mscms.dll",
+    "gdiplus.dll", "usp10.dll", "msimg32.dll", "opengl32.dll", "dnsapi.dll", "normaliz.dll",
+    "wldap32.dll", "wtsapi32.dll", "credui.dll", "cabinet.dll", "imagehlp.dll", "mpr.dll",
+    "oleacc.dll", "uiautomationcore.dll", "urlmon.dll", "wininet.dll", "pdh.dll", "wevtapi.dll",
+    "bcryptprimitives.dll", "cryptsp.dll", "mswsock.dll", "sechost.dll", "winspool.drv",
+    "combase.dll", "kernelbase.dll", "avrt.dll", "dxcore.dll", "d3dcompiler_47.dll",
+    "vulkan-1.dll", "nvcuda.dll",
+}
 
 IMAGE_FILE_MACHINE_AMD64 = 0x8664
 PE32_PLUS_MAGIC = 0x20B
@@ -217,6 +236,32 @@ def main():
             failures += 1
         if DELAYED_DLL not in regular and DELAYED_DLL in delayed:
             print(f"[ok] {name}: delay-loads {DELAYED_DLL.decode()}")
+
+    # Verify direct non-system DLL import closure across every shipped binary so a
+    # missing redistributable (e.g. MSVCP140_1.dll) is caught before release.
+    shipped = {p.name.lower() for p in folder.glob("*.dll")}
+    if llama_dir.is_dir():
+        shipped |= {p.name.lower() for p in llama_dir.glob("*.dll")}
+    pe_paths = [folder / name for name in REQUIRED if (folder / name).suffix.lower() in (".exe", ".dll")]
+    pe_paths += cpu_plugins
+    if vulkan_plugin.is_file():
+        pe_paths.append(vulkan_plugin)
+    for path in pe_paths:
+        if not path.is_file():
+            continue
+        try:
+            imports = PE(path).imports()
+        except (ValueError, IndexError, struct.error):
+            continue
+        for raw in imports:
+            dep = raw.decode("ascii", errors="replace")
+            dl = dep.lower()
+            if dl.startswith(("api-ms-win-", "ext-ms-win-")) or dl in SYSTEM_OR_DRIVER_DLLS:
+                continue
+            if dl not in shipped:
+                rel = path.relative_to(folder).as_posix()
+                print(f"[X] {rel}: missing direct dependency {dep}")
+                failures += 1
 
     if failures:
         print(f"{failures} check(s) failed")

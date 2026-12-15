@@ -21,6 +21,8 @@
 #include <functional>
 #include <string>
 
+#include "win_path.h"
+
 namespace tr {
 
 // True when the CPU advertises AVX and the OS has enabled XMM/YMM state saving.
@@ -87,7 +89,8 @@ inline std::wstring checkLocalRuntime(
     if (cancel && cancel->load()) return L"";
     const wchar_t* name = spec.name;
     const std::wstring path = dir.empty() ? std::wstring(name) : dir + L"\\" + name;
-    if (GetFileAttributesW(path.c_str()) == INVALID_FILE_ATTRIBUTES) {
+    const std::wstring winPath = toWin32LongPath(path);
+    if (GetFileAttributesW(winPath.c_str()) == INVALID_FILE_ATTRIBUTES) {
       if (!spec.required) continue;
       return std::wstring(L"程序目录缺少本地推理组件 ") + name +
              L"。请完整解压发布包（不要只复制 exe），或重新下载后再试。";
@@ -95,7 +98,7 @@ inline std::wstring checkLocalRuntime(
     if (onLoadingDll) onLoadingDll(name);
     DWORD error = 0;
     DWORD exception = 0;
-    if (loadDllChecked(path.c_str(), &error, &exception) != nullptr) continue;
+    if (loadDllChecked(winPath.c_str(), &error, &exception) != nullptr) continue;
 
     if (exception != 0) {
       wchar_t code[16];
@@ -105,7 +108,7 @@ inline std::wstring checkLocalRuntime(
     }
     if (error == ERROR_MOD_NOT_FOUND || error == ERROR_DLL_NOT_FOUND) {
       return std::wstring(L"本地推理组件 ") + name +
-             L" 的依赖文件缺失（错误 126）。请完整解压发布包后重试。";
+             L" 的依赖文件缺失（错误 126）。请完整解压发布包后重试（如仍报错可安装最新 VC++ 运行库）。";
     }
     if (error == ERROR_DLL_INIT_FAILED) {
       return std::wstring(L"本地推理组件 ") + name +
