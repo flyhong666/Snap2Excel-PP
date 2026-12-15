@@ -4,9 +4,9 @@ on:
   workflow_dispatch:
     inputs:
       version:
-        description: "Version without leading v (e.g. 1.3.0)"
+        description: "Version without leading v (e.g. 1.3.1)"
         required: true
-        default: "1.3.0"
+        default: "1.3.1"
       publish:
         description: "Publish the release (otherwise create a draft)"
         type: boolean
@@ -42,12 +42,14 @@ jobs:
             "C:\hostedtoolcache\windows\go",
             "C:\hostedtoolcache\windows\node"
           )
-          foreach ($p in $paths) {
-            if (Test-Path $p) { Remove-Item -Recurse -Force $p -ErrorAction SilentlyContinue }
-          }
-          Get-ChildItem "C:\hostedtoolcache\windows" -Directory -ErrorAction SilentlyContinue |
+          $javaDirs = Get-ChildItem "C:\hostedtoolcache\windows" -Directory -ErrorAction SilentlyContinue |
             Where-Object { $_.Name -like "Java_*" } |
-            ForEach-Object { Remove-Item -Recurse -Force $_.FullName -ErrorAction SilentlyContinue }
+            ForEach-Object { $_.FullName }
+          $allPaths = @($paths + $javaDirs) | Where-Object { $_ -and (Test-Path $_) }
+          $procs = foreach ($p in $allPaths) {
+            Start-Process -FilePath "cmd.exe" -ArgumentList "/c", "rmdir", "/s", "/q", "`"$p`"" -NoNewWindow -PassThru
+          }
+          if ($procs) { $procs | Wait-Process -ErrorAction SilentlyContinue }
           Get-PSDrive C | Select-Object Used,Free
 
       - name: Checkout
@@ -133,11 +135,9 @@ jobs:
           if errorlevel 1 exit /b 1
           python tools\fetch_llama.py --backend cuda --tag b13132 --llama-dest build\llama-cuda --skip-headers --skip-import-libs
 
-      - name: Build CLI and GUI
+      - name: Build GUI
         shell: cmd
         run: |
-          call build.bat
-          if errorlevel 1 exit /b 1
           call build_gui.bat
           if errorlevel 1 exit /b 1
 
@@ -194,32 +194,16 @@ jobs:
       - name: Select full bundle format
         shell: pwsh
         run: |
-          $zip = "build/release/Snap2Excel-PP-win64-cuda-full.zip"
-          $size = (Get-Item $zip).Length
-          Write-Host "full bundle zip: $size bytes"
-          if ($size -gt 1900000000) {
-            choco install 7zip.install -y --no-progress | Out-Null
-            $seven = "C:\Program Files\7-Zip\7z.exe"
-            if (-not (Test-Path $seven)) { throw "7-Zip not found" }
-            $tmp = "build/release/full-extract"
-            if (Test-Path $tmp) { Remove-Item -Recurse -Force $tmp }
-            & $seven x $zip "-o$tmp" -y | Out-Null
-            if ($LASTEXITCODE -ne 0) { throw "7z extract failed" }
-            Push-Location $tmp
-            & $seven a -t7z -mx=6 "..\Snap2Excel-PP-win64-cuda-full.7z" "Snap2Excel-PP-$env:VERSION-cuda-full" | Out-Null
-            $rc = $LASTEXITCODE
-            Pop-Location
-            if ($rc -ne 0) { throw "7z compression failed" }
-            Remove-Item -Recurse -Force $tmp
-            Remove-Item $zip
-            $sums = "build/release/SHA256SUMS.txt"
-            $lines = Get-Content $sums | Where-Object { $_ -notmatch 'Snap2Excel-PP-win64-cuda-full\.zip' }
-            $hash = (Get-FileHash "build/release/Snap2Excel-PP-win64-cuda-full.7z" -Algorithm SHA256).Hash.ToLower()
-            $lines += "$hash  Snap2Excel-PP-win64-cuda-full.7z"
-            Set-Content -Path $sums -Value $lines -Encoding ASCII
+          if (Test-Path "build/release/Snap2Excel-PP-win64-cuda-full.7z") {
+            $size = (Get-Item "build/release/Snap2Excel-PP-win64-cuda-full.7z").Length
+            Write-Host "full bundle 7z: $size bytes"
             "FULL_ASSET=Snap2Excel-PP-win64-cuda-full.7z" >> $env:GITHUB_ENV
-          } else {
+          } elseif (Test-Path "build/release/Snap2Excel-PP-win64-cuda-full.zip") {
+            $size = (Get-Item "build/release/Snap2Excel-PP-win64-cuda-full.zip").Length
+            Write-Host "full bundle zip: $size bytes"
             "FULL_ASSET=Snap2Excel-PP-win64-cuda-full.zip" >> $env:GITHUB_ENV
+          } else {
+            throw "Full bundle archive not found under build/release/"
           }
 
       - name: Collect release file list
@@ -251,11 +235,13 @@ jobs:
             echo "EOF"
           } >> "$GITHUB_OUTPUT"
 
-      - name: Upload release assets
+      - name: Upload release assets (draft only)
+        if: env.DRAFT == 'true'
         uses: actions/upload-artifact@v4
         with:
           name: Snap2Excel-PP-${{ env.VERSION }}-assets
           if-no-files-found: error
+          compression-level: 0
           path: ${{ steps.release-files.outputs.artifact_files }}
 
       - name: Create GitHub Release

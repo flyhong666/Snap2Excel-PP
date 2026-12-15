@@ -24,11 +24,14 @@ Usage:
         --prev-release-dir build/prev-release
 """
 import argparse
+from concurrent.futures import ThreadPoolExecutor
 import hashlib
 import json
 import os
 import shutil
+import subprocess
 import sys
+import tempfile
 import zipfile
 from pathlib import Path
 
@@ -40,13 +43,14 @@ import build_diff
 
 BUILD = ROOT / "build"
 RELEASE = BUILD / "release"
-VERSION = os.environ.get("SNAP2EXCEL_VERSION", "1.3.0")
+VERSION = os.environ.get("SNAP2EXCEL_VERSION", "1.3.1")
 STAGE_NAME = f"Snap2Excel-PP-{VERSION}"
 STAGE = RELEASE / STAGE_NAME
 MAIN_ZIP = RELEASE / "Snap2Excel-PP-win64.zip"
 VLM_ZIP = RELEASE / "Snap2Excel-PP-cuda-vlm.zip"
 OCR_ZIP = RELEASE / "Snap2Excel-PP-cuda-ocr.zip"
 FULL_ZIP = RELEASE / "Snap2Excel-PP-win64-cuda-full.zip"
+FULL_7Z = RELEASE / "Snap2Excel-PP-win64-cuda-full.7z"
 
 ORT_RUNTIME = [
     "onnxruntime.dll", "onnxruntime_providers_shared.dll", "DirectML.dll",
@@ -142,25 +146,56 @@ def write_zip(src_dir: Path, out_zip: Path, arc_root: str) -> None:
         if path.is_file():
             rel = path.relative_to(src_dir).as_posix()
             pairs.append((path, f"{arc_root}/{rel}" if arc_root else rel))
-    write_zip_files(out_zip, pairs)
+    write_archive_files(out_zip, pairs)
 
 
-def write_zip_files(out_zip: Path, entries) -> None:
-    if out_zip.exists():
-        out_zip.unlink()
+def write_archive_files(out_path: Path, entries, text_entries=None, fmt: str = "zip") -> None:
+    """Create a .zip or .7z archive using multi-threaded 7-Zip when available, else zipfile."""
+    if out_path.exists():
+        out_path.unlink()
+    text_entries = text_entries or []
+
+    seven = build_diff.find_7z()
+    if seven:
+        with tempfile.TemporaryDirectory(prefix="s2e_pkg_", dir=out_path.parent) as tmp:
+            tmp_dir = Path(tmp)
+            seen = set()
+            for src, arc in entries:
+                arc = arc.replace("\\", "/")
+                if arc in seen:
+                    continue
+                seen.add(arc)
+                build_diff.link_or_copy(src, tmp_dir / arc)
+            for arc, text in text_entries:
+                arc = arc.replace("\\", "/")
+                dst = tmp_dir / arc
+                dst.parent.mkdir(parents=True, exist_ok=True)
+                dst.write_text(text, encoding="utf-8")
+            if fmt == "7z":
+                cmd = [seven, "a", "-t7z", "-m0=lzma2", "-mx=5", "-mmt=on", "-y", "-bso0", "-bsp0", str(out_path), "*"]
+            else:
+                cmd = [seven, "a", "-tzip", "-mm=Deflate", "-mx=5", "-mmt=on", "-mcu=on", "-y", "-bso0", "-bsp0", str(out_path), "*"]
+            res = subprocess.run(cmd, cwd=str(tmp_dir), check=False)
+            if res.returncode == 0:
+                return
+            if out_path.exists():
+                out_path.unlink()
+            if fmt == "7z":
+                raise RuntimeError(f"7z failed to create {out_path} (exit {res.returncode})")
+
+    if fmt == "7z":
+        raise RuntimeError(f"7-Zip is required to create {out_path}")
+
     seen = set()
-    with zipfile.ZipFile(out_zip, "w", zipfile.ZIP_DEFLATED, compresslevel=6) as z:
+    with zipfile.ZipFile(out_path, "w", zipfile.ZIP_DEFLATED, compresslevel=6) as z:
         for src, arc in entries:
             arc = arc.replace("\\", "/")
             if arc in seen:
                 continue
             seen.add(arc)
             z.write(src, arc)
-
-
-def append_text(out_zip: Path, arc: str, text: str) -> None:
-    with zipfile.ZipFile(out_zip, "a", zipfile.ZIP_DEFLATED, compresslevel=6) as z:
-        z.writestr(arc.replace("\\", "/"), text)
+        for arc, text in text_entries:
+            z.writestr(arc.replace("\\", "/"), text)
 
 
 def build_main(stage: Path) -> None:
@@ -205,6 +240,8 @@ def main() -> int:
                     help="Optional directory holding previous release zips for diff generation.")
     ap.add_argument("--prev-version", default="",
                     help="Override previous version string when --prev-release-dir is used.")
+    ap.add_argument("--full-format", choices=("auto", "zip", "7z"), default="auto",
+                    help="Archive format for the full CUDA bundle (auto picks 7z when >1.9 GB raw and 7z is available).")
     args = ap.parse_args()
 
     if not (BUILD / "Snap2Excel-PP.exe").is_file():
@@ -232,11 +269,12 @@ def main() -> int:
         if not (llama_cuda / name).is_file():
             print(f"[X] missing llama CUDA DLL: {llama_cuda / name}", file=sys.stderr)
             return 1
-    write_zip_files(
+    write_archive_files(
         VLM_ZIP,
         [(llama_cuda / name, f"llama/{name}") for name in VLM_CUDA],
+        text_entries=[("README-CUDA-VLM.txt", VLM_README)],
+        fmt="zip",
     )
-    append_text(VLM_ZIP, "README-CUDA-VLM.txt", VLM_README)
 
     vlm_overlay = {f"llama/{name}": build_diff.FileSource(path=llama_cuda / name)
                    for name in VLM_CUDA}
@@ -246,6 +284,7 @@ def main() -> int:
     curr_trees["cuda-vlm"] = cuda_vlm_tree
 
     # CUDA OCR overlay + full package.
+    full_archive = FULL_ZIP
     if args.skip_cuda:
         print("[i] --skip-cuda: OCR/full assets not built")
     else:
@@ -266,8 +305,12 @@ def main() -> int:
 
         ocr_entries = [(gpu_lib / name, name) for name in GPU_ORT]
         ocr_entries += [(dll, dll.name) for dll in cuda_dlls]
-        write_zip_files(OCR_ZIP, ocr_entries)
-        append_text(OCR_ZIP, "README-CUDA-OCR.txt", OCR_README)
+        write_archive_files(
+            OCR_ZIP,
+            ocr_entries,
+            text_entries=[("README-CUDA-OCR.txt", OCR_README)],
+            fmt="zip",
+        )
 
         ocr_overlay = {name: build_diff.FileSource(path=gpu_lib / name) for name in GPU_ORT}
         for dll in cuda_dlls:
@@ -292,26 +335,47 @@ def main() -> int:
         full_entries += [(dll, f"{STAGE_NAME}-cuda-full/{dll.name}") for dll in cuda_dlls]
         full_entries += [(llama_cuda / name, f"{STAGE_NAME}-cuda-full/llama/{name}")
                          for name in VLM_CUDA]
-        write_zip_files(FULL_ZIP, full_entries)
-        append_text(FULL_ZIP, f"{STAGE_NAME}-cuda-full/README-CUDA-FULL.txt", FULL_README)
+
+        raw_full_bytes = sum(src.stat().st_size for src, _ in full_entries)
+        use_7z = (
+            args.full_format == "7z"
+            or (args.full_format == "auto" and raw_full_bytes > 1_900_000_000 and build_diff.find_7z() is not None)
+        )
+        full_archive = FULL_7Z if use_7z else FULL_ZIP
+        for stale in (FULL_ZIP, FULL_7Z):
+            if stale != full_archive and stale.exists():
+                stale.unlink()
+        write_archive_files(
+            full_archive,
+            full_entries,
+            text_entries=[(f"{STAGE_NAME}-cuda-full/README-CUDA-FULL.txt", FULL_README)],
+            fmt="7z" if use_7z else "zip",
+        )
+
+    # Hash modular archives in parallel once and reuse for update.json + SHA256SUMS.txt.
+    to_hash = [MAIN_ZIP, VLM_ZIP]
+    if not args.skip_cuda:
+        to_hash += [OCR_ZIP, full_archive]
+    with ThreadPoolExecutor(max_workers=min(4, len(to_hash))) as pool:
+        hash_map = dict(zip([p.name for p in to_hash], pool.map(sha256, to_hash)))
 
     # Modular package metadata for multi-variant full fallback updates.
     packages = {
         "win64": {
             "zip": MAIN_ZIP.name,
-            "sha256": sha256(MAIN_ZIP),
+            "sha256": hash_map[MAIN_ZIP.name],
             "size": MAIN_ZIP.stat().st_size,
         },
         "cuda-vlm": {
             "zip": VLM_ZIP.name,
-            "sha256": sha256(VLM_ZIP),
+            "sha256": hash_map[VLM_ZIP.name],
             "size": VLM_ZIP.stat().st_size,
         },
     }
     if not args.skip_cuda:
         packages["cuda-ocr"] = {
             "zip": OCR_ZIP.name,
-            "sha256": sha256(OCR_ZIP),
+            "sha256": hash_map[OCR_ZIP.name],
             "size": OCR_ZIP.stat().st_size,
         }
 
@@ -335,6 +399,7 @@ def main() -> int:
             args.prev_release_dir) or ""
         if prev_ver and prev_ver != VERSION:
             prev_trees = build_diff.load_variant_trees_from_release_dir(args.prev_release_dir)
+            delta_cache = {}
             for variant, pkg_ids in variant_pkg_order.items():
                 if variant not in prev_trees or variant not in curr_trees:
                     continue
@@ -344,10 +409,12 @@ def main() -> int:
                     prev_ver, VERSION, variant,
                     prev_trees[variant], curr_trees[variant],
                     diff_zip, full_size_limit=full_limit,
+                    delta_cache=delta_cache,
                 )
                 if diff_info:
                     variant_diffs[variant].append(diff_info)
                     diff_assets.append(diff_info["zip"])
+                    hash_map[diff_info["zip"]] = diff_info["sha256"]
                     print(f"[diff] {diff_info['zip']} ({diff_info['size']/1e6:.2f} MB vs "
                           f"{full_limit/1e6:.1f} MB full)")
         else:
@@ -374,15 +441,17 @@ def main() -> int:
         "packages": packages,
         "variants": variants,
     }
-    (RELEASE / "update.json").write_text(
+    update_path = RELEASE / "update.json"
+    update_path.write_text(
         json.dumps(update, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    hash_map["update.json"] = sha256(update_path)
 
     assets = [MAIN_ZIP.name, VLM_ZIP.name]
     if not args.skip_cuda:
-        assets += [OCR_ZIP.name, FULL_ZIP.name]
+        assets += [OCR_ZIP.name, full_archive.name]
     assets += diff_assets
     assets += ["update.json"]
-    sums = [f"{sha256(RELEASE / name)}  {name}" for name in assets]
+    sums = [f"{hash_map.get(name) or sha256(RELEASE / name)}  {name}" for name in assets]
     (RELEASE / "SHA256SUMS.txt").write_text("\n".join(sums) + "\n", encoding="utf-8")
 
     for name in assets:

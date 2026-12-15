@@ -51,7 +51,7 @@ if exist "third_party\llama\include\llama.h" if exist "third_party\llama\include
   set "LLAMA_LFLAGS=/DELAYLOAD:llama.dll /DELAYLOAD:mtmd.dll /LIBPATH:"third_party\llama\lib""
   set "LLAMA_LIBS=llama.lib mtmd.lib ggml.lib"
 )
-cl /nologo /std:c++17 /EHsc /MT /O2 /W4 /WX /D_CRT_SECURE_NO_WARNINGS /DNOMINMAX /utf-8 /DUNICODE /D_UNICODE %LLAMA_CFLAGS% ^
+cl /nologo /MP /std:c++17 /EHsc /MT /O2 /W4 /WX /D_CRT_SECURE_NO_WARNINGS /DNOMINMAX /utf-8 /DUNICODE /D_UNICODE %LLAMA_CFLAGS% ^
   /I"src" /I"third_party" ^
   /I"third_party\onnxruntime\include" ^
   /I"third_party\opencv5_install\include" ^

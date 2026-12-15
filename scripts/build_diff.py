@@ -26,11 +26,15 @@ Can be imported by scripts/package_release.py or invoked standalone:
 from __future__ import annotations
 
 import argparse
+from concurrent.futures import ThreadPoolExecutor
 import hashlib
 import json
 import os
+import shutil
 import struct
+import subprocess
 import sys
+import tempfile
 import zipfile
 import zlib
 from dataclasses import dataclass
@@ -411,6 +415,71 @@ def load_variant_trees_from_release_dir(release_dir: Path) -> Dict[str, Dict[str
     return trees
 
 
+def find_7z() -> Optional[str]:
+    """Locate 7-Zip CLI (7z.exe / 7z) if available for multi-threaded archiving."""
+    found = shutil.which("7z") or shutil.which("7za")
+    if found:
+        return found
+    for cand in (r"C:\Program Files\7-Zip\7z.exe", r"C:\Program Files (x86)\7-Zip\7z.exe"):
+        if os.path.isfile(cand):
+            return cand
+    return None
+
+
+def link_or_copy(src: Path, dst: Path) -> None:
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    if dst.exists():
+        dst.unlink()
+    try:
+        os.link(src, dst)
+    except OSError:
+        shutil.copy2(src, dst)
+
+
+def _write_diff_zip(out_zip: Path, manifest_text: str, payloads: List[Tuple[str, object]]) -> None:
+    out_zip.parent.mkdir(parents=True, exist_ok=True)
+    if out_zip.exists():
+        out_zip.unlink()
+
+    seven = find_7z()
+    if seven:
+        with tempfile.TemporaryDirectory(prefix="s2e_diff_", dir=out_zip.parent) as tmp:
+            tmp_dir = Path(tmp)
+            (tmp_dir / "diff-manifest.json").write_text(manifest_text, encoding="utf-8")
+            for arc, data in payloads:
+                dst = tmp_dir / arc.replace("\\", "/")
+                dst.parent.mkdir(parents=True, exist_ok=True)
+                if isinstance(data, FileSource):
+                    if data.path is not None:
+                        link_or_copy(data.path, dst)
+                    elif data.raw is not None:
+                        dst.write_bytes(data.raw)
+                    elif data.zip_ref is not None:
+                        zp, member = data.zip_ref
+                        with zipfile.ZipFile(zp, "r") as src_z:
+                            with src_z.open(member, "r") as src_f, open(dst, "wb") as dst_f:
+                                shutil.copyfileobj(src_f, dst_f, length=1 << 20)
+                else:
+                    dst.write_bytes(data)
+            res = subprocess.run(
+                [seven, "a", "-tzip", "-mm=Deflate", "-mx=5", "-mmt=on", "-mcu=on", "-y", "-bso0", "-bsp0", str(out_zip), "*"],
+                cwd=str(tmp_dir),
+                check=False,
+            )
+            if res.returncode == 0:
+                return
+            if out_zip.exists():
+                out_zip.unlink()
+
+    with zipfile.ZipFile(out_zip, "w", zipfile.ZIP_DEFLATED, compresslevel=6) as z:
+        z.writestr("diff-manifest.json", manifest_text)
+        for arc, data in payloads:
+            if isinstance(data, FileSource):
+                data.write_into_zip(z, arc)
+            else:
+                z.writestr(arc.replace("\\", "/"), data)
+
+
 def build_variant_diff(
     from_version: str,
     to_version: str,
@@ -420,6 +489,7 @@ def build_variant_diff(
     out_zip: Path,
     full_size_limit: Optional[int] = None,
     max_binary_diff_bytes: int = _MAX_BINARY_DIFF_BYTES,
+    delta_cache: Optional[Dict[Tuple[str, str], Tuple[bool, Optional[bytes]]]] = None,
 ) -> Optional[dict]:
     """Generate a verified differential update zip for one variant.
 
@@ -431,6 +501,30 @@ def build_variant_diff(
     payloads: List[Tuple[str, object]] = []
 
     all_paths = sorted(set(prev_files.keys()) | set(curr_files.keys()))
+
+    # Pre-hash current files (and previous files that actually need a SHA-256 check)
+    # in parallel; hashlib releases the GIL so multi-core runners finish much faster.
+    to_hash: List[FileSource] = []
+    seen_ids = set()
+    for rel in all_paths:
+        prev_src = prev_files.get(rel)
+        curr_src = curr_files.get(rel)
+        if curr_src is None:
+            continue
+        if curr_src._sha256 is None and id(curr_src) not in seen_ids:
+            seen_ids.add(id(curr_src))
+            to_hash.append(curr_src)
+        if prev_src is not None and prev_src._sha256 is None and id(prev_src) not in seen_ids:
+            # Skip decompressing & hashing huge previous zip members whose size already differs.
+            old_sz = prev_src.size()
+            new_sz = curr_src.size()
+            if old_sz == new_sz or max(old_sz, new_sz) <= max_binary_diff_bytes:
+                seen_ids.add(id(prev_src))
+                to_hash.append(prev_src)
+    if len(to_hash) > 1:
+        with ThreadPoolExecutor(max_workers=min(8, os.cpu_count() or 4)) as pool:
+            list(pool.map(lambda s: s.sha256(), to_hash))
+
     for rel in all_paths:
         prev_src = prev_files.get(rel)
         curr_src = curr_files.get(rel)
@@ -454,8 +548,21 @@ def build_variant_diff(
             payloads.append((arc, curr_src))
             continue
 
-        old_sha = prev_src.sha256()
         old_size = prev_src.size()
+        if old_size != new_size and max(old_size, new_size) > max_binary_diff_bytes:
+            # Changed large file (>64 MiB): never binary-diffed, so skip decompressing/hashing prev_src.
+            arc = f"files/{rel}"
+            entries.append({
+                "path": rel,
+                "op": "replace",
+                "file": arc,
+                "new_sha256": new_sha,
+                "new_size": new_size,
+            })
+            payloads.append((arc, curr_src))
+            continue
+
+        old_sha = prev_src.sha256()
         if old_sha == new_sha and old_size == new_size:
             continue  # unchanged
 
@@ -463,17 +570,23 @@ def build_variant_diff(
         use_patch = False
         delta_bytes: Optional[bytes] = None
         if _MIN_BINARY_DIFF_BYTES <= max(old_size, new_size) <= max_binary_diff_bytes and old_size > 0 and new_size > 0:
-            old_bytes = prev_src.read_bytes()
-            new_bytes = curr_src.read_bytes()
-            candidate = encode_binary_delta(old_bytes, new_bytes)
-            # Self-verify before accepting.
-            if apply_binary_delta(old_bytes, candidate) != new_bytes:
-                raise RuntimeError(f"S2ED self-verification failed for {rel}")
-            comp_delta = len(zlib.compress(candidate, 6))
-            comp_full = len(zlib.compress(new_bytes, 6))
-            if comp_delta < int(comp_full * 0.85):
-                use_patch = True
-                delta_bytes = candidate
+            cache_key = (old_sha, new_sha)
+            if delta_cache is not None and cache_key in delta_cache:
+                use_patch, delta_bytes = delta_cache[cache_key]
+            else:
+                old_bytes = prev_src.read_bytes()
+                new_bytes = curr_src.read_bytes()
+                candidate = encode_binary_delta(old_bytes, new_bytes)
+                # Self-verify before accepting.
+                if apply_binary_delta(old_bytes, candidate) != new_bytes:
+                    raise RuntimeError(f"S2ED self-verification failed for {rel}")
+                comp_delta = len(zlib.compress(candidate, 6))
+                comp_full = len(zlib.compress(new_bytes, 6))
+                if comp_delta < int(comp_full * 0.85):
+                    use_patch = True
+                    delta_bytes = candidate
+                if delta_cache is not None:
+                    delta_cache[cache_key] = (use_patch, delta_bytes)
 
         if use_patch and delta_bytes is not None:
             arc = f"patches/{rel}.s2ed"
@@ -509,21 +622,8 @@ def build_variant_diff(
         "entries": entries,
     }
 
-    out_zip.parent.mkdir(parents=True, exist_ok=True)
-    if out_zip.exists():
-        out_zip.unlink()
-
-    with zipfile.ZipFile(out_zip, "w", zipfile.ZIP_DEFLATED, compresslevel=6) as z:
-        z.writestr(
-            "diff-manifest.json",
-            json.dumps(manifest, ensure_ascii=False, indent=2) + "\n",
-        )
-        for arc, data in payloads:
-            if isinstance(data, FileSource):
-                data.write_into_zip(z, arc)
-            else:
-                z.writestr(arc.replace("\\", "/"), data)
-
+    manifest_text = json.dumps(manifest, ensure_ascii=False, indent=2) + "\n"
+    _write_diff_zip(out_zip, manifest_text, payloads)
     diff_size = out_zip.stat().st_size
     if full_size_limit is not None and diff_size >= int(full_size_limit * 0.90):
         out_zip.unlink()
