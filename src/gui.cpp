@@ -43,6 +43,7 @@
 #include <algorithm>
 #include <atomic>
 #include <cmath>
+#include <condition_variable>
 #include <cstdint>
 #include <cstdlib>
 #include <memory>
@@ -93,6 +94,7 @@ constexpr UINT WM_APP_UPDATE_PROGRESS = WM_APP + 8;
 constexpr UINT WM_APP_UPDATE_STAGE_DONE = WM_APP + 9;
 constexpr UINT WM_APP_PDF_PAGE_READY = WM_APP + 10;
 constexpr UINT WM_APP_WPS_DONE = WM_APP + 11;
+constexpr UINT WM_APP_CLEANUP_DONE = WM_APP + 12;
 
 // Global hotkey (Ctrl+Win+V), tray icon and its context menu. The hotkey id is
 // thread-local to this process; menu ids live well above the control ids (101-122).
@@ -1130,6 +1132,38 @@ struct AppState {
   cv::Mat previewRawBgr;
   ID2D1Bitmap* previewOrigWorkBmp = nullptr;
   ID2D1Bitmap* previewEditedBmp = nullptr;
+  uint64_t origWorkBmpKey = 0;
+
+  // Background cleanup worker (zero UI-thread stalls on cleanup open, slider drag, and edits)
+  struct CleanupAsyncJob {
+    uint64_t gen = 0;
+    cv::Mat rawBgr;
+    tr::ImageCleanupConfig cfg;
+    int maxTex = 16384;
+    bool detectOnly = false;
+    bool applyCrop = false;
+    bool resetViewAfter = false;
+  };
+  struct CleanupAsyncResult {
+    uint64_t gen = 0;
+    bool detectOnly = false;
+    bool resetViewAfter = false;
+    bool cacheOk = false;
+    bool ranAutoDetect = false;
+    tr::CleanupPrecompCache cacheSnapshot;
+    tr::SmartCleanupSuggestion smartHint;
+    cv::Mat cleanedBgr;
+    cv::Mat origWorkBgr;
+    uint64_t origWorkKey = 0;
+  };
+  std::mutex cleanupMtx;
+  std::condition_variable cleanupCv;
+  std::thread cleanupWorker;
+  bool cleanupWorkerStarted = false;
+  bool cleanupWorkerStop = false;
+  bool cleanupHasPending = false;
+  CleanupAsyncJob cleanupPendingJob;
+  uint64_t cleanupJobGen = 0;
   bool editingStroke = false;
   bool rightRestoringStroke = false;
   bool editingCrop = false;
@@ -1446,6 +1480,7 @@ struct AppState {
     release(dxgiDevice);
     release(d3dDevice);
     release(previewBmp);
+    release(previewOrigWorkBmp);
     release(previewEditedBmp);
     release(wic);
   }
@@ -1657,6 +1692,7 @@ void discardDeviceResources(const char* reason, HRESULT hr, bool fallbackToWarp)
   clearPdfPreviewCache();
   release(g->previewEditedBmp);
   release(g->previewOrigWorkBmp);
+  g->origWorkBmpKey = 0;
   if (g->previewBmp) {
     release(g->previewBmp);
     if (!g->imagePath.empty()) {
@@ -5159,6 +5195,129 @@ bool createD2DBitmapFromBgr(const cv::Mat& bgr, ID2D1Bitmap** outBmp) {
   return SUCCEEDED(hr);
 }
 
+void stopCleanupWorker() {
+  if (!g) return;
+  {
+    std::lock_guard<std::mutex> lk(g->cleanupMtx);
+    g->cleanupWorkerStop = true;
+    g->cleanupHasPending = false;
+    ++g->cleanupJobGen;
+  }
+  g->cleanupCv.notify_all();
+  if (g->cleanupWorker.joinable()) g->cleanupWorker.join();
+  g->cleanupWorkerStarted = false;
+}
+
+void cancelPendingCleanupJobs() {
+  if (!g) return;
+  std::lock_guard<std::mutex> lk(g->cleanupMtx);
+  ++g->cleanupJobGen;
+  g->cleanupHasPending = false;
+}
+
+void startCleanupWorkerIfNeeded() {
+  if (!g || g->cleanupWorkerStarted) return;
+  g->cleanupWorkerStarted = true;
+  g->cleanupWorkerStop = false;
+  HWND targetHwnd = g->hwnd;
+  g->cleanupWorker = std::thread([targetHwnd]() {
+    tr::CleanupPrecompCache workerCache;
+    const uchar* lastRawData = nullptr;
+    int lastRawW = 0, lastRawH = 0;
+    for (;;) {
+      AppState::CleanupAsyncJob job;
+      {
+        std::unique_lock<std::mutex> lk(g->cleanupMtx);
+        g->cleanupCv.wait(lk, [&]() { return g->cleanupWorkerStop || g->cleanupHasPending; });
+        if (g->cleanupWorkerStop) break;
+        job = std::move(g->cleanupPendingJob);
+        g->cleanupHasPending = false;
+      }
+      if (job.rawBgr.empty()) continue;
+      if (job.rawBgr.data != lastRawData || job.rawBgr.cols != lastRawW ||
+          job.rawBgr.rows != lastRawH) {
+        workerCache.clear();
+        lastRawData = job.rawBgr.data;
+        lastRawW = job.rawBgr.cols;
+        lastRawH = job.rawBgr.rows;
+      }
+      const int rotQ = ((job.cfg.rotateQuarter % 4) + 4) % 4;
+      const bool wasValid = workerCache.valid() && workerCache.rotateQuarter == rotQ;
+      const bool ok = tr::buildCleanupCache(job.rawBgr, job.cfg.rotateQuarter,
+                                            /*maxLongEdge=*/job.maxTex, &workerCache,
+                                            /*maxPixels=*/20000000);
+      auto* res = new AppState::CleanupAsyncResult();
+      res->gen = job.gen;
+      res->detectOnly = job.detectOnly;
+      res->resetViewAfter = job.resetViewAfter;
+      res->cacheOk = ok;
+      if (ok) {
+        if (!wasValid) {
+          res->smartHint = tr::autoDetectInterference(workerCache);
+          res->ranAutoDetect = true;
+        }
+        if (!job.detectOnly && job.cfg.isActive()) {
+          res->cleanedBgr = tr::applyImageCleanupFast(workerCache, job.cfg, job.applyCrop);
+          uint64_t hk = 14695981039346656037ULL;
+          auto mix = [&](uint64_t v) {
+            hk ^= v;
+            hk *= 1099511628211ULL;
+          };
+          mix((uint64_t)(uintptr_t)job.rawBgr.data);
+          mix((uint64_t)job.rawBgr.cols);
+          mix((uint64_t)job.rawBgr.rows);
+          mix((uint64_t)rotQ);
+          mix((uint64_t)(job.applyCrop ? 1 : 0));
+          if (job.applyCrop) {
+            mix((uint64_t)cvRound(job.cfg.cropX0 * 10000.0f));
+            mix((uint64_t)cvRound(job.cfg.cropY0 * 10000.0f));
+            mix((uint64_t)cvRound(job.cfg.cropX1 * 10000.0f));
+            mix((uint64_t)cvRound(job.cfg.cropY1 * 10000.0f));
+          }
+          res->origWorkKey = hk;
+          cv::Mat origRef = workerCache.workBgr;
+          if (job.applyCrop && !origRef.empty()) {
+            const int rw = origRef.cols, rh = origRef.rows;
+            const int x0 = std::clamp(cvRound(job.cfg.cropX0 * rw), 0, rw - 1);
+            const int y0 = std::clamp(cvRound(job.cfg.cropY0 * rh), 0, rh - 1);
+            const int x1 = std::clamp(cvRound(job.cfg.cropX1 * rw), x0 + 1, rw);
+            const int y1 = std::clamp(cvRound(job.cfg.cropY1 * rh), y0 + 1, rh);
+            origRef = origRef(cv::Rect(x0, y0, x1 - x0, y1 - y0));
+          }
+          res->origWorkBgr = origRef;
+        }
+        res->cacheSnapshot = workerCache;
+        res->cacheSnapshot.lab.release();  // keep lazy lab isolated per-thread
+      }
+      if (!targetHwnd || !PostMessageW(targetHwnd, WM_APP_CLEANUP_DONE, 0, (LPARAM)res)) {
+        delete res;
+      }
+    }
+  });
+}
+
+void requestAsyncPreviewCleanup(bool detectOnly, bool resetViewAfter = false) {
+  if (!g || g->previewRawBgr.empty()) return;
+  startCleanupWorkerIfNeeded();
+  int maxTex = 16384;
+  if (g->dc) {
+    maxTex = std::clamp<int>((int)g->dc->GetMaximumBitmapSize(), 4096, 16384);
+  }
+  {
+    std::lock_guard<std::mutex> lk(g->cleanupMtx);
+    ++g->cleanupJobGen;
+    g->cleanupPendingJob.gen = g->cleanupJobGen;
+    g->cleanupPendingJob.rawBgr = g->previewRawBgr;
+    g->cleanupPendingJob.cfg = g->imageCleanup;
+    g->cleanupPendingJob.maxTex = maxTex;
+    g->cleanupPendingJob.detectOnly = detectOnly;
+    g->cleanupPendingJob.applyCrop = previewCropApplied();
+    g->cleanupPendingJob.resetViewAfter = resetViewAfter;
+    g->cleanupHasPending = true;
+  }
+  g->cleanupCv.notify_one();
+}
+
 bool ensurePreviewCleanupCache() {
   if (g->previewRawBgr.empty()) return false;
   const bool wasValid =
@@ -5182,33 +5341,15 @@ bool ensurePreviewCleanupCache() {
   return ok;
 }
 
-void rebuildEditedPreviewBitmap() {
+void rebuildEditedPreviewBitmap(bool resetViewAfter = false) {
   if (!g->imageCleanup.isActive() || g->previewRawBgr.empty() || !g->dc) {
+    cancelPendingCleanupJobs();
     release(g->previewEditedBmp);
     release(g->previewOrigWorkBmp);
+    g->origWorkBmpKey = 0;
     return;
   }
-  if (!ensurePreviewCleanupCache()) return;
-  const bool applyCrop = previewCropApplied();
-  const cv::Mat cleaned =
-      tr::applyImageCleanupFast(g->previewCleanupCache, g->imageCleanup, applyCrop);
-  if (!cleaned.empty()) {
-    createD2DBitmapFromBgr(cleaned, &g->previewEditedBmp);
-  }
-  // Build matching uncleaned reference bitmap (same rotation & crop) for pixel-aligned split compare.
-  cv::Mat origRef = g->previewCleanupCache.workBgr;
-  if (applyCrop && !origRef.empty()) {
-    const int rw = origRef.cols, rh = origRef.rows;
-    const int x0 = std::clamp((int)std::lround(g->imageCleanup.cropX0 * rw), 0, rw - 1);
-    const int y0 = std::clamp((int)std::lround(g->imageCleanup.cropY0 * rh), 0, rh - 1);
-    const int x1 = std::clamp((int)std::lround(g->imageCleanup.cropX1 * rw), x0 + 1, rw);
-    const int y1 = std::clamp((int)std::lround(g->imageCleanup.cropY1 * rh), y0 + 1, rh);
-    origRef = origRef(cv::Rect(x0, y0, x1 - x0, y1 - y0));
-  }
-  if (!origRef.empty()) {
-    createD2DBitmapFromBgr(origRef, &g->previewOrigWorkBmp);
-  }
-  clampPreviewPan();
+  requestAsyncPreviewCleanup(/*detectOnly=*/false, resetViewAfter);
 }
 
 bool isEditBrushTool() {
@@ -5245,7 +5386,7 @@ void pushEditUndo() {
 
 void applySmartBannerToAll() {
   if (g->smartBannerKind == AppState::SmartBannerKind::None) return;
-  if (!ensurePreviewCleanupCache()) return;
+  if (g->previewRawBgr.empty()) return;
   pushEditUndo();
   if (g->smartBannerKind == AppState::SmartBannerKind::AutoDetected) {
     if (g->smartHint.foundRedStamp) g->imageCleanup.autoRedStamp = true;
@@ -5369,8 +5510,10 @@ void resetImageEdit(bool keepBarOpen) {
   g->editingCrop = false;
   g->cropDragMode = AppState::CropDragMode::None;
   g->editSliderDragging = false;
+  cancelPendingCleanupJobs();
   release(g->previewEditedBmp);
   release(g->previewOrigWorkBmp);
+  g->origWorkBmpKey = 0;
   if (!keepBarOpen) {
     g->editBarOpen = false;
     g->editTool = AppState::EditTool::Pan;
@@ -11673,7 +11816,7 @@ void onCommand(int id) {
           g->compareSplitDragging = false;
           g->previewHoverInImg = false;
         } else {
-          ensurePreviewCleanupCache();
+          requestAsyncPreviewCleanup(/*detectOnly=*/true);
           if (g->editTool == AppState::EditTool::Pan) {
             g->editTool = AppState::EditTool::SmartBrush;
           }
@@ -11747,7 +11890,7 @@ void onCommand(int id) {
       g->imageCleanup.cropY1 = 0.96f;
       g->editCompareHolding = false;
       g->previewCleanupCache.clear();
-      rebuildEditedPreviewBitmap();
+      rebuildEditedPreviewBitmap(/*resetViewAfter=*/true);
       syncControlStates();
       layoutUI();
       resetPreviewViewForCurrentImage();
@@ -11765,8 +11908,10 @@ void onCommand(int id) {
         g->compareSplitMode = false;
         g->smartBannerKind = AppState::SmartBannerKind::None;
         g->previewCleanupCache.clear();
+        cancelPendingCleanupJobs();
         release(g->previewEditedBmp);
         release(g->previewOrigWorkBmp);
+        g->origWorkBmpKey = 0;
         if (g->editTool == AppState::EditTool::Crop) g->editTool = AppState::EditTool::SmartBrush;
         syncControlStates();
         layoutUI();
@@ -14545,6 +14690,48 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
       return 0;
     }
 
+    case WM_APP_CLEANUP_DONE: {
+      std::unique_ptr<AppState::CleanupAsyncResult> res(
+          reinterpret_cast<AppState::CleanupAsyncResult*>(lParam));
+      if (!res) return 0;
+      uint64_t curGen = 0;
+      {
+        std::lock_guard<std::mutex> lk(g->cleanupMtx);
+        curGen = g->cleanupJobGen;
+      }
+      if (res->gen != curGen || g->previewRawBgr.empty()) return 0;
+      if (res->cacheOk) {
+        g->previewCleanupCache = res->cacheSnapshot;
+        if (res->ranAutoDetect) {
+          g->smartHint = res->smartHint;
+          if (!g->imageCleanup.isActive() && g->smartHint.any() &&
+              g->smartBannerKind == AppState::SmartBannerKind::None) {
+            g->smartBannerKind = AppState::SmartBannerKind::AutoDetected;
+            g->smartBannerText = L"检测到" + g->smartHint.summaryZh;
+          }
+        }
+        if (!res->detectOnly && g->dc) {
+          if (!res->cleanedBgr.empty()) {
+            createD2DBitmapFromBgr(res->cleanedBgr, &g->previewEditedBmp);
+          }
+          if (!res->origWorkBgr.empty() &&
+              (res->origWorkKey != g->origWorkBmpKey || !g->previewOrigWorkBmp)) {
+            createD2DBitmapFromBgr(res->origWorkBgr, &g->previewOrigWorkBmp);
+            g->origWorkBmpKey = res->origWorkKey;
+          }
+          if (res->resetViewAfter) {
+            resetPreviewViewForCurrentImage();
+          } else {
+            clampPreviewPan();
+          }
+        }
+        syncControlStates();
+        layoutUI();
+        InvalidateRect(hwnd, nullptr, FALSE);
+      }
+      return 0;
+    }
+
     case WM_APP_PROGRESS: {
       std::unique_ptr<ProgressUpdate> upd(reinterpret_cast<ProgressUpdate*>(lParam));
       if (!upd || !g->busy || g->cancel.load()) return 0;
@@ -14846,6 +15033,7 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
     }
 
     case WM_DESTROY:
+      stopCleanupWorker();
       if (captureWindowPlacement()) saveHotkeySettings();
       if (g->taskbarList) {
         g->taskbarList->Release();

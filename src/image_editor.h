@@ -190,7 +190,7 @@ struct CleanupPrecompCache {
   cv::Mat workBgr;
   cv::Mat bg;
   cv::Mat gray;
-  cv::Mat lab;
+  mutable cv::Mat lab;
   cv::Mat guard;
   cv::Mat redBorderGuard;  // straight horizontal/vertical red lines (e.g. VAT invoice frames)
   mutable bool periodicWmTried = false;
@@ -207,9 +207,19 @@ struct CleanupPrecompCache {
   mutable ColorSample stampBlueSample;
   mutable cv::Mat autoRedStampMask;
   mutable cv::Mat autoBlueStampMask;
+  mutable bool baseCleanedValid = false;
+  mutable uint64_t baseCleanedKeyHash = 0;
+  mutable cv::Mat baseCleanedBgr;
+
+  const cv::Mat& ensureLab() const {
+    if (lab.empty() && !workBgr.empty()) {
+      cv::cvtColor(workBgr, lab, cv::COLOR_BGR2Lab);
+    }
+    return lab;
+  }
 
   bool valid() const {
-    return !workBgr.empty() && !bg.empty() && !gray.empty() && !lab.empty() && !guard.empty();
+    return !workBgr.empty() && !bg.empty() && !gray.empty() && !guard.empty();
   }
   void clear() {
     rotateQuarter = -1;
@@ -233,6 +243,9 @@ struct CleanupPrecompCache {
     stampFoundBlue = false;
     autoRedStampMask.release();
     autoBlueStampMask.release();
+    baseCleanedValid = false;
+    baseCleanedKeyHash = 0;
+    baseCleanedBgr.release();
   }
 };
 
@@ -246,6 +259,9 @@ struct SmartCleanupSuggestion {
 };
 
 namespace editor_detail {
+
+inline int fastRound(double v) { return (v >= 0.0) ? (int)(v + 0.5) : (int)(v - 0.5); }
+inline int fastRound(float v) { return (v >= 0.0f) ? (int)(v + 0.5f) : (int)(v - 0.5f); }
 
 inline cv::Mat applyQuarterRotation(const cv::Mat& src, int quarter) {
   const int q = ((quarter % 4) + 4) % 4;
@@ -322,20 +338,23 @@ inline cv::Mat buildTextAndGridGuard(const cv::Mat& bgr, const cv::Mat& gray) {
   const int h = bgr.rows, w = bgr.cols;
   cv::Mat guard = cv::Mat::zeros(h, w, CV_8U);
 
-  for (int y = 0; y < h; ++y) {
-    const uchar* p = bgr.ptr<uchar>(y);
-    const uchar* gRow = gray.ptr<uchar>(y);
-    uchar* dst = guard.ptr<uchar>(y);
-    for (int x = 0; x < w; ++x) {
-      const int b = p[3 * x];
-      const int g = p[3 * x + 1];
-      const int r = p[3 * x + 2];
-      const int spread = std::max({r, g, b}) - std::min({r, g, b});
-      if (gRow[x] < 95 && spread < 48) {
-        dst[x] = 255;
+  cv::parallel_for_(cv::Range(0, h), [&](const cv::Range& range) {
+    for (int y = range.start; y < range.end; ++y) {
+      const uchar* p = bgr.ptr<uchar>(y);
+      const uchar* gRow = gray.ptr<uchar>(y);
+      uchar* dst = guard.ptr<uchar>(y);
+      for (int x = 0; x < w; ++x) {
+        if (gRow[x] >= 95) continue;
+        const int b = p[3 * x];
+        const int g = p[3 * x + 1];
+        const int r = p[3 * x + 2];
+        const int spread = std::max({r, g, b}) - std::min({r, g, b});
+        if (spread < 48) {
+          dst[x] = 255;
+        }
       }
     }
-  }
+  });
 
   // Subtract thick blobs (>= 7x7) first so large gray watermarks are never mistaken for rules.
   cv::Mat invGray = 255 - gray;
@@ -382,20 +401,27 @@ inline cv::Mat buildTextAndGridGuard(const cv::Mat& bgr, const cv::Mat& gray) {
 inline cv::Mat buildRedBorderGuard(const cv::Mat& bgr) {
   const int h = bgr.rows, w = bgr.cols;
   cv::Mat redMask = cv::Mat::zeros(h, w, CV_8U);
-  int count = 0;
-  for (int y = 0; y < h; ++y) {
-    const uchar* p = bgr.ptr<uchar>(y);
-    uchar* dst = redMask.ptr<uchar>(y);
-    for (int x = 0; x < w; ++x) {
-      const int b = p[3 * x];
-      const int g = p[3 * x + 1];
-      const int r = p[3 * x + 2];
-      if (r >= 110 && (r - std::max(g, b)) >= 28) {
-        dst[x] = 255;
-        ++count;
+  std::vector<int> rowCounts((size_t)h, 0);
+  cv::parallel_for_(cv::Range(0, h), [&](const cv::Range& range) {
+    for (int y = range.start; y < range.end; ++y) {
+      const uchar* p = bgr.ptr<uchar>(y);
+      uchar* dst = redMask.ptr<uchar>(y);
+      int rc = 0;
+      for (int x = 0; x < w; ++x) {
+        const int r = p[3 * x + 2];
+        if (r < 110) continue;
+        const int b = p[3 * x];
+        const int g = p[3 * x + 1];
+        if ((r - std::max(g, b)) >= 28) {
+          dst[x] = 255;
+          ++rc;
+        }
       }
+      rowCounts[(size_t)y] = rc;
     }
-  }
+  });
+  int count = 0;
+  for (int rc : rowCounts) count += rc;
   if (count < 100) return cv::Mat();
   const int hk = std::clamp(w / 10, 36, 160);
   const int vk = std::clamp(h / 8, 36, 160);
@@ -459,17 +485,19 @@ inline bool isDarkBackgroundTable(const cv::Mat& gray) {
 inline double estimateBodyGlyphHeight(const cv::Mat& bgr, const cv::Mat& gray) {
   const int h = bgr.rows, w = bgr.cols;
   cv::Mat dark = cv::Mat::zeros(h, w, CV_8U);
-  for (int y = 0; y < h; ++y) {
-    const uchar* p = bgr.ptr<uchar>(y);
-    const uchar* gp = gray.ptr<uchar>(y);
-    uchar* dp = dark.ptr<uchar>(y);
-    for (int x = 0; x < w; ++x) {
-      if (gp[x] < 105) {
-        const int b = p[3 * x], g = p[3 * x + 1], r = p[3 * x + 2];
-        if (std::max({b, g, r}) - std::min({b, g, r}) < 52) dp[x] = 255;
+  cv::parallel_for_(cv::Range(0, h), [&](const cv::Range& range) {
+    for (int y = range.start; y < range.end; ++y) {
+      const uchar* p = bgr.ptr<uchar>(y);
+      const uchar* gp = gray.ptr<uchar>(y);
+      uchar* dp = dark.ptr<uchar>(y);
+      for (int x = 0; x < w; ++x) {
+        if (gp[x] < 105) {
+          const int b = p[3 * x], g = p[3 * x + 1], r = p[3 * x + 2];
+          if (std::max({b, g, r}) - std::min({b, g, r}) < 52) dp[x] = 255;
+        }
       }
     }
-  }
+  });
   cv::Mat labels, stats, centroids;
   const int n = cv::connectedComponentsWithStats(dark, labels, stats, centroids, 8, CV_32S);
   std::vector<int> heights;
@@ -494,110 +522,115 @@ inline cv::Mat interpolateMaskedRowBg(const cv::Mat& srcBgr, const cv::Mat& gray
                                       int maxBridgeSpan = 0) {
   const int w = srcBgr.cols;
   cv::Mat out(bounds.height, bounds.width, CV_8UC3);
-  std::vector<uint8_t> blocked((size_t)w, 0);
-  std::vector<uint8_t> blockedDil((size_t)w, 0);
+  const int xEnd = bounds.x + bounds.width;
 
-  for (int ry = 0; ry < bounds.height; ++ry) {
-    const int y = bounds.y + ry;
-    const uchar* sp = srcBgr.ptr<uchar>(y);
-    const uchar* gp = gray.ptr<uchar>(y);
-    const uchar* mp = excludeMask.ptr<uchar>(y);
-    for (int x = 0; x < w; ++x) {
-      blocked[(size_t)x] = (mp[x] != 0 || gp[x] < 135) ? 1 : 0;
-    }
-    for (int x = 0; x < w; ++x) {
-      const uint8_t b0 = (x > 0) ? blocked[(size_t)(x - 1)] : blocked[(size_t)x];
-      const uint8_t b1 = blocked[(size_t)x];
-      const uint8_t b2 = (x + 1 < w) ? blocked[(size_t)(x + 1)] : blocked[(size_t)x];
-      blockedDil[(size_t)x] = (b0 | b1 | b2);
-    }
-
-    uchar* dst = out.ptr<uchar>(ry);
-    int x = bounds.x;
-    const int xEnd = bounds.x + bounds.width;
-    while (x < xEnd) {
-      if (!blockedDil[(size_t)x]) {
-        const int rx = x - bounds.x;
-        dst[3 * rx] = sp[3 * x];
-        dst[3 * rx + 1] = sp[3 * x + 1];
-        dst[3 * rx + 2] = sp[3 * x + 2];
-        ++x;
-        continue;
+  cv::parallel_for_(cv::Range(0, bounds.height), [&](const cv::Range& range) {
+    std::vector<uint8_t> blocked((size_t)w, 0);
+    std::vector<uint8_t> blockedDil((size_t)w, 0);
+    for (int ry = range.start; ry < range.end; ++ry) {
+      const int y = bounds.y + ry;
+      const uchar* sp = srcBgr.ptr<uchar>(y);
+      const uchar* gp = gray.ptr<uchar>(y);
+      const uchar* mp = excludeMask.ptr<uchar>(y);
+      for (int x = 0; x < w; ++x) {
+        blocked[(size_t)x] = (mp[x] != 0 || gp[x] < 135) ? 1 : 0;
       }
-      int spanL = x;
-      while (spanL > 0 && blockedDil[(size_t)(spanL - 1)]) --spanL;
-      int spanR = x;
-      while (spanR + 1 < w && blockedDil[(size_t)(spanR + 1)]) ++spanR;
-      if (maxBridgeSpan > 0 && (spanR - spanL + 1) > maxBridgeSpan) {
-        const int skipEnd = std::min(xEnd, spanR + 1);
-        for (int fx = x; fx < skipEnd; ++fx) {
+      for (int x = 0; x < w; ++x) {
+        const uint8_t b0 = (x > 0) ? blocked[(size_t)(x - 1)] : blocked[(size_t)x];
+        const uint8_t b1 = blocked[(size_t)x];
+        const uint8_t b2 = (x + 1 < w) ? blocked[(size_t)(x + 1)] : blocked[(size_t)x];
+        blockedDil[(size_t)x] = (b0 | b1 | b2);
+      }
+
+      uchar* dst = out.ptr<uchar>(ry);
+      int x = bounds.x;
+      while (x < xEnd) {
+        if (!blockedDil[(size_t)x]) {
+          const int rx = x - bounds.x;
+          dst[3 * rx] = sp[3 * x];
+          dst[3 * rx + 1] = sp[3 * x + 1];
+          dst[3 * rx + 2] = sp[3 * x + 2];
+          ++x;
+          continue;
+        }
+        int spanL = x;
+        while (spanL > 0 && blockedDil[(size_t)(spanL - 1)]) --spanL;
+        int spanR = x;
+        while (spanR + 1 < w && blockedDil[(size_t)(spanR + 1)]) ++spanR;
+        if (maxBridgeSpan > 0 && (spanR - spanL + 1) > maxBridgeSpan) {
+          const int skipEnd = std::min(xEnd, spanR + 1);
+          for (int fx = x; fx < skipEnd; ++fx) {
+            const int rx = fx - bounds.x;
+            dst[3 * rx] = sp[3 * fx]; dst[3 * rx + 1] = sp[3 * fx + 1]; dst[3 * rx + 2] = sp[3 * fx + 2];
+          }
+          x = skipEnd;
+          continue;
+        }
+
+        float colL[3] = {0.0f, 0.0f, 0.0f};
+        int cntL = 0;
+        for (int lx = spanL - 1; lx >= 0 && cntL < 10; --lx) {
+          if (!blockedDil[(size_t)lx]) {
+            colL[0] += (float)sp[3 * lx];
+            colL[1] += (float)sp[3 * lx + 1];
+            colL[2] += (float)sp[3 * lx + 2];
+            ++cntL;
+          }
+        }
+        float colR[3] = {0.0f, 0.0f, 0.0f};
+        int cntR = 0;
+        for (int rx2 = spanR + 1; rx2 < w && cntR < 10; ++rx2) {
+          if (!blockedDil[(size_t)rx2]) {
+            colR[0] += (float)sp[3 * rx2];
+            colR[1] += (float)sp[3 * rx2 + 1];
+            colR[2] += (float)sp[3 * rx2 + 2];
+            ++cntR;
+          }
+        }
+
+        if (cntL > 0) {
+          const float invL = 1.0f / (float)cntL;
+          colL[0] *= invL;
+          colL[1] *= invL;
+          colL[2] *= invL;
+        }
+        if (cntR > 0) {
+          const float invR = 1.0f / (float)cntR;
+          colR[0] *= invR;
+          colR[1] *= invR;
+          colR[2] *= invR;
+        }
+        if (cntL == 0 && cntR > 0) {
+          colL[0] = colR[0];
+          colL[1] = colR[1];
+          colL[2] = colR[2];
+          cntL = cntR;
+        } else if (cntR == 0 && cntL > 0) {
+          colR[0] = colL[0];
+          colR[1] = colL[1];
+          colR[2] = colL[2];
+          cntR = cntL;
+        } else if (cntL == 0 && cntR == 0) {
+          colL[0] = colR[0] = 250.0f;
+          colL[1] = colR[1] = 250.0f;
+          colL[2] = colR[2] = 250.0f;
+        }
+
+        const float invDenom = 1.0f / (float)std::max(1, spanR - spanL + 2);
+        const int fillEnd = std::min(xEnd, spanR + 1);
+        for (int fx = x; fx < fillEnd; ++fx) {
+          const float t = (float)(fx - spanL + 1) * invDenom;
+          const float oneMinusT = 1.0f - t;
           const int rx = fx - bounds.x;
-          dst[3 * rx] = sp[3 * fx]; dst[3 * rx + 1] = sp[3 * fx + 1]; dst[3 * rx + 2] = sp[3 * fx + 2];
+          for (int c = 0; c < 3; ++c) {
+            const float v = colL[c] * oneMinusT + colR[c] * t;
+            dst[3 * rx + c] = (uchar)std::clamp(editor_detail::fastRound(v), 0, 255);
+          }
         }
-        x = skipEnd;
-        continue;
+        x = fillEnd;
       }
-
-      float colL[3] = {0.0f, 0.0f, 0.0f};
-      int cntL = 0;
-      for (int lx = spanL - 1; lx >= 0 && cntL < 10; --lx) {
-        if (!blockedDil[(size_t)lx]) {
-          colL[0] += (float)sp[3 * lx];
-          colL[1] += (float)sp[3 * lx + 1];
-          colL[2] += (float)sp[3 * lx + 2];
-          ++cntL;
-        }
-      }
-      float colR[3] = {0.0f, 0.0f, 0.0f};
-      int cntR = 0;
-      for (int rx2 = spanR + 1; rx2 < w && cntR < 10; ++rx2) {
-        if (!blockedDil[(size_t)rx2]) {
-          colR[0] += (float)sp[3 * rx2];
-          colR[1] += (float)sp[3 * rx2 + 1];
-          colR[2] += (float)sp[3 * rx2 + 2];
-          ++cntR;
-        }
-      }
-
-      if (cntL > 0) {
-        colL[0] /= (float)cntL;
-        colL[1] /= (float)cntL;
-        colL[2] /= (float)cntL;
-      }
-      if (cntR > 0) {
-        colR[0] /= (float)cntR;
-        colR[1] /= (float)cntR;
-        colR[2] /= (float)cntR;
-      }
-      if (cntL == 0 && cntR > 0) {
-        colL[0] = colR[0];
-        colL[1] = colR[1];
-        colL[2] = colR[2];
-        cntL = cntR;
-      } else if (cntR == 0 && cntL > 0) {
-        colR[0] = colL[0];
-        colR[1] = colL[1];
-        colR[2] = colL[2];
-        cntR = cntL;
-      } else if (cntL == 0 && cntR == 0) {
-        colL[0] = colR[0] = 250.0f;
-        colL[1] = colR[1] = 250.0f;
-        colL[2] = colR[2] = 250.0f;
-      }
-
-      const float denom = (float)std::max(1, spanR - spanL + 2);
-      const int fillEnd = std::min(xEnd, spanR + 1);
-      for (int fx = x; fx < fillEnd; ++fx) {
-        const float t = (float)(fx - spanL + 1) / denom;
-        const int rx = fx - bounds.x;
-        for (int c = 0; c < 3; ++c) {
-          const float v = colL[c] * (1.0f - t) + colR[c] * t;
-          dst[3 * rx + c] = (uchar)std::clamp((int)std::lround(v), 0, 255);
-        }
-      }
-      x = fillEnd;
     }
-  }
+  });
   return out;
 }
 
@@ -751,33 +784,36 @@ inline void cleanChromaStampChannelRecovery(cv::Mat& img, const cv::Mat& /*bg*/,
   cv::max(softSub, mask(bounds), softSub);
 
   const float invOneMinusG = 1.0f / std::max(0.18f, 1.0f - gamma);
-  for (int ry = 0; ry < bounds.height; ++ry) {
-    uchar* p = img.ptr<uchar>(bounds.y + ry) + bounds.x * 3;
-    const uchar* bp = cleanBg.ptr<uchar>(ry);
-    const uchar* mp = softSub.ptr<uchar>(ry);
-    for (int rx = 0; rx < bounds.width; ++rx) {
-      const int m = mp[rx];
-      if (m == 0) continue;
-      const float rDom = (float)p[3 * rx + dom] / std::max(1.0f, (float)bp[3 * rx + dom]);
-      const float rO1 = (float)p[3 * rx + o1] / std::max(1.0f, (float)bp[3 * rx + o1]);
-      const float rO2 = (float)p[3 * rx + o2] / std::max(1.0f, (float)bp[3 * rx + o2]);
-      const float rMin = std::min(rO1, rO2);
-      if (rDom <= rMin + 0.012f) continue;
+  cv::parallel_for_(cv::Range(0, bounds.height), [&](const cv::Range& range) {
+    for (int ry = range.start; ry < range.end; ++ry) {
+      uchar* p = img.ptr<uchar>(bounds.y + ry) + bounds.x * 3;
+      const uchar* bp = cleanBg.ptr<uchar>(ry);
+      const uchar* mp = softSub.ptr<uchar>(ry);
+      for (int rx = 0; rx < bounds.width; ++rx) {
+        const int m = mp[rx];
+        if (m == 0) continue;
+        const float rDom = (float)p[3 * rx + dom] / std::max(1.0f, (float)bp[3 * rx + dom]);
+        const float rO1 = (float)p[3 * rx + o1] / std::max(1.0f, (float)bp[3 * rx + o1]);
+        const float rO2 = (float)p[3 * rx + o2] / std::max(1.0f, (float)bp[3 * rx + o2]);
+        const float rMin = std::min(rO1, rO2);
+        if (rDom <= rMin + 0.012f) continue;
 
-      float s = (rDom - gamma * rMin) * invOneMinusG;
-      if (s >= 0.94f && rMin >= 0.10f) {
-        s = std::min(1.0f, s + (s - 0.94f) * 1.1f);
-      }
-      s = std::clamp(s, 0.0f, 1.0f);
-      const float alpha = (float)m * (1.0f / 255.0f);
-      for (int c = 0; c < 3; ++c) {
-        const float orig = (float)p[3 * rx + c];
-        const float target = std::clamp(s * (float)bp[3 * rx + c], 0.0f, 255.0f);
-        p[3 * rx + c] =
-            (uchar)std::clamp((int)std::lround(orig * (1.0f - alpha) + target * alpha), 0, 255);
+        float s = (rDom - gamma * rMin) * invOneMinusG;
+        if (s >= 0.94f && rMin >= 0.10f) {
+          s = std::min(1.0f, s + (s - 0.94f) * 1.1f);
+        }
+        s = std::clamp(s, 0.0f, 1.0f);
+        const float alpha = (float)m * (1.0f / 255.0f);
+        const float oneMinusA = 1.0f - alpha;
+        for (int c = 0; c < 3; ++c) {
+          const float orig = (float)p[3 * rx + c];
+          const float target = std::clamp(s * (float)bp[3 * rx + c], 0.0f, 255.0f);
+          p[3 * rx + c] =
+              (uchar)std::clamp(editor_detail::fastRound(orig * oneMinusA + target * alpha), 0, 255);
+        }
       }
     }
-  }
+  });
 }
 
 inline void cleanNeutralWatermarkBlend(cv::Mat& img, const cv::Mat& /*bg*/, const cv::Mat& mask,
@@ -795,22 +831,25 @@ inline void cleanNeutralWatermarkBlend(cv::Mat& img, const cv::Mat& /*bg*/, cons
   cv::Mat softSub;
   cv::GaussianBlur(effective(bounds), softSub, cv::Size(3, 3), 0);
   cv::max(softSub, effective(bounds), softSub);
-  for (int ry = 0; ry < bounds.height; ++ry) {
-    uchar* p = img.ptr<uchar>(bounds.y + ry) + bounds.x * 3;
-    const uchar* bgp = cleanBg.ptr<uchar>(ry);
-    const uchar* mp = softSub.ptr<uchar>(ry);
-    for (int rx = 0; rx < bounds.width; ++rx) {
-      const int m = mp[rx];
-      if (m == 0) continue;
-      const float alpha = (float)m * (1.0f / 255.0f);
-      for (int c = 0; c < 3; ++c) {
-        const float orig = (float)p[3 * rx + c];
-        const float target = (float)bgp[3 * rx + c];
-        p[3 * rx + c] =
-            (uchar)std::clamp((int)std::lround(orig * (1.0f - alpha) + target * alpha), 0, 255);
+  cv::parallel_for_(cv::Range(0, bounds.height), [&](const cv::Range& range) {
+    for (int ry = range.start; ry < range.end; ++ry) {
+      uchar* p = img.ptr<uchar>(bounds.y + ry) + bounds.x * 3;
+      const uchar* bgp = cleanBg.ptr<uchar>(ry);
+      const uchar* mp = softSub.ptr<uchar>(ry);
+      for (int rx = 0; rx < bounds.width; ++rx) {
+        const int m = mp[rx];
+        if (m == 0) continue;
+        const float alpha = (float)m * (1.0f / 255.0f);
+        const float oneMinusA = 1.0f - alpha;
+        for (int c = 0; c < 3; ++c) {
+          const float orig = (float)p[3 * rx + c];
+          const float target = (float)bgp[3 * rx + c];
+          p[3 * rx + c] =
+              (uchar)std::clamp(editor_detail::fastRound(orig * oneMinusA + target * alpha), 0, 255);
+        }
       }
     }
-  }
+  });
 }
 
 // Structural multi-row official seal detector (red & blue/purple chops/stamps, including faded
@@ -818,47 +857,82 @@ inline void cleanNeutralWatermarkBlend(cv::Mat& img, const cv::Mat& /*bg*/, cons
 // numbers, dark navy table headers, status pills, VAT invoice borders, and scan noise.
 inline void detectChromaStamps(const cv::Mat& bgr, const cv::Mat& redBorderGuard,
                                cv::Mat* outRedMask, cv::Mat* outBlueMask,
-                               ColorSample* outBlueSample) {
+                               ColorSample* outBlueSample, const cv::Mat& grayIn = cv::Mat()) {
   if (outRedMask) outRedMask->release();
   if (outBlueMask) outBlueMask->release();
   const int h = bgr.rows, w = bgr.cols;
   if (h < 80 || w < 80) return;
 
-  cv::Mat gray;
-  cv::cvtColor(bgr, gray, cv::COLOR_BGR2GRAY);
+  cv::Mat gray = (!grayIn.empty() && grayIn.size() == bgr.size()) ? grayIn : cv::Mat();
+  if (gray.empty()) cv::cvtColor(bgr, gray, cv::COLOR_BGR2GRAY);
   if (isDarkBackgroundTable(gray)) return;
+
+  const double scaleLin = std::min(1.0, (double)std::min(h, w) / 720.0);
+  const double scaleArea = scaleLin * scaleLin;
+  const int minRawPx = std::max(85, editor_detail::fastRound(260.0 * scaleArea));
+
+  // Fast parallel pre-scan: on stamp-free images, skip neutralGlyph + dilate + full-image
+  // connectedComponentsWithStats (estimateBodyGlyphHeight) completely.
+  const bool useRbPre = (!redBorderGuard.empty() && redBorderGuard.size() == bgr.size());
+  std::vector<int> rowRedPre((size_t)h, 0), rowBluePre((size_t)h, 0);
+  cv::parallel_for_(cv::Range(0, h), [&](const cv::Range& range) {
+    for (int y = range.start; y < range.end; ++y) {
+      const uchar* p = bgr.ptr<uchar>(y);
+      const uchar* rb = useRbPre ? redBorderGuard.ptr<uchar>(y) : nullptr;
+      int rc = 0, bc = 0;
+      for (int x = 0; x < w; ++x) {
+        const int b = p[3 * x], g = p[3 * x + 1], r = p[3 * x + 2];
+        if (r >= 148 && (!rb || rb[x] == 0)) {
+          const int minO = std::min(b, g), maxO = std::max(b, g);
+          if ((r - minO) >= 25 && (r - maxO) >= 14 && minO <= 210 && maxO <= 232) ++rc;
+        }
+        if (b >= 148) {
+          const int minO = std::min(g, r), maxO = std::max(g, r);
+          if ((b - minO) >= 48 && (b - maxO) >= 18 && minO <= 188 && maxO <= 228) ++bc;
+        }
+      }
+      rowRedPre[(size_t)y] = rc;
+      rowBluePre[(size_t)y] = bc;
+    }
+  });
+  int redPreTot = 0, bluePreTot = 0;
+  for (int y = 0; y < h; ++y) {
+    redPreTot += rowRedPre[(size_t)y];
+    bluePreTot += rowBluePre[(size_t)y];
+  }
+  if (redPreTot < minRawPx && bluePreTot < minRawPx) return;
 
   // Build horizontal ClearType subpixel fringe guard around neutral dark character strokes:
   // LCD subpixel AA produces 1-2px orange/sky-blue fringes hugging every dark glyph edge.
   cv::Mat neutralGlyph = cv::Mat::zeros(h, w, CV_8U);
-  for (int y = 0; y < h; ++y) {
-    const uchar* p = bgr.ptr<uchar>(y);
-    const uchar* gp = gray.ptr<uchar>(y);
-    uchar* np = neutralGlyph.ptr<uchar>(y);
-    for (int x = 0; x < w; ++x) {
-      if (gp[x] < 136) {
-        const int b = p[3 * x], g = p[3 * x + 1], r = p[3 * x + 2];
-        if (std::max({b, g, r}) - std::min({b, g, r}) < 44) np[x] = 255;
+  cv::parallel_for_(cv::Range(0, h), [&](const cv::Range& range) {
+    for (int y = range.start; y < range.end; ++y) {
+      const uchar* p = bgr.ptr<uchar>(y);
+      const uchar* gp = gray.ptr<uchar>(y);
+      uchar* np = neutralGlyph.ptr<uchar>(y);
+      for (int x = 0; x < w; ++x) {
+        if (gp[x] < 136) {
+          const int b = p[3 * x], g = p[3 * x + 1], r = p[3 * x + 2];
+          if (std::max({b, g, r}) - std::min({b, g, r}) < 44) np[x] = 255;
+        }
       }
     }
-  }
+  });
   cv::Mat glyphFringeGuard;
   cv::dilate(neutralGlyph, glyphFringeGuard,
              cv::getStructuringElement(cv::MORPH_RECT, cv::Size(5, 3)));
 
   const double medGlyph = estimateBodyGlyphHeight(bgr, gray);
-  const double scaleLin = std::min(1.0, (double)std::min(h, w) / 720.0);
-  const double scaleArea = scaleLin * scaleLin;
   const int minExtW =
-      std::max((int)std::lround(56.0 * scaleLin), (int)std::lround(2.5 * medGlyph));
+      std::max(editor_detail::fastRound(56.0 * scaleLin), editor_detail::fastRound(2.5 * medGlyph));
   const int minExtH =
-      std::max((int)std::lround(52.0 * scaleLin), (int)std::lround(2.5 * medGlyph));
+      std::max(editor_detail::fastRound(52.0 * scaleLin), editor_detail::fastRound(2.5 * medGlyph));
   const int minFadedExt =
-      std::max((int)std::lround(72.0 * scaleLin), (int)std::lround(3.2 * medGlyph));
-  const int minRawPx = std::max(85, (int)std::lround(260.0 * scaleArea));
-  const int closeK = std::clamp((int)std::lround(medGlyph * 1.55) | 1, 17, 29);
+      std::max(editor_detail::fastRound(72.0 * scaleLin), editor_detail::fastRound(3.2 * medGlyph));
+  const int closeK = std::clamp(editor_detail::fastRound(medGlyph * 1.55) | 1, 17, 29);
 
   auto detectForDom = [&](int domCh, cv::Mat* outAccMask, ColorSample* outSample) {
+    if ((domCh == 2 && redPreTot < minRawPx) || (domCh == 0 && bluePreTot < minRawPx)) return;
     const int o1 = (domCh + 1) % 3;
     const int o2 = (domCh + 2) % 3;
     cv::Mat rawAll = cv::Mat::zeros(h, w, CV_8U);
@@ -870,29 +944,35 @@ inline void detectChromaStamps(const cv::Mat& bgr, const cv::Mat& redBorderGuard
     const int minMaxODiff = (domCh == 2) ? 14 : 18;
     const int maxMinO = (domCh == 2) ? 210 : 188;
     const int maxMaxO = (domCh == 2) ? 232 : 228;
-    for (int y = 0; y < h; ++y) {
-      const uchar* p = bgr.ptr<uchar>(y);
-      const uchar* rb = useRb ? redBorderGuard.ptr<uchar>(y) : nullptr;
-      const uchar* gf = glyphFringeGuard.ptr<uchar>(y);
-      uchar* dstAll = rawAll.ptr<uchar>(y);
-      uchar* dst = raw.ptr<uchar>(y);
-      for (int x = 0; x < w; ++x) {
-        if (rb && rb[x] != 0) continue;
-        const int dv = p[3 * x + domCh];
-        const int v1 = p[3 * x + o1];
-        const int v2 = p[3 * x + o2];
-        const int minO = std::min(v1, v2);
-        const int maxO = std::max(v1, v2);
-        if (dv >= 148 && (dv - minO) >= minDomDiff && (dv - maxO) >= minMaxODiff &&
-            minO <= maxMinO && maxO <= maxMaxO) {
-          dstAll[x] = 255;
-          if (gf[x] == 0) {
-            dst[x] = 255;
-            ++rawTot;
+    std::vector<int> rowRawTot((size_t)h, 0);
+    cv::parallel_for_(cv::Range(0, h), [&](const cv::Range& range) {
+      for (int y = range.start; y < range.end; ++y) {
+        const uchar* p = bgr.ptr<uchar>(y);
+        const uchar* rb = useRb ? redBorderGuard.ptr<uchar>(y) : nullptr;
+        const uchar* gf = glyphFringeGuard.ptr<uchar>(y);
+        uchar* dstAll = rawAll.ptr<uchar>(y);
+        uchar* dst = raw.ptr<uchar>(y);
+        int rc = 0;
+        for (int x = 0; x < w; ++x) {
+          if (rb && rb[x] != 0) continue;
+          const int dv = p[3 * x + domCh];
+          const int v1 = p[3 * x + o1];
+          const int v2 = p[3 * x + o2];
+          const int minO = std::min(v1, v2);
+          const int maxO = std::max(v1, v2);
+          if (dv >= 148 && (dv - minO) >= minDomDiff && (dv - maxO) >= minMaxODiff &&
+              minO <= maxMinO && maxO <= maxMaxO) {
+            dstAll[x] = 255;
+            if (gf[x] == 0) {
+              dst[x] = 255;
+              ++rc;
+            }
           }
         }
+        rowRawTot[(size_t)y] = rc;
       }
-    }
+    });
+    for (int rc : rowRawTot) rawTot += rc;
     if (rawTot < minRawPx) return;
 
     const int hk = std::max(24, w / 10);
@@ -1102,38 +1182,40 @@ inline int probePaperGrainRange(const cv::Mat& gray, const cv::Mat& guardDil) {
 inline cv::Mat buildInkBridgedRowBg(const cv::Mat& srcBgr, const cv::Mat& gray, int closeWidth) {
   const int h = srcBgr.rows, w = srcBgr.cols;
   cv::Mat inkFree = srcBgr.clone();
-  for (int y = 0; y < h; ++y) {
-    uchar* row = inkFree.ptr<uchar>(y);
-    const uchar* gp = gray.ptr<uchar>(y);
-    int lastValid = -1;
-    for (int x = 0; x < w; ++x) {
-      if (gp[x] >= 140) {
-        if (lastValid < 0) {
-          for (int k = 0; k < x; ++k) {
-            row[3 * k] = row[3 * x];
-            row[3 * k + 1] = row[3 * x + 1];
-            row[3 * k + 2] = row[3 * x + 2];
+  cv::parallel_for_(cv::Range(0, h), [&](const cv::Range& range) {
+    for (int y = range.start; y < range.end; ++y) {
+      uchar* row = inkFree.ptr<uchar>(y);
+      const uchar* gp = gray.ptr<uchar>(y);
+      int lastValid = -1;
+      for (int x = 0; x < w; ++x) {
+        if (gp[x] >= 140) {
+          if (lastValid < 0) {
+            for (int k = 0; k < x; ++k) {
+              row[3 * k] = row[3 * x];
+              row[3 * k + 1] = row[3 * x + 1];
+              row[3 * k + 2] = row[3 * x + 2];
+            }
           }
+          lastValid = x;
+        } else if (lastValid >= 0) {
+          row[3 * x] = row[3 * lastValid];
+          row[3 * x + 1] = row[3 * lastValid + 1];
+          row[3 * x + 2] = row[3 * lastValid + 2];
         }
-        lastValid = x;
-      } else if (lastValid >= 0) {
-        row[3 * x] = row[3 * lastValid];
-        row[3 * x + 1] = row[3 * lastValid + 1];
-        row[3 * x + 2] = row[3 * lastValid + 2];
+      }
+      // Average with right-to-left propagation across dark ink spans.
+      int nextValid = -1;
+      for (int x = w - 1; x >= 0; --x) {
+        if (gp[x] >= 140) {
+          nextValid = x;
+        } else if (nextValid >= 0) {
+          row[3 * x] = (uchar)(((int)row[3 * x] + (int)row[3 * nextValid]) >> 1);
+          row[3 * x + 1] = (uchar)(((int)row[3 * x + 1] + (int)row[3 * nextValid + 1]) >> 1);
+          row[3 * x + 2] = (uchar)(((int)row[3 * x + 2] + (int)row[3 * nextValid + 2]) >> 1);
+        }
       }
     }
-    // Average with right-to-left propagation across dark ink spans.
-    int nextValid = -1;
-    for (int x = w - 1; x >= 0; --x) {
-      if (gp[x] >= 140) {
-        nextValid = x;
-      } else if (nextValid >= 0) {
-        row[3 * x] = (uchar)(((int)row[3 * x] + (int)row[3 * nextValid]) >> 1);
-        row[3 * x + 1] = (uchar)(((int)row[3 * x + 1] + (int)row[3 * nextValid + 1]) >> 1);
-        row[3 * x + 2] = (uchar)(((int)row[3 * x + 2] + (int)row[3 * nextValid + 2]) >> 1);
-      }
-    }
-  }
+  });
   cv::Mat closed;
   cv::morphologyEx(inkFree, closed, cv::MORPH_CLOSE,
                    cv::getStructuringElement(cv::MORPH_RECT, cv::Size(closeWidth, 1)));
@@ -1177,41 +1259,42 @@ inline cv::Mat estimateWideRowPercentileBg(const cv::Mat& srcBgr, const cv::Mat&
   }
 
   cv::Mat smallBg(h, sw, CV_8UC3);
-  uchar bufB[100], bufG[100], bufR[100];
-
-  for (int y = 0; y < h; ++y) {
-    const uchar* sp = srcBgr.ptr<uchar>(y);
-    const uchar* gp = gray.ptr<uchar>(y);
-    uchar* dp = smallBg.ptr<uchar>(y);
-    for (int sx = 0; sx < sw; ++sx) {
-      const bool inTable = (sx >= sxMin && sx <= sxMax);
-      const int x0 = std::max(inTable ? sxMin : 0, sx - halfW);
-      const int x1 = std::min(inTable ? sxMax : (sw - 1), sx + halfW);
-      int cnt = 0;
-      for (int k = x0; k <= x1 && cnt < 100; ++k) {
-        const int x = std::min(w - 1, k * stepX);
-        if (gp[x] < 142) continue;
-        bufB[cnt] = sp[3 * x];
-        bufG[cnt] = sp[3 * x + 1];
-        bufR[cnt] = sp[3 * x + 2];
-        ++cnt;
-      }
-      if (cnt == 0) {
-        const int x = std::min(w - 1, sx * stepX);
-        dp[3 * sx] = sp[3 * x];
-        dp[3 * sx + 1] = sp[3 * x + 1];
-        dp[3 * sx + 2] = sp[3 * x + 2];
-      } else {
-        const int q75 = (cnt * 76) / 100;
-        std::nth_element(bufB, bufB + q75, bufB + cnt);
-        std::nth_element(bufG, bufG + q75, bufG + cnt);
-        std::nth_element(bufR, bufR + q75, bufR + cnt);
-        dp[3 * sx] = bufB[q75];
-        dp[3 * sx + 1] = bufG[q75];
-        dp[3 * sx + 2] = bufR[q75];
+  cv::parallel_for_(cv::Range(0, h), [&](const cv::Range& range) {
+    uchar bufB[100], bufG[100], bufR[100];
+    for (int y = range.start; y < range.end; ++y) {
+      const uchar* sp = srcBgr.ptr<uchar>(y);
+      const uchar* gp = gray.ptr<uchar>(y);
+      uchar* dp = smallBg.ptr<uchar>(y);
+      for (int sx = 0; sx < sw; ++sx) {
+        const bool inTable = (sx >= sxMin && sx <= sxMax);
+        const int x0 = std::max(inTable ? sxMin : 0, sx - halfW);
+        const int x1 = std::min(inTable ? sxMax : (sw - 1), sx + halfW);
+        int cnt = 0;
+        for (int k = x0; k <= x1 && cnt < 100; ++k) {
+          const int x = std::min(w - 1, k * stepX);
+          if (gp[x] < 142) continue;
+          bufB[cnt] = sp[3 * x];
+          bufG[cnt] = sp[3 * x + 1];
+          bufR[cnt] = sp[3 * x + 2];
+          ++cnt;
+        }
+        if (cnt == 0) {
+          const int x = std::min(w - 1, sx * stepX);
+          dp[3 * sx] = sp[3 * x];
+          dp[3 * sx + 1] = sp[3 * x + 1];
+          dp[3 * sx + 2] = sp[3 * x + 2];
+        } else {
+          const int q75 = (cnt * 76) / 100;
+          std::nth_element(bufB, bufB + q75, bufB + cnt);
+          std::nth_element(bufG, bufG + q75, bufG + cnt);
+          std::nth_element(bufR, bufR + q75, bufR + cnt);
+          dp[3 * sx] = bufB[q75];
+          dp[3 * sx + 1] = bufG[q75];
+          dp[3 * sx + 2] = bufR[q75];
+        }
       }
     }
-  }
+  });
   cv::Mat fullBg;
   cv::resize(smallBg, fullBg, cv::Size(w, h), 0, 0, cv::INTER_LINEAR);
   return fullBg;
@@ -1261,27 +1344,29 @@ inline bool detectAndRemoveNonPeriodicWatermark(cv::Mat& img, const cv::Mat& gra
   cv::Mat darkBodyStroke = guard.clone();
   cv::Mat stampCore = cv::Mat::zeros(h, w, CV_8U);
   cv::Mat stampSoft = cv::Mat::zeros(h, w, CV_8U);
-  for (int y = 0; y < h; ++y) {
-    const uchar* gp = gray.ptr<uchar>(y);
-    const uchar* c5p = close5Gray.ptr<uchar>(y);
-    const uchar* p = img.ptr<uchar>(y);
-    uchar* tep = textAndStampExcl.ptr<uchar>(y);
-    uchar* dbp = darkBodyStroke.ptr<uchar>(y);
-    uchar* scp = stampCore.ptr<uchar>(y);
-    uchar* ssp = stampSoft.ptr<uchar>(y);
-    for (int x = 0; x < w; ++x) {
-      const int b = p[3 * x], g = p[3 * x + 1], r = p[3 * x + 2];
-      const int mx = std::max({b, g, r}), mn = std::min({b, g, r});
-      const int spread = mx - mn;
-      if (gp[x] < 118 && spread < 46) tep[x] = 255;
-      if ((gp[x] < 126 && spread < 46) ||
-          (gp[x] < 158 && spread < 36 && ((int)c5p[x] - (int)gp[x]) >= 52)) {
-        dbp[x] = 255;
+  cv::parallel_for_(cv::Range(0, h), [&](const cv::Range& range) {
+    for (int y = range.start; y < range.end; ++y) {
+      const uchar* gp = gray.ptr<uchar>(y);
+      const uchar* c5p = close5Gray.ptr<uchar>(y);
+      const uchar* p = img.ptr<uchar>(y);
+      uchar* tep = textAndStampExcl.ptr<uchar>(y);
+      uchar* dbp = darkBodyStroke.ptr<uchar>(y);
+      uchar* scp = stampCore.ptr<uchar>(y);
+      uchar* ssp = stampSoft.ptr<uchar>(y);
+      for (int x = 0; x < w; ++x) {
+        const int b = p[3 * x], g = p[3 * x + 1], r = p[3 * x + 2];
+        const int mx = std::max({b, g, r}), mn = std::min({b, g, r});
+        const int spread = mx - mn;
+        if (gp[x] < 118 && spread < 46) tep[x] = 255;
+        if ((gp[x] < 126 && spread < 46) ||
+            (gp[x] < 158 && spread < 36 && ((int)c5p[x] - (int)gp[x]) >= 52)) {
+          dbp[x] = 255;
+        }
+        if (mx >= 135 && spread >= 44 && mn <= 195) scp[x] = 255;
+        if (mx >= 135 && spread >= 12) ssp[x] = 255;
       }
-      if (mx >= 135 && spread >= 44 && mn <= 195) scp[x] = 255;
-      if (mx >= 135 && spread >= 12) ssp[x] = 255;
     }
-  }
+  });
   cv::Mat textExclDil, darkText5;
   cv::dilate(textAndStampExcl, textExclDil,
              cv::getStructuringElement(cv::MORPH_RECT, cv::Size(3, 3)));
@@ -1341,34 +1426,35 @@ inline bool detectAndRemoveNonPeriodicWatermark(cv::Mat& img, const cv::Mat& gra
     rowBg = rawRowBg;
   }
 
-  const double medGlyph = estimateBodyGlyphHeight(img, gray);
   const int baseMinDiff = (rawNoise == 0) ? 5 : std::max(10, noiseBias * 3 + 6);
   const int minDiff = userExplicit ? std::max(3, baseMinDiff - 2) : baseMinDiff;
   const bool hasScope = !scopeMask.empty() && scopeMask.size() == img.size();
 
   cv::Mat wmCand = cv::Mat::zeros(h, w, CV_8U);
-  for (int y = 0; y < h; ++y) {
-    const uchar* sp = smooth.ptr<uchar>(y);
-    const uchar* bp = rowBg.ptr<uchar>(y);
-    const uchar* gdp = textExclDil.ptr<uchar>(y);
-    const uchar* scp = hasScope ? scopeMask.ptr<uchar>(y) : nullptr;
-    uchar* wp = wmCand.ptr<uchar>(y);
-    for (int x = 0; x < w; ++x) {
-      if (gdp[x] != 0 || (scp && scp[x] == 0)) continue;
-      const int b = sp[3 * x], g = sp[3 * x + 1], r = sp[3 * x + 2];
-      const int bb = bp[3 * x], bg = bp[3 * x + 1], br = bp[3 * x + 2];
-      const int pxLum = (b + g * 2 + r) >> 2;
-      const int bgLum = (bb + bg * 2 + br) >> 2;
-      if (pxLum < 124 || bgLum < 178) continue;
-      const int minCh = std::min({b, g, r});
-      const int spread = std::max({b, g, r}) - minCh;
-      if (!userExplicit && (spread >= 56 || (spread >= 44 && minCh <= 188))) continue;
-      if (userExplicit && spread >= 78) continue;
-      if (std::max({b - bb, g - bg, r - br}) >= 7) continue;
-      const int dmax = std::max({bb - b, bg - g, br - r});
-      if (dmax >= minDiff && dmax <= 140) wp[x] = 255;
+  cv::parallel_for_(cv::Range(0, h), [&](const cv::Range& range) {
+    for (int y = range.start; y < range.end; ++y) {
+      const uchar* sp = smooth.ptr<uchar>(y);
+      const uchar* bp = rowBg.ptr<uchar>(y);
+      const uchar* gdp = textExclDil.ptr<uchar>(y);
+      const uchar* scp = hasScope ? scopeMask.ptr<uchar>(y) : nullptr;
+      uchar* wp = wmCand.ptr<uchar>(y);
+      for (int x = 0; x < w; ++x) {
+        if (gdp[x] != 0 || (scp && scp[x] == 0)) continue;
+        const int b = sp[3 * x], g = sp[3 * x + 1], r = sp[3 * x + 2];
+        const int bb = bp[3 * x], bg = bp[3 * x + 1], br = bp[3 * x + 2];
+        const int pxLum = (b + g * 2 + r) >> 2;
+        const int bgLum = (bb + bg * 2 + br) >> 2;
+        if (pxLum < 124 || bgLum < 178) continue;
+        const int minCh = std::min({b, g, r});
+        const int spread = std::max({b, g, r}) - minCh;
+        if (!userExplicit && (spread >= 56 || (spread >= 44 && minCh <= 188))) continue;
+        if (userExplicit && spread >= 78) continue;
+        if (std::max({b - bb, g - bg, r - br}) >= 7) continue;
+        const int dmax = std::max({bb - b, bg - g, br - r});
+        if (dmax >= minDiff && dmax <= 140) wp[x] = 255;
+      }
     }
-  }
+  });
 
   // Strip ONLY long straight H/V rule fragments (>= 80 px) on thin strokes so gentle guilloche
   // sine-wave crests/troughs (30..55 px flat spans) and hollow outline letters stay intact.
@@ -1440,7 +1526,8 @@ inline bool detectAndRemoveNonPeriodicWatermark(cv::Mat& img, const cv::Mat& gra
   }
 
   if (!wavesOnly) {
-    const int closeK = std::clamp((int)std::lround(medGlyph * 1.25) | 1, 13, 23);
+    const double medGlyph = estimateBodyGlyphHeight(img, gray);
+    const int closeK = std::clamp(editor_detail::fastRound(medGlyph * 1.25) | 1, 13, 23);
     cv::Mat closed;
     cv::morphologyEx(wmCand, closed, cv::MORPH_CLOSE,
                      cv::getStructuringElement(cv::MORPH_RECT, cv::Size(closeK, closeK)));
@@ -2689,7 +2776,11 @@ inline bool detectAndRemovePeriodicWatermark(cv::Mat& img, const cv::Mat& /*bg*/
 
     const cv::Mat& sampleSrc = (rawNoise >= 1) ? s2Smooth : s2Bgr;
     const size_t maxTry = std::min<size_t>(probeOnly ? 4 : 6, bases.size());
-    for (size_t bi = 0; bi < maxTry; ++bi) {
+    std::vector<SelectedBasis2d> candBases(maxTry);
+    std::vector<uint8_t> candProbeHit(maxTry, 0);
+    cv::parallel_for_(cv::Range(0, (int)maxTry), [&](const cv::Range& bRange) {
+      for (int biInt = bRange.start; biInt < bRange.end; ++biInt) {
+      const size_t bi = (size_t)biInt;
       double v1x = bases[bi].v1x, v1y = bases[bi].v1y;
       double v2x = bases[bi].v2x, v2y = bases[bi].v2y;
       double det = v1x * v2y - v1y * v2x;
@@ -2705,8 +2796,8 @@ inline bool detectAndRemovePeriodicWatermark(cv::Mat& img, const cv::Mat& /*bg*/
           const double px = sgn * pk.fx, py = sgn * pk.fy;
           const double a = inv00_0 * px + inv01_0 * py;
           const double b = inv10_0 * px + inv11_0 * py;
-          const int n1 = (int)std::lround(a);
-          const int n2 = (int)std::lround(b);
+          const int n1 = editor_detail::fastRound(a);
+          const int n2 = editor_detail::fastRound(b);
           if ((n1 == 0 && n2 == 0) || std::abs(n1) > 4 || std::abs(n2) > 4) continue;
           const double ex = n1 * v1x + n2 * v2x;
           const double ey = n1 * v1y + n2 * v2y;
@@ -2751,7 +2842,7 @@ inline bool detectAndRemovePeriodicWatermark(cv::Mat& img, const cv::Mat& /*bg*/
       const double yc = (double)remH * 0.5;
 
       std::vector<uint8_t> slotCnt((size_t)detSz, 0);
-      cv::Mat bufD(detSz, 16 * 3, CV_8U);
+      cv::Mat bufD(detSz, 16, CV_8U);
 
       const int sampleStepY = (remH > 2400) ? 2 : 1;
       for (int pass = 0; pass < sampleStepY; ++pass) {
@@ -2769,18 +2860,18 @@ inline bool detectAndRemovePeriodicWatermark(cv::Mat& img, const cv::Mat& /*bg*/
             if (bgLum < 155) continue;
             const double n1 = std::floor(a + 0.5);
             const double n2 = std::floor(b + 0.5);
-            const int fx = (int)std::lround(((double)x - xc) - n1 * v1x - n2 * v2x);
-            const int fy = (int)std::lround(dyc - n1 * v1y - n2 * v2y);
+            const int fx = editor_detail::fastRound(((double)x - xc) - n1 * v1x - n2 * v2x);
+            const int fy = editor_detail::fastRound(dyc - n1 * v1y - n2 * v2y);
             const int ux = fx - minFx;
             const int uy = fy - minFy;
             if ((unsigned)ux >= (unsigned)tw || (unsigned)uy >= (unsigned)th) continue;
             const int idx = uy * tw + ux;
             const uint8_t sc = slotCnt[(size_t)idx];
             if (sc >= 16) continue;
-            uchar* dp = bufD.ptr<uchar>(idx) + (int)sc * 3;
-            dp[0] = (uchar)std::max(0, (int)bp[3 * x] - (int)p[3 * x]);
-            dp[1] = (uchar)std::max(0, (int)bp[3 * x + 1] - (int)p[3 * x + 1]);
-            dp[2] = (uchar)std::max(0, (int)bp[3 * x + 2] - (int)p[3 * x + 2]);
+            const int d0 = std::max(0, (int)bp[3 * x] - (int)p[3 * x]);
+            const int d1 = std::max(0, (int)bp[3 * x + 1] - (int)p[3 * x + 1]);
+            const int d2 = std::max(0, (int)bp[3 * x + 2] - (int)p[3 * x + 2]);
+            bufD.ptr<uchar>(idx)[sc] = (uchar)std::max({d0, d1, d2});
             slotCnt[(size_t)idx] = (uint8_t)(sc + 1);
           }
         }
@@ -2797,9 +2888,7 @@ inline bool detectAndRemovePeriodicWatermark(cv::Mat& img, const cv::Mat& /*bg*/
           const int cnt = (int)slotCnt[(size_t)idx];
           if (cnt < 2) continue;
           const uchar* dp = bufD.ptr<uchar>(idx);
-          for (int s = 0; s < cnt; ++s) {
-            cMx[s] = std::max({dp[3 * s], dp[3 * s + 1], dp[3 * s + 2]});
-          }
+          std::memcpy(cMx, dp, (size_t)cnt);
           std::sort(cMx, cMx + cnt);
           const int qIdx = (cnt >= 4) ? (cnt / 4) : 0;
           const int dmxQ = cMx[qIdx];
@@ -2884,8 +2973,8 @@ inline bool detectAndRemovePeriodicWatermark(cv::Mat& img, const cv::Mat& /*bg*/
             if (bgLum < 155) continue;
             const double n1 = std::floor(a + 0.5);
             const double n2 = std::floor(b + 0.5);
-            const int ux = (int)std::lround(((double)x - xc) - n1 * v1x - n2 * v2x) - minFx;
-            const int uy = (int)std::lround(dyc - n1 * v1y - n2 * v2y) - minFy;
+            const int ux = editor_detail::fastRound(((double)x - xc) - n1 * v1x - n2 * v2x) - minFx;
+            const int uy = editor_detail::fastRound(dyc - n1 * v1y - n2 * v2y) - minFy;
             if ((unsigned)ux >= (unsigned)tw || (unsigned)uy >= (unsigned)th) continue;
             if (core2d.at<uchar>(uy, ux) == 0) continue;
             ++predTot;
@@ -2910,32 +2999,45 @@ inline bool detectAndRemovePeriodicWatermark(cv::Mat& img, const cv::Mat& /*bg*/
             activeX < minActiveSec || activeY < minActiveSec) {
           continue;
         }
-        if (probeOnly) return true;
+        if (probeOnly) {
+          candProbeHit[bi] = 1;
+          continue;
+        }
 
         const double hitRate = (double)predHit / (double)predTot;
         const double energy =
             (sumCoreDelta / std::fabs(det)) * hitRate * std::sqrt(hitRate) /
             (1.0 + 0.08 * std::log2(std::max(1.0, std::fabs(det) / 8192.0)));
-        if (energy > bestB.energy) {
-          bestB.energy = energy;
-          bestB.v1x = v1x;
-          bestB.v1y = v1y;
-          bestB.v2x = v2x;
-          bestB.v2y = v2y;
-          bestB.det = det;
-          bestB.inv00 = inv00;
-          bestB.inv01 = inv01;
-          bestB.inv10 = inv10;
-          bestB.inv11 = inv11;
-          bestB.minFx = minFx;
-          bestB.minFy = minFy;
-          bestB.tw = tw;
-          bestB.th = th;
-          bestB.xc = xc;
-          bestB.yc = yc;
-          bestB.slotCnt = std::move(slotCnt);
-          bestB.core2d = core2d;
-        }
+        auto& cb = candBases[bi];
+        cb.energy = energy;
+        cb.v1x = v1x;
+        cb.v1y = v1y;
+        cb.v2x = v2x;
+        cb.v2y = v2y;
+        cb.det = det;
+        cb.inv00 = inv00;
+        cb.inv01 = inv01;
+        cb.inv10 = inv10;
+        cb.inv11 = inv11;
+        cb.minFx = minFx;
+        cb.minFy = minFy;
+        cb.tw = tw;
+        cb.th = th;
+        cb.xc = xc;
+        cb.yc = yc;
+        cb.slotCnt = std::move(slotCnt);
+        cb.core2d = core2d;
+      }
+      }
+    });
+    if (probeOnly) {
+      for (uint8_t hFlag : candProbeHit) {
+        if (hFlag) return true;
+      }
+    }
+    for (size_t bi = 0; bi < maxTry; ++bi) {
+      if (candBases[bi].energy > bestB.energy) {
+        bestB = std::move(candBases[bi]);
       }
     }
     if (bestB.energy <= 0.0) break;
@@ -2982,24 +3084,26 @@ inline bool detectAndRemovePeriodicWatermark(cv::Mat& img, const cv::Mat& /*bg*/
       // footprint (ring3) so wide/skewed watermark glyphs (e.g. 60-110px strokes) never suffer
       // MORPH_CLOSE(45,1) center-sagging while zebra rows suffer zero vertical bleed.
       cv::Mat wmFootprint = cv::Mat::zeros(applyH, w, CV_8U);
-      for (int y = 0; y < applyH; ++y) {
-        const double dyc = (double)y - yc;
-        double a = inv00 * (0.0 - xc) + inv01 * dyc;
-        double b = inv10 * (0.0 - xc) + inv11 * dyc;
-        const uchar* grdp = (y < guard.rows) ? guard.ptr<uchar>(y) : nullptr;
-        uchar* fp = wmFootprint.ptr<uchar>(y);
-        for (int x = 0; x < w; ++x, a += inv00, b += inv10) {
-          if (grdp && grdp[x] != 0) continue;
-          const double n1 = std::floor(a + 0.5);
-          const double n2 = std::floor(b + 0.5);
-          const int ux = (int)std::lround(((double)x - xc) - n1 * v1x - n2 * v2x) - minFx;
-          const int uy = (int)std::lround(dyc - n1 * v1y - n2 * v2y) - minFy;
-          if ((unsigned)ux < (unsigned)tw && (unsigned)uy < (unsigned)th &&
-              ring3.at<uchar>(uy, ux) != 0) {
-            fp[x] = 255;
+      cv::parallel_for_(cv::Range(0, applyH), [&](const cv::Range& range) {
+        for (int y = range.start; y < range.end; ++y) {
+          const double dyc = (double)y - yc;
+          double a = inv00 * (0.0 - xc) + inv01 * dyc;
+          double b = inv10 * (0.0 - xc) + inv11 * dyc;
+          const uchar* grdp = (y < guard.rows) ? guard.ptr<uchar>(y) : nullptr;
+          uchar* fp = wmFootprint.ptr<uchar>(y);
+          for (int x = 0; x < w; ++x, a += inv00, b += inv10) {
+            if (grdp && grdp[x] != 0) continue;
+            const double n1 = std::floor(a + 0.5);
+            const double n2 = std::floor(b + 0.5);
+            const int ux = editor_detail::fastRound(((double)x - xc) - n1 * v1x - n2 * v2x) - minFx;
+            const int uy = editor_detail::fastRound(dyc - n1 * v1y - n2 * v2y) - minFy;
+            if ((unsigned)ux < (unsigned)tw && (unsigned)uy < (unsigned)th &&
+                ring3.at<uchar>(uy, ux) != 0) {
+              fp[x] = 255;
+            }
           }
         }
-      }
+      });
       const cv::Mat s2BgSub = s2Bg(cv::Rect(0, 0, w, applyH));
       cv::Mat cleanRowBg = interpolateMaskedRowBg(s2BgSub, s2Gray(cv::Rect(0, 0, w, applyH)), wmFootprint, cv::Rect(0, 0, w, applyH), 165);
       cv::max(cleanRowBg, s2BgSub, cleanRowBg);
@@ -3028,8 +3132,8 @@ inline bool detectAndRemovePeriodicWatermark(cv::Mat& img, const cv::Mat& /*bg*/
             if (bgLum < 150) continue;
             const double n1 = std::floor(a + 0.5);
             const double n2 = std::floor(b + 0.5);
-            const int ux = (int)std::lround(((double)x - xc) - n1 * v1x - n2 * v2x) - minFx;
-            const int uy = (int)std::lround(dyc - n1 * v1y - n2 * v2y) - minFy;
+            const int ux = editor_detail::fastRound(((double)x - xc) - n1 * v1x - n2 * v2x) - minFx;
+            const int uy = editor_detail::fastRound(dyc - n1 * v1y - n2 * v2y) - minFy;
             if ((unsigned)ux >= (unsigned)tw || (unsigned)uy >= (unsigned)th) continue;
             const int idx = uy * tw + ux;
             const uint8_t sc = slotCnt[(size_t)idx];
@@ -3064,62 +3168,73 @@ inline bool detectAndRemovePeriodicWatermark(cv::Mat& img, const cv::Mat& /*bg*/
 
       const int minBrightReq = (rawNoise == 0 && noiseBias == 0) ? 3 : std::max(5, noiseBias * 2 + 3);
       int brightCoreCount = 0;
-      uchar cB[16], cG[16], cR[16], cMx[16], cBr[16], mB[16], mG[16], mR[16];
+      std::vector<int> rowBrightCnt((size_t)th, 0);
+      cv::parallel_for_(cv::Range(0, th), [&](const cv::Range& range) {
+        uchar cB[16], cG[16], cR[16], cMx[16], cBr[16], mB[16], mG[16], mR[16];
+        for (int uy = range.start; uy < range.end; ++uy) {
+          uchar* p50 = q50Mat.ptr<uchar>(uy);
+          uchar* pm50 = maxQ50Mat.ptr<uchar>(uy);
+          uchar* pBg = bgMedMat.ptr<uchar>(uy);
+          uchar* pBrT = brightT255.ptr<uchar>(uy);
+          uchar* pBrC = brightCore.ptr<uchar>(uy);
+          int rBright = 0;
+          for (int ux = 0; ux < tw; ++ux) {
+            const int idx = uy * tw + ux;
+            const int cnt = (int)slotCnt[(size_t)idx];
+            if (cnt < 2) continue;
+            const uchar* dp = bufD.ptr<uchar>(idx);
+            const uchar* brp = bufBr.ptr<uchar>(idx);
+            const uchar* bgp = bufBg.ptr<uchar>(idx);
+            for (int s = 0; s < cnt; ++s) {
+              cB[s] = dp[3 * s];
+              cG[s] = dp[3 * s + 1];
+              cR[s] = dp[3 * s + 2];
+              cMx[s] = std::max({cB[s], cG[s], cR[s]});
+              cBr[s] = brp[s];
+              mB[s] = bgp[3 * s];
+              mG[s] = bgp[3 * s + 1];
+              mR[s] = bgp[3 * s + 2];
+            }
+            std::sort(cB, cB + cnt);
+            std::sort(cG, cG + cnt);
+            std::sort(cR, cR + cnt);
+            std::sort(cMx, cMx + cnt);
+            std::sort(cBr, cBr + cnt);
+
+            int nonInkCnt = 0;
+            while (nonInkCnt < cnt && cMx[nonInkCnt] <= 160) ++nonInkCnt;
+            const int useCnt = (nonInkCnt >= 2) ? nonInkCnt : cnt;
+            const int q50 = useCnt / 2;
+            p50[3 * ux] = cB[q50];
+            p50[3 * ux + 1] = cG[q50];
+            p50[3 * ux + 2] = cR[q50];
+            pm50[ux] = cMx[q50];
+
+            const int qBr25 = (cnt >= 4) ? (cnt / 4) : 0;
+            if (cBr[qBr25] >= minBrightReq && cBr[qBr25] <= 130) {
+              pBrC[ux] = 255;
+              pBrT[ux] = cBr[cnt / 2];
+              ++rBright;
+            }
+
+            const int mid = cnt / 2;
+            std::nth_element(mB, mB + mid, mB + cnt);
+            std::nth_element(mG, mG + mid, mG + cnt);
+            std::nth_element(mR, mR + mid, mR + cnt);
+            pBg[3 * ux] = mB[mid];
+            pBg[3 * ux + 1] = mG[mid];
+            pBg[3 * ux + 2] = mR[mid];
+          }
+          rowBrightCnt[(size_t)uy] = rBright;
+        }
+      });
       for (int uy = 0; uy < th; ++uy) {
+        brightCoreCount += rowBrightCnt[(size_t)uy];
         const uchar* pCore = core2d.ptr<uchar>(uy);
-        uchar* p50 = q50Mat.ptr<uchar>(uy);
-        uchar* pm50 = maxQ50Mat.ptr<uchar>(uy);
-        uchar* pBg = bgMedMat.ptr<uchar>(uy);
-        uchar* pBrT = brightT255.ptr<uchar>(uy);
-        uchar* pBrC = brightCore.ptr<uchar>(uy);
+        const uchar* p50 = q50Mat.ptr<uchar>(uy);
+        const uchar* pm50 = maxQ50Mat.ptr<uchar>(uy);
         for (int ux = 0; ux < tw; ++ux) {
-          const int idx = uy * tw + ux;
-          const int cnt = (int)slotCnt[(size_t)idx];
-          if (cnt < 2) continue;
-          const uchar* dp = bufD.ptr<uchar>(idx);
-          const uchar* brp = bufBr.ptr<uchar>(idx);
-          const uchar* bgp = bufBg.ptr<uchar>(idx);
-          for (int s = 0; s < cnt; ++s) {
-            cB[s] = dp[3 * s];
-            cG[s] = dp[3 * s + 1];
-            cR[s] = dp[3 * s + 2];
-            cMx[s] = std::max({cB[s], cG[s], cR[s]});
-            cBr[s] = brp[s];
-            mB[s] = bgp[3 * s];
-            mG[s] = bgp[3 * s + 1];
-            mR[s] = bgp[3 * s + 2];
-          }
-          std::sort(cB, cB + cnt);
-          std::sort(cG, cG + cnt);
-          std::sort(cR, cR + cnt);
-          std::sort(cMx, cMx + cnt);
-          std::sort(cBr, cBr + cnt);
-
-          int nonInkCnt = 0;
-          while (nonInkCnt < cnt && cMx[nonInkCnt] <= 160) ++nonInkCnt;
-          const int useCnt = (nonInkCnt >= 2) ? nonInkCnt : cnt;
-          const int q50 = useCnt / 2;
-          p50[3 * ux] = cB[q50];
-          p50[3 * ux + 1] = cG[q50];
-          p50[3 * ux + 2] = cR[q50];
-          pm50[ux] = cMx[q50];
-
-          const int qBr25 = (cnt >= 4) ? (cnt / 4) : 0;
-          if (cBr[qBr25] >= minBrightReq && cBr[qBr25] <= 130) {
-            pBrC[ux] = 255;
-            pBrT[ux] = cBr[cnt / 2];
-            ++brightCoreCount;
-          }
-
-          const int mid = cnt / 2;
-          std::nth_element(mB, mB + mid, mB + cnt);
-          std::nth_element(mG, mG + mid, mG + cnt);
-          std::nth_element(mR, mR + mid, mR + cnt);
-          pBg[3 * ux] = mB[mid];
-          pBg[3 * ux + 1] = mG[mid];
-          pBg[3 * ux + 2] = mR[mid];
-
-          if (pCore[ux] != 0) {
+          if (slotCnt[(size_t)(uy * tw + ux)] >= 2 && pCore[ux] != 0) {
             coreMaxVec.push_back((int)pm50[ux]);
             coreSingleChVec.push_back(
                 std::max({(int)p50[3 * ux], (int)p50[3 * ux + 1], (int)p50[3 * ux + 2]}));
@@ -3557,23 +3672,25 @@ inline bool detectAndRemovePeriodicWatermark(cv::Mat& img, const cv::Mat& /*bg*/
       // Dilating open-bg observed darkening by 5x5 tolerates 1-2px lattice drift on thin strokes
       // without letting dark text pixels create false support.
       cv::Mat obsOpenD = cv::Mat::zeros(applyH, w, CV_8U);
-      for (int y = 0; y < applyH; ++y) {
-        const uchar* smp = sampleSrc.ptr<uchar>(y);
-        const uchar* bp = cleanRowBg.ptr<uchar>(y);
-        const uchar* sgp = s2Gray.ptr<uchar>(y);
-        const uchar* grdp = (y < guard.rows) ? guard.ptr<uchar>(y) : nullptr;
-        uchar* op = obsOpenD.ptr<uchar>(y);
-        for (int x = 0; x < w; ++x) {
-          if (sgp[x] < 120 || (grdp && grdp[x] != 0)) continue;
-          const int bgLum =
-              ((int)bp[3 * x] + (int)bp[3 * x + 1] * 2 + (int)bp[3 * x + 2]) >> 2;
-          if (bgLum < 160) continue;
-          const int d = std::max({std::max(0, (int)bp[3 * x] - (int)smp[3 * x]),
-                                  std::max(0, (int)bp[3 * x + 1] - (int)smp[3 * x + 1]),
-                                  std::max(0, (int)bp[3 * x + 2] - (int)smp[3 * x + 2])});
-          op[x] = (uchar)std::min(255, d);
+      cv::parallel_for_(cv::Range(0, applyH), [&](const cv::Range& range) {
+        for (int y = range.start; y < range.end; ++y) {
+          const uchar* smp = sampleSrc.ptr<uchar>(y);
+          const uchar* bp = cleanRowBg.ptr<uchar>(y);
+          const uchar* sgp = s2Gray.ptr<uchar>(y);
+          const uchar* grdp = (y < guard.rows) ? guard.ptr<uchar>(y) : nullptr;
+          uchar* op = obsOpenD.ptr<uchar>(y);
+          for (int x = 0; x < w; ++x) {
+            if (sgp[x] < 120 || (grdp && grdp[x] != 0)) continue;
+            const int bgLum =
+                ((int)bp[3 * x] + (int)bp[3 * x + 1] * 2 + (int)bp[3 * x + 2]) >> 2;
+            if (bgLum < 160) continue;
+            const int d = std::max({std::max(0, (int)bp[3 * x] - (int)smp[3 * x]),
+                                    std::max(0, (int)bp[3 * x + 1] - (int)smp[3 * x + 1]),
+                                    std::max(0, (int)bp[3 * x + 2] - (int)smp[3 * x + 2])});
+            op[x] = (uchar)std::min(255, d);
+          }
         }
-      }
+      });
       cv::Mat obsOpenMax;
       cv::dilate(obsOpenD, obsOpenMax,
                  cv::getStructuringElement(cv::MORPH_RECT, cv::Size(7, 7)));
@@ -3581,42 +3698,45 @@ inline bool detectAndRemovePeriodicWatermark(cv::Mat& img, const cv::Mat& /*bg*/
       cv::Mat wmSupportMap = cv::Mat::zeros(applyH, w, CV_32F);
       cv::Mat wmTestMap = cv::Mat::zeros(applyH, w, CV_32F);
       const float minTestExp = std::max(26.0f, (float)noiseBias * 1.5f + 2.0f);
-      for (int y = 0; y < applyH; ++y) {
-        const double dyc = (double)y - yc;
-        double a = inv00 * (0.0 - xc) + inv01 * dyc;
-        double b = inv10 * (0.0 - xc) + inv11 * dyc;
-        const uchar* bp = cleanRowBg.ptr<uchar>(y);
-        const uchar* sgp = s2Gray.ptr<uchar>(y);
-        const uchar* grdp = (y < guard.rows) ? guard.ptr<uchar>(y) : nullptr;
-        const uchar* omp = obsOpenMax.ptr<uchar>(y);
-        float* supP = wmSupportMap.ptr<float>(y);
-        float* tstP = wmTestMap.ptr<float>(y);
-        for (int x = 0; x < w; ++x, a += inv00, b += inv10) {
-          if (sgp[x] < 120 || (grdp && grdp[x] != 0)) continue;
-          const int bgLum =
-              ((int)bp[3 * x] + (int)bp[3 * x + 1] * 2 + (int)bp[3 * x + 2]) >> 2;
-          if (bgLum < 160) continue;
-          const double n1 = std::floor(a + 0.5);
-          const double n2 = std::floor(b + 0.5);
-          const int ux = (int)std::lround(((double)x - xc) - n1 * v1x - n2 * v2x) - minFx;
-          const int uy = (int)std::lround(dyc - n1 * v1y - n2 * v2y) - minFy;
-          if ((unsigned)ux >= (unsigned)tw || (unsigned)uy >= (unsigned)th) continue;
-          if (core2d.at<uchar>(uy, ux) == 0) continue;
-          const float expD = (float)maxTmpl255.at<uchar>(uy, ux) * ((float)bgLum / 255.0f);
-          if (expD < minTestExp) continue;
-          tstP[x] = 1.0f;
-          if ((float)omp[x] >= std::max(2.0f, 0.22f * expD - (float)noiseBias)) {
-            supP[x] = 1.0f;
+      cv::parallel_for_(cv::Range(0, applyH), [&](const cv::Range& range) {
+        for (int y = range.start; y < range.end; ++y) {
+          const double dyc = (double)y - yc;
+          double a = inv00 * (0.0 - xc) + inv01 * dyc;
+          double b = inv10 * (0.0 - xc) + inv11 * dyc;
+          const uchar* bp = cleanRowBg.ptr<uchar>(y);
+          const uchar* sgp = s2Gray.ptr<uchar>(y);
+          const uchar* grdp = (y < guard.rows) ? guard.ptr<uchar>(y) : nullptr;
+          const uchar* omp = obsOpenMax.ptr<uchar>(y);
+          float* supP = wmSupportMap.ptr<float>(y);
+          float* tstP = wmTestMap.ptr<float>(y);
+          for (int x = 0; x < w; ++x, a += inv00, b += inv10) {
+            if (sgp[x] < 120 || (grdp && grdp[x] != 0)) continue;
+            const int bgLum =
+                ((int)bp[3 * x] + (int)bp[3 * x + 1] * 2 + (int)bp[3 * x + 2]) >> 2;
+            if (bgLum < 160) continue;
+            const double n1 = std::floor(a + 0.5);
+            const double n2 = std::floor(b + 0.5);
+            const int ux = editor_detail::fastRound(((double)x - xc) - n1 * v1x - n2 * v2x) - minFx;
+            const int uy = editor_detail::fastRound(dyc - n1 * v1y - n2 * v2y) - minFy;
+            if ((unsigned)ux >= (unsigned)tw || (unsigned)uy >= (unsigned)th) continue;
+            if (core2d.at<uchar>(uy, ux) == 0) continue;
+            const float expD = (float)maxTmpl255.at<uchar>(uy, ux) * ((float)bgLum / 255.0f);
+            if (expD < minTestExp) continue;
+            tstP[x] = 1.0f;
+            if ((float)omp[x] >= std::max(2.0f, 0.22f * expD - (float)noiseBias)) {
+              supP[x] = 1.0f;
+            }
           }
         }
-      }
+      });
       cv::Mat supSum, tstSum;
       cv::boxFilter(wmSupportMap, supSum, CV_32F, cv::Size(81, 81), cv::Point(-1, -1), false,
                     cv::BORDER_CONSTANT);
       cv::boxFilter(wmTestMap, tstSum, CV_32F, cv::Size(81, 81), cv::Point(-1, -1), false,
                     cv::BORDER_CONSTANT);
 
-      for (int y = 0; y < applyH; ++y) {
+      cv::parallel_for_(cv::Range(0, applyH), [&](const cv::Range& range) {
+        for (int y = range.start; y < range.end; ++y) {
         const double dyc = (double)y - yc;
         const bool inOverlap = didStrip && (y >= ySeam);
         double a = inv00 * (0.0 - xc) + inv01 * dyc;
@@ -3644,8 +3764,8 @@ inline bool detectAndRemovePeriodicWatermark(cv::Mat& img, const cv::Mat& /*bg*/
           const double n2 = std::floor(b + 0.5);
           const double uxF = (((double)x - xc) - n1 * v1x - n2 * v2x) - (double)minFx;
           const double uyF = (dyc - n1 * v1y - n2 * v2y) - (double)minFy;
-          const int ux = (int)std::lround(uxF);
-          const int uy = (int)std::lround(uyF);
+          const int ux = editor_detail::fastRound(uxF);
+          const int uy = editor_detail::fastRound(uyF);
           if ((unsigned)ux >= (unsigned)tw || (unsigned)uy >= (unsigned)th) continue;
           if (tstSumP[x] >= 48.0f && supSumP[x] < 0.03f * tstSumP[x]) continue;
           if (hasDarkHeaderWm && wtp[x] == 0) {
@@ -3664,7 +3784,7 @@ inline bool detectAndRemovePeriodicWatermark(cv::Mat& img, const cv::Mat& /*bg*/
                     if (orig <= darkC) continue;
                     const float rest = (orig - aW * 255.0f) / std::max(0.22f, 1.0f - aW);
                     p[3 * x + c] =
-                        (uchar)std::clamp((int)std::lround(std::clamp(rest, darkC, orig)), 0, 255);
+                        (uchar)std::clamp(editor_detail::fastRound(std::clamp(rest, darkC, orig)), 0, 255);
                   }
                 }
               }
@@ -3730,14 +3850,14 @@ inline bool detectAndRemovePeriodicWatermark(cv::Mat& img, const cv::Mat& /*bg*/
                           : (1.25f * maxDInk2 * (alpha / std::max(0.05f, alphaPk2)));
                   const float capped = std::max({rawRest, floorC, orig - maxDown});
                   p[3 * x + c] = (uchar)std::clamp(
-                      (int)std::lround(orig - downTaper * (orig - std::min(orig, capped))), 0, 255);
+                      editor_detail::fastRound(orig - downTaper * (orig - std::min(orig, capped))), 0, 255);
                 }
               } else if (rawRest > orig) {
                 const float capHi = (isDarkCellBg && orig > bgC + 25.0f)
                                         ? 255.0f
                                         : std::max(orig, bgC + (float)noiseBias);
                 p[3 * x + c] =
-                    (uchar)std::clamp((int)std::lround(std::min(rawRest, capHi)), 0, 255);
+                    (uchar)std::clamp(editor_detail::fastRound(std::min(rawRest, capHi)), 0, 255);
               }
             }
           }
@@ -3767,7 +3887,7 @@ inline bool detectAndRemovePeriodicWatermark(cv::Mat& img, const cv::Mat& /*bg*/
                 for (int c = 0; c < 3; ++c) {
                   const float cur = (float)p[3 * x + c];
                   const float grain = (rawNoise >= 1) ? ((float)sp[3 * x + c] - (float)smp[3 * x + c]) : 0.0f;
-                  p[3 * x + c] = (uchar)std::clamp((int)std::lround(std::clamp(postSmp[c] + remPar * uLoc[c] + grain, cur, std::max(cur, (float)bp[3 * x + c] + grain))), 0, 255);
+                  p[3 * x + c] = (uchar)std::clamp(editor_detail::fastRound(std::clamp(postSmp[c] + remPar * uLoc[c] + grain, cur, std::max(cur, (float)bp[3 * x + c] + grain))), 0, 255);
                 }
               }
             } else if (inBright5 && dPar < -(float)(noiseBias + 1)) {
@@ -3776,12 +3896,13 @@ inline bool detectAndRemovePeriodicWatermark(cv::Mat& img, const cv::Mat& /*bg*/
                 const float orig = (float)sp[3 * x + c], ex = (float)smp[3 * x + c] - (float)bp[3 * x + c];
                 if (ex <= 0.5f) continue;
                 const float grain = (rawNoise >= 1) ? (orig - (float)smp[3 * x + c]) : 0.0f;
-                p[3 * x + c] = (uchar)std::clamp((int)std::lround(std::clamp((float)smp[3 * x + c] - std::min(ex, bCap) + grain, std::min(orig, (float)bp[3 * x + c] + grain), orig)), 0, 255);
+                p[3 * x + c] = (uchar)std::clamp(editor_detail::fastRound(std::clamp((float)smp[3 * x + c] - std::min(ex, bCap) + grain, std::min(orig, (float)bp[3 * x + c] + grain), orig)), 0, 255);
               }
             }
           }
         }
-      }
+        }
+      });
       any2dCleaned = true;
     }
   }
@@ -4412,7 +4533,7 @@ inline bool removeUserSampledWatermark(cv::Mat& img, const cv::Mat& grayIn,
                    15, 29);
     cv::Mat seedClosed;
     cv::morphologyEx(seedCand, seedClosed, cv::MORPH_CLOSE,
-                     cv::getStructuringElement(cv::MORPH_ELLIPSE, cv::Size(closeK, closeK)));
+                     cv::getStructuringElement(cv::MORPH_RECT, cv::Size(closeK, closeK)));
 
     cv::Mat contentBridge = darkBody | guard;
     if (!thinGridUs.empty()) cv::bitwise_or(contentBridge, thinGridUs, contentBridge);
@@ -4422,7 +4543,7 @@ inline bool removeUserSampledWatermark(cv::Mat& img, const cv::Mat& grayIn,
         std::clamp((int)std::lround(std::max(strokeW * 2.2f, 15.0f)) | 1, 15, 29);
     cv::Mat seedReach;
     cv::dilate(seedClosed, seedReach,
-               cv::getStructuringElement(cv::MORPH_ELLIPSE, cv::Size(bridgeK, bridgeK)));
+               cv::getStructuringElement(cv::MORPH_RECT, cv::Size(bridgeK, bridgeK)));
     cv::Mat connMask = seedClosed | (seedReach & contentBridge);
 
     cv::Mat labels, stats, centroids;
@@ -4944,7 +5065,7 @@ inline bool buildCleanupCache(const cv::Mat& srcBgr, int rotateQuarter, int maxL
   cache->maxLongEdge = maxLongEdge;
   cache->bg = editor_detail::estimateLocalPaperBg(cache->workBgr);
   cv::cvtColor(cache->workBgr, cache->gray, cv::COLOR_BGR2GRAY);
-  cv::cvtColor(cache->workBgr, cache->lab, cv::COLOR_BGR2Lab);
+  cache->lab.release();
   cache->guard = editor_detail::buildTextAndGridGuard(cache->workBgr, cache->gray);
   cache->redBorderGuard = editor_detail::buildRedBorderGuard(cache->workBgr);
   cache->periodicWmTried = false;
@@ -4960,6 +5081,9 @@ inline bool buildCleanupCache(const cv::Mat& srcBgr, int rotateQuarter, int maxL
   cache->stampFoundBlue = false;
   cache->autoRedStampMask.release();
   cache->autoBlueStampMask.release();
+  cache->baseCleanedValid = false;
+  cache->baseCleanedKeyHash = 0;
+  cache->baseCleanedBgr.release();
   return true;
 }
 
@@ -5043,10 +5167,11 @@ inline SmartCleanupSuggestion autoDetectInterference(const CleanupPrecompCache& 
 
   if (!cache.stampDetectTried) {
     cache.stampDetectTried = true;
-    const cv::Mat& stampSrc =
-        !cache.periodicWmCleaned.empty() ? cache.periodicWmCleaned : cache.workBgr;
+    const bool useWmCleaned = !cache.periodicWmCleaned.empty();
+    const cv::Mat& stampSrc = useWmCleaned ? cache.periodicWmCleaned : cache.workBgr;
     editor_detail::detectChromaStamps(stampSrc, cache.redBorderGuard, &cache.autoRedStampMask,
-                                      &cache.autoBlueStampMask, &cache.stampBlueSample);
+                                      &cache.autoBlueStampMask, &cache.stampBlueSample,
+                                      useWmCleaned ? cv::Mat() : cache.gray);
     cache.stampFoundRed = !cache.autoRedStampMask.empty();
     cache.stampFoundBlue = !cache.autoBlueStampMask.empty();
   }
@@ -5138,12 +5263,13 @@ inline SmartStrokeType analyzeSmartStroke(const CleanupPrecompCache& cache,
   int wmCount = 0;
   int darkCount = 0;
   int64_t sumB = 0, sumG = 0, sumR = 0;
+  const cv::Mat& labRef = cache.ensureLab();
   for (int y = bb.y; y < bb.y + bb.height; ++y) {
     const uchar* mp = mask.ptr<uchar>(y);
     const uchar* p = cache.workBgr.ptr<uchar>(y);
     const uchar* bgp = cache.bg.ptr<uchar>(y);
     const uchar* gp = cache.gray.ptr<uchar>(y);
-    const uchar* lp = cache.lab.ptr<uchar>(y);
+    const uchar* lp = labRef.ptr<uchar>(y);
     const uchar* gdp = cache.guard.ptr<uchar>(y);
     for (int x = bb.x; x < bb.x + bb.width; ++x) {
       if (mp[x] == 0) continue;
@@ -5198,10 +5324,9 @@ inline SmartStrokeType analyzeSmartStroke(const CleanupPrecompCache& cache,
 inline cv::Mat applyImageCleanupFast(const CleanupPrecompCache& cache,
                                      const ImageCleanupConfig& cfg, bool applyCrop) {
   if (!cache.valid()) return cv::Mat();
-  cv::Mat img = cache.workBgr.clone();
-  if (!cfg.isActive()) return img;
+  if (!cfg.isActive()) return cache.workBgr.clone();
 
-  const int h = img.rows, w = img.cols;
+  const int h = cache.workBgr.rows, w = cache.workBgr.cols;
   const bool needColorPass = !cfg.colorSamples.empty() || !cfg.watermarkSamples.empty() ||
                              cfg.autoRedStamp || cfg.autoWatermark;
   const bool needSmartPass = cfg.hasSmartEraseStrokes();
@@ -5209,17 +5334,71 @@ inline cv::Mat applyImageCleanupFast(const CleanupPrecompCache& cache,
   const bool needProtectPass = cfg.hasProtectStrokes();
   const bool hasScope = cfg.hasScopeStrokes();
 
-  cv::Mat scopeMask;
-  if (needColorPass && hasScope) {
-    scopeMask = editor_detail::rasterizeStrokesMask(cfg.strokes, CleanupStrokeKind::Scope, w, h);
-  }
-
   const float tol = std::clamp(cfg.tolerance, 8.0f, 80.0f);
 
-  if (needColorPass) {
+  // Compute FNV-1a key for the global color/watermark base layer so Erase/Protect/SmartErase
+  // strokes reuse the cached base image instead of re-running global watermark/stamp pipelines.
+  auto computeBaseLayerHash = [&]() -> uint64_t {
+    uint64_t hVal = 14695981039346656037ULL;
+    auto mixU64 = [&](uint64_t v) {
+      hVal ^= v;
+      hVal *= 1099511628211ULL;
+    };
+    mixU64((uint64_t)(cfg.autoWatermark ? 1 : 0) | ((uint64_t)(cfg.userExplicitWatermark ? 2 : 0)) |
+           ((uint64_t)(cfg.autoRedStamp ? 4 : 0)) | ((uint64_t)(cfg.protectText ? 8 : 0)) |
+           ((uint64_t)(hasScope ? 16 : 0)));
+    mixU64((uint64_t)editor_detail::fastRound(tol * 100.0f));
+    mixU64((uint64_t)cfg.colorSamples.size());
+    for (const auto& cs : cfg.colorSamples) {
+      mixU64(((uint64_t)cs.b) | ((uint64_t)cs.g << 8) | ((uint64_t)cs.r << 16) |
+             ((uint64_t)(cs.bestChannel & 7) << 24) |
+             ((uint64_t)(cs.normX < 0.0f ? 1 : 0) << 28));
+    }
+    mixU64((uint64_t)cfg.watermarkSamples.size());
+    for (const auto& ws : cfg.watermarkSamples) {
+      mixU64((uint64_t)(ws.valid ? 1 : 0) | ((uint64_t)(ws.connectedOnly ? 2 : 0)) |
+             ((uint64_t)ws.seedB << 8) | ((uint64_t)ws.seedG << 16) | ((uint64_t)ws.seedR << 24) |
+             ((uint64_t)ws.seedPts.size() << 32));
+      if (!ws.seedPts.empty()) {
+        mixU64((uint64_t)editor_detail::fastRound(ws.seedPts.front().x * 10000.0f));
+        mixU64((uint64_t)editor_detail::fastRound(ws.seedPts.front().y * 10000.0f));
+        mixU64((uint64_t)editor_detail::fastRound(ws.seedPts.back().x * 10000.0f));
+        mixU64((uint64_t)editor_detail::fastRound(ws.seedPts.back().y * 10000.0f));
+      }
+    }
+    if (hasScope) {
+      for (const auto& st : cfg.strokes) {
+        if (st.kind != CleanupStrokeKind::Scope) continue;
+        mixU64((uint64_t)st.pts.size());
+        mixU64((uint64_t)editor_detail::fastRound(st.radiusNorm * 10000.0f));
+        for (const auto& pt : st.pts) {
+          mixU64((uint64_t)editor_detail::fastRound(pt.x * 10000.0f));
+          mixU64((uint64_t)editor_detail::fastRound(pt.y * 10000.0f));
+        }
+      }
+    }
+    return hVal;
+  };
+
+  cv::Mat img;
+  if (!needColorPass) {
+    img = cache.workBgr.clone();
+  } else {
+    const uint64_t baseHash = computeBaseLayerHash();
+    if (cache.baseCleanedValid && cache.baseCleanedKeyHash == baseHash &&
+        !cache.baseCleanedBgr.empty() && cache.baseCleanedBgr.size() == cache.workBgr.size()) {
+      img = cache.baseCleanedBgr.clone();
+    } else {
+      img = cache.workBgr.clone();
+      cv::Mat scopeMask;
+      if (hasScope) {
+        scopeMask =
+            editor_detail::rasterizeStrokesMask(cfg.strokes, CleanupStrokeKind::Scope, w, h);
+      }
+
     const cv::Mat& guard = cfg.protectText ? cache.guard : cv::Mat();
     cv::Mat curGray = cache.gray;
-    cv::Mat curLab = cache.lab;
+    cv::Mat curLab;
     bool refreshed = false;
 
     // 1) Intelligent periodic & non-periodic watermark removal:
@@ -5319,10 +5498,11 @@ inline cv::Mat applyImageCleanupFast(const CleanupPrecompCache& cache,
       if (!hasScope) {
         if (!cache.stampDetectTried) {
           cache.stampDetectTried = true;
-          const cv::Mat& stampSrc =
-              !cache.periodicWmCleaned.empty() ? cache.periodicWmCleaned : cache.workBgr;
+          const bool useWmCleaned = !cache.periodicWmCleaned.empty();
+          const cv::Mat& stampSrc = useWmCleaned ? cache.periodicWmCleaned : cache.workBgr;
           editor_detail::detectChromaStamps(stampSrc, cache.redBorderGuard, &cache.autoRedStampMask,
-                                            &cache.autoBlueStampMask, &cache.stampBlueSample);
+                                            &cache.autoBlueStampMask, &cache.stampBlueSample,
+                                            useWmCleaned ? cv::Mat() : cache.gray);
           cache.stampFoundRed = !cache.autoRedStampMask.empty();
           cache.stampFoundBlue = !cache.autoBlueStampMask.empty();
         }
@@ -5335,23 +5515,25 @@ inline cv::Mat applyImageCleanupFast(const CleanupPrecompCache& cache,
         const int minRedDiff = std::clamp((int)std::lround(46.0f - (tol - 28.0f) * 0.6f), 16, 55);
         const int minR = std::clamp((int)std::lround(125.0f - (tol - 28.0f) * 0.7f), 85, 150);
         const bool useRedBorder = !hasScope && !cache.redBorderGuard.empty();
-        for (int y = 0; y < h; ++y) {
-          const uchar* p = img.ptr<uchar>(y);
-          const uchar* sp = hasScope ? scopeMask.ptr<uchar>(y) : nullptr;
-          const uchar* rb = useRedBorder ? cache.redBorderGuard.ptr<uchar>(y) : nullptr;
-          uchar* dst = redMask.ptr<uchar>(y);
-          for (int x = 0; x < w; ++x) {
-            if (sp && sp[x] == 0) continue;
-            if (rb && rb[x] != 0) continue;
-            const int b = p[3 * x];
-            const int g = p[3 * x + 1];
-            const int r = p[3 * x + 2];
-            const int maxGB = std::max(g, b);
-            if (r >= minR && (r - maxGB) >= minRedDiff && maxGB <= 232) {
-              dst[x] = 255;
+        cv::parallel_for_(cv::Range(0, h), [&](const cv::Range& range) {
+          for (int y = range.start; y < range.end; ++y) {
+            const uchar* p = img.ptr<uchar>(y);
+            const uchar* sp = hasScope ? scopeMask.ptr<uchar>(y) : nullptr;
+            const uchar* rb = useRedBorder ? cache.redBorderGuard.ptr<uchar>(y) : nullptr;
+            uchar* dst = redMask.ptr<uchar>(y);
+            for (int x = 0; x < w; ++x) {
+              if (sp && sp[x] == 0) continue;
+              if (rb && rb[x] != 0) continue;
+              const int b = p[3 * x];
+              const int g = p[3 * x + 1];
+              const int r = p[3 * x + 2];
+              const int maxGB = std::max(g, b);
+              if (r >= minR && (r - maxGB) >= minRedDiff && maxGB <= 232) {
+                dst[x] = 255;
+              }
             }
           }
-        }
+        });
       }
       if (cv::countNonZero(redMask) > 0) {
         cv::dilate(redMask, redMask, cv::getStructuringElement(cv::MORPH_ELLIPSE, cv::Size(3, 3)));
@@ -5367,10 +5549,11 @@ inline cv::Mat applyImageCleanupFast(const CleanupPrecompCache& cache,
       if (sample.normX < 0.0f && !hasScope && isChromaStamp && sample.bestChannel == 0) {
         if (!cache.stampDetectTried) {
           cache.stampDetectTried = true;
-          const cv::Mat& stampSrc =
-              !cache.periodicWmCleaned.empty() ? cache.periodicWmCleaned : cache.workBgr;
+          const bool useWmCleaned = !cache.periodicWmCleaned.empty();
+          const cv::Mat& stampSrc = useWmCleaned ? cache.periodicWmCleaned : cache.workBgr;
           editor_detail::detectChromaStamps(stampSrc, cache.redBorderGuard, &cache.autoRedStampMask,
-                                            &cache.autoBlueStampMask, &cache.stampBlueSample);
+                                            &cache.autoBlueStampMask, &cache.stampBlueSample,
+                                            useWmCleaned ? cv::Mat() : cache.gray);
           cache.stampFoundRed = !cache.autoRedStampMask.empty();
           cache.stampFoundBlue = !cache.autoBlueStampMask.empty();
         }
@@ -5382,7 +5565,7 @@ inline cv::Mat applyImageCleanupFast(const CleanupPrecompCache& cache,
           continue;
         }
       }
-      if (refreshed) {
+      if (refreshed || curLab.empty()) {
         cv::cvtColor(img, curLab, cv::COLOR_BGR2Lab);
         refreshed = false;
       }
@@ -5393,32 +5576,34 @@ inline cv::Mat applyImageCleanupFast(const CleanupPrecompCache& cache,
       const float abWeight = isChromaStamp ? 1.35f : 1.15f;
       const float minPxChromaSq = std::pow(std::min(10.0f, sample.chroma * 0.35f), 2.0f);
 
-      for (int y = 0; y < h; ++y) {
-        const uchar* lp = curLab.ptr<uchar>(y);
-        const uchar* bgp = cache.bg.ptr<uchar>(y);
-        const uchar* p = img.ptr<uchar>(y);
-        const uchar* sp = hasScope ? scopeMask.ptr<uchar>(y) : nullptr;
-        uchar* dst = sampleMask.ptr<uchar>(y);
-        for (int x = 0; x < w; ++x) {
-          if (sp && sp[x] == 0) continue;
-          const int bgDiff = std::abs((int)p[3 * x] - (int)bgp[3 * x]) +
-                             std::abs((int)p[3 * x + 1] - (int)bgp[3 * x + 1]) +
-                             std::abs((int)p[3 * x + 2] - (int)bgp[3 * x + 2]);
-          if (bgDiff < 18) continue;
+      cv::parallel_for_(cv::Range(0, h), [&](const cv::Range& range) {
+        for (int y = range.start; y < range.end; ++y) {
+          const uchar* lp = curLab.ptr<uchar>(y);
+          const uchar* bgp = cache.bg.ptr<uchar>(y);
+          const uchar* p = img.ptr<uchar>(y);
+          const uchar* sp = hasScope ? scopeMask.ptr<uchar>(y) : nullptr;
+          uchar* dst = sampleMask.ptr<uchar>(y);
+          for (int x = 0; x < w; ++x) {
+            if (sp && sp[x] == 0) continue;
+            const int bgDiff = std::abs((int)p[3 * x] - (int)bgp[3 * x]) +
+                               std::abs((int)p[3 * x + 1] - (int)bgp[3 * x + 1]) +
+                               std::abs((int)p[3 * x + 2] - (int)bgp[3 * x + 2]);
+            if (bgDiff < 18) continue;
 
-          const float dL = ((float)lp[3 * x] - sample.labL) * lWeight;
-          const float dA = ((float)lp[3 * x + 1] - sample.labA) * abWeight;
-          const float dB = ((float)lp[3 * x + 2] - sample.labB) * abWeight;
-          if (dL * dL + dA * dA + dB * dB <= maxDistSq) {
-            if (isChromaStamp) {
-              const float ca = (float)lp[3 * x + 1] - 128.0f;
-              const float cb = (float)lp[3 * x + 2] - 128.0f;
-              if (ca * ca + cb * cb < minPxChromaSq) continue;
+            const float dL = ((float)lp[3 * x] - sample.labL) * lWeight;
+            const float dA = ((float)lp[3 * x + 1] - sample.labA) * abWeight;
+            const float dB = ((float)lp[3 * x + 2] - sample.labB) * abWeight;
+            if (dL * dL + dA * dA + dB * dB <= maxDistSq) {
+              if (isChromaStamp) {
+                const float ca = (float)lp[3 * x + 1] - 128.0f;
+                const float cb = (float)lp[3 * x + 2] - 128.0f;
+                if (ca * ca + cb * cb < minPxChromaSq) continue;
+              }
+              dst[x] = 255;
             }
-            dst[x] = 255;
           }
         }
-      }
+      });
 
       if (cv::countNonZero(sampleMask) > 0) {
         cv::dilate(sampleMask, sampleMask,
@@ -5433,15 +5618,17 @@ inline cv::Mat applyImageCleanupFast(const CleanupPrecompCache& cache,
         refreshed = true;
       }
     }
+    cache.baseCleanedValid = true;
+    cache.baseCleanedKeyHash = baseHash;
+    cache.baseCleanedBgr = img.clone();
+    }
   }
 
   // 3.5) SmartErase brush strokes: locally clean only the detected interference under each stroke
   // while automatically preserving dark text & table borders.
   if (needSmartPass) {
     const cv::Mat& guard = cfg.protectText ? cache.guard : cv::Mat();
-    cv::Mat curGray, curLab;
-    cv::cvtColor(img, curGray, cv::COLOR_BGR2GRAY);
-    cv::cvtColor(img, curLab, cv::COLOR_BGR2Lab);
+    cv::Mat curGray;
     for (const auto& stRaw : cfg.strokes) {
       if (stRaw.kind != CleanupStrokeKind::SmartErase || stRaw.pts.empty()) continue;
       CleanupStroke st = stRaw;
@@ -5476,27 +5663,30 @@ inline cv::Mat applyImageCleanupFast(const CleanupPrecompCache& cache,
         }
       } else if (st.smartType == SmartStrokeType::ColorSample) {
         cv::Mat cMask = cv::Mat::zeros(h, w, CV_8U);
+        cv::Mat roiLab;
+        cv::cvtColor(img(bb), roiLab, cv::COLOR_BGR2Lab);
         const float maxDist = tol * 1.25f;
         const float maxDistSq = maxDist * maxDist;
         const float minPxChromaSq = std::pow(std::min(10.0f, st.smartSample.chroma * 0.35f), 2.0f);
         for (int y = y0; y < y1; ++y) {
           const uchar* mp = sMask.ptr<uchar>(y);
-          const uchar* lp = curLab.ptr<uchar>(y);
+          const uchar* lp = roiLab.ptr<uchar>(y - y0);
           const uchar* bgp = cache.bg.ptr<uchar>(y);
           const uchar* p = img.ptr<uchar>(y);
           uchar* dst = cMask.ptr<uchar>(y);
           for (int x = x0; x < x1; ++x) {
             if (mp[x] == 0) continue;
+            const int rx = x - x0;
             const int bgDiff = std::abs((int)p[3 * x] - (int)bgp[3 * x]) +
                                std::abs((int)p[3 * x + 1] - (int)bgp[3 * x + 1]) +
                                std::abs((int)p[3 * x + 2] - (int)bgp[3 * x + 2]);
             if (bgDiff < 18) continue;
-            const float dL = ((float)lp[3 * x] - st.smartSample.labL) * 0.50f;
-            const float dA = ((float)lp[3 * x + 1] - st.smartSample.labA) * 1.35f;
-            const float dB = ((float)lp[3 * x + 2] - st.smartSample.labB) * 1.35f;
+            const float dL = ((float)lp[3 * rx] - st.smartSample.labL) * 0.50f;
+            const float dA = ((float)lp[3 * rx + 1] - st.smartSample.labA) * 1.35f;
+            const float dB = ((float)lp[3 * rx + 2] - st.smartSample.labB) * 1.35f;
             if (dL * dL + dA * dA + dB * dB <= maxDistSq) {
-              const float ca = (float)lp[3 * x + 1] - 128.0f;
-              const float cb = (float)lp[3 * x + 2] - 128.0f;
+              const float ca = (float)lp[3 * rx + 1] - 128.0f;
+              const float cb = (float)lp[3 * rx + 2] - 128.0f;
               if (ca * ca + cb * cb >= minPxChromaSq) dst[x] = 255;
             }
           }
@@ -5508,10 +5698,11 @@ inline cv::Mat applyImageCleanupFast(const CleanupPrecompCache& cache,
                                                          st.smartSample.bestChannel);
         }
       } else if (st.smartType == SmartStrokeType::Watermark) {
+        if (curGray.empty()) cv::cvtColor(img, curGray, cv::COLOR_BGR2GRAY);
         if (st.smartWmSample.valid) {
           editor_detail::removeUserSampledWatermark(img, curGray, guard, st.smartWmSample, tol,
                                                     sMask);
-          cv::cvtColor(img, curGray, cv::COLOR_BGR2GRAY);
+          curGray.release();
         } else {
           cv::Mat wmMask = cv::Mat::zeros(h, w, CV_8U);
           const int minGray =
@@ -5532,24 +5723,26 @@ inline cv::Mat applyImageCleanupFast(const CleanupPrecompCache& cache,
                        cv::getStructuringElement(cv::MORPH_ELLIPSE, cv::Size(3, 3)));
             cv::bitwise_and(wmMask, sMask, wmMask);
             editor_detail::cleanNeutralWatermarkBlend(img, cache.bg, wmMask, guard);
-            cv::cvtColor(img, curGray, cv::COLOR_BGR2GRAY);
+            curGray.release();
           }
         }
       } else {
-        cv::Mat softMask;
-        cv::GaussianBlur(sMask, softMask, cv::Size(3, 3), 0);
+        cv::Mat softSub;
+        cv::GaussianBlur(sMask(bb), softSub, cv::Size(3, 3), 0);
         for (int y = y0; y < y1; ++y) {
           uchar* p = img.ptr<uchar>(y);
           const uchar* bgp = cache.bg.ptr<uchar>(y);
-          const uchar* mp = softMask.ptr<uchar>(y);
+          const uchar* mp = softSub.ptr<uchar>(y - y0);
           for (int x = x0; x < x1; ++x) {
-            if (mp[x] == 0) continue;
-            const float alpha = (float)mp[x] * (1.0f / 255.0f);
+            const int m = mp[x - x0];
+            if (m == 0) continue;
+            const float alpha = (float)m * (1.0f / 255.0f);
+            const float oneMinusA = 1.0f - alpha;
             for (int c = 0; c < 3; ++c) {
               const float orig = (float)p[3 * x + c];
               const float target = (float)bgp[3 * x + c];
               p[3 * x + c] =
-                  (uchar)std::clamp((int)std::lround(orig * (1.0f - alpha) + target * alpha), 0, 255);
+                  (uchar)std::clamp(editor_detail::fastRound(orig * oneMinusA + target * alpha), 0, 255);
             }
           }
         }
@@ -5559,24 +5752,52 @@ inline cv::Mat applyImageCleanupFast(const CleanupPrecompCache& cache,
 
   // 4) Direct erase brush strokes (cover annotations / logos / stray marks with local paper bg).
   if (needErasePass) {
-    cv::Mat eraseMask =
-        editor_detail::rasterizeStrokesMask(cfg.strokes, CleanupStrokeKind::Erase, w, h);
-    if (cv::countNonZero(eraseMask) > 0) {
-      cv::Mat softMask;
-      cv::GaussianBlur(eraseMask, softMask, cv::Size(3, 3), 0);
-      for (int y = 0; y < h; ++y) {
-        uchar* p = img.ptr<uchar>(y);
-        const uchar* bgp = cache.bg.ptr<uchar>(y);
-        const uchar* mp = softMask.ptr<uchar>(y);
-        for (int x = 0; x < w; ++x) {
-          const int m = mp[x];
+    cv::Rect eraseBb;
+    for (const auto& st : cfg.strokes) {
+      if (st.kind != CleanupStrokeKind::Erase || st.pts.empty()) continue;
+      const cv::Rect r = strokeBoundingRect(st, w, h);
+      if (r.width > 0 && r.height > 0) eraseBb = eraseBb.empty() ? r : (eraseBb | r);
+    }
+    if (eraseBb.width > 0 && eraseBb.height > 0) {
+      const int ex0 = std::max(0, eraseBb.x - 2), ey0 = std::max(0, eraseBb.y - 2);
+      const int ex1 = std::min(w, eraseBb.x + eraseBb.width + 2);
+      const int ey1 = std::min(h, eraseBb.y + eraseBb.height + 2);
+      const cv::Rect bb(ex0, ey0, ex1 - ex0, ey1 - ey0);
+      cv::Mat subMask = cv::Mat::zeros(bb.height, bb.width, CV_8U);
+      const float minDim = (float)std::min(w, h);
+      for (const auto& st : cfg.strokes) {
+        if (st.kind != CleanupStrokeKind::Erase || st.pts.empty()) continue;
+        const int radius = std::max(2, editor_detail::fastRound(st.radiusNorm * minDim));
+        if (st.pts.size() == 1) {
+          const cv::Point p(editor_detail::fastRound(st.pts[0].x * (float)(w - 1)) - bb.x,
+                            editor_detail::fastRound(st.pts[0].y * (float)(h - 1)) - bb.y);
+          cv::circle(subMask, p, radius, cv::Scalar(255), cv::FILLED, cv::LINE_AA);
+        } else {
+          for (size_t i = 1; i < st.pts.size(); ++i) {
+            const cv::Point p0(editor_detail::fastRound(st.pts[i - 1].x * (float)(w - 1)) - bb.x,
+                               editor_detail::fastRound(st.pts[i - 1].y * (float)(h - 1)) - bb.y);
+            const cv::Point p1(editor_detail::fastRound(st.pts[i].x * (float)(w - 1)) - bb.x,
+                               editor_detail::fastRound(st.pts[i].y * (float)(h - 1)) - bb.y);
+            cv::line(subMask, p0, p1, cv::Scalar(255), radius * 2, cv::LINE_AA);
+          }
+        }
+      }
+      cv::Mat softSub;
+      cv::GaussianBlur(subMask, softSub, cv::Size(3, 3), 0);
+      for (int ry = 0; ry < bb.height; ++ry) {
+        uchar* p = img.ptr<uchar>(bb.y + ry) + bb.x * 3;
+        const uchar* bgp = cache.bg.ptr<uchar>(bb.y + ry) + bb.x * 3;
+        const uchar* mp = softSub.ptr<uchar>(ry);
+        for (int rx = 0; rx < bb.width; ++rx) {
+          const int m = mp[rx];
           if (m == 0) continue;
           const float alpha = (float)m * (1.0f / 255.0f);
+          const float oneMinusA = 1.0f - alpha;
           for (int c = 0; c < 3; ++c) {
-            const float orig = (float)p[3 * x + c];
-            const float target = (float)bgp[3 * x + c];
-            p[3 * x + c] =
-                (uchar)std::clamp((int)std::lround(orig * (1.0f - alpha) + target * alpha), 0, 255);
+            const float orig = (float)p[3 * rx + c];
+            const float target = (float)bgp[3 * rx + c];
+            p[3 * rx + c] =
+                (uchar)std::clamp(editor_detail::fastRound(orig * oneMinusA + target * alpha), 0, 255);
           }
         }
       }
@@ -5585,24 +5806,52 @@ inline cv::Mat applyImageCleanupFast(const CleanupPrecompCache& cache,
 
   // 5) Protect / restore brush strokes (unconditionally bring back original pixels).
   if (needProtectPass) {
-    cv::Mat protectMask =
-        editor_detail::rasterizeStrokesMask(cfg.strokes, CleanupStrokeKind::Protect, w, h);
-    if (cv::countNonZero(protectMask) > 0) {
-      cv::Mat softMask;
-      cv::GaussianBlur(protectMask, softMask, cv::Size(3, 3), 0);
-      for (int y = 0; y < h; ++y) {
-        uchar* p = img.ptr<uchar>(y);
-        const uchar* origp = cache.workBgr.ptr<uchar>(y);
-        const uchar* mp = softMask.ptr<uchar>(y);
-        for (int x = 0; x < w; ++x) {
-          const int m = mp[x];
+    cv::Rect protBb;
+    for (const auto& st : cfg.strokes) {
+      if (st.kind != CleanupStrokeKind::Protect || st.pts.empty()) continue;
+      const cv::Rect r = strokeBoundingRect(st, w, h);
+      if (r.width > 0 && r.height > 0) protBb = protBb.empty() ? r : (protBb | r);
+    }
+    if (protBb.width > 0 && protBb.height > 0) {
+      const int px0 = std::max(0, protBb.x - 2), py0 = std::max(0, protBb.y - 2);
+      const int px1 = std::min(w, protBb.x + protBb.width + 2);
+      const int py1 = std::min(h, protBb.y + protBb.height + 2);
+      const cv::Rect bb(px0, py0, px1 - px0, py1 - py0);
+      cv::Mat subMask = cv::Mat::zeros(bb.height, bb.width, CV_8U);
+      const float minDim = (float)std::min(w, h);
+      for (const auto& st : cfg.strokes) {
+        if (st.kind != CleanupStrokeKind::Protect || st.pts.empty()) continue;
+        const int radius = std::max(2, editor_detail::fastRound(st.radiusNorm * minDim));
+        if (st.pts.size() == 1) {
+          const cv::Point p(editor_detail::fastRound(st.pts[0].x * (float)(w - 1)) - bb.x,
+                            editor_detail::fastRound(st.pts[0].y * (float)(h - 1)) - bb.y);
+          cv::circle(subMask, p, radius, cv::Scalar(255), cv::FILLED, cv::LINE_AA);
+        } else {
+          for (size_t i = 1; i < st.pts.size(); ++i) {
+            const cv::Point p0(editor_detail::fastRound(st.pts[i - 1].x * (float)(w - 1)) - bb.x,
+                               editor_detail::fastRound(st.pts[i - 1].y * (float)(h - 1)) - bb.y);
+            const cv::Point p1(editor_detail::fastRound(st.pts[i].x * (float)(w - 1)) - bb.x,
+                               editor_detail::fastRound(st.pts[i].y * (float)(h - 1)) - bb.y);
+            cv::line(subMask, p0, p1, cv::Scalar(255), radius * 2, cv::LINE_AA);
+          }
+        }
+      }
+      cv::Mat softSub;
+      cv::GaussianBlur(subMask, softSub, cv::Size(3, 3), 0);
+      for (int ry = 0; ry < bb.height; ++ry) {
+        uchar* p = img.ptr<uchar>(bb.y + ry) + bb.x * 3;
+        const uchar* origp = cache.workBgr.ptr<uchar>(bb.y + ry) + bb.x * 3;
+        const uchar* mp = softSub.ptr<uchar>(ry);
+        for (int rx = 0; rx < bb.width; ++rx) {
+          const int m = mp[rx];
           if (m == 0) continue;
           const float alpha = (float)m * (1.0f / 255.0f);
+          const float oneMinusA = 1.0f - alpha;
           for (int c = 0; c < 3; ++c) {
-            const float cur = (float)p[3 * x + c];
-            const float orig = (float)origp[3 * x + c];
-            p[3 * x + c] =
-                (uchar)std::clamp((int)std::lround(cur * (1.0f - alpha) + orig * alpha), 0, 255);
+            const float cur = (float)p[3 * rx + c];
+            const float orig = (float)origp[3 * rx + c];
+            p[3 * rx + c] =
+                (uchar)std::clamp(editor_detail::fastRound(cur * oneMinusA + orig * alpha), 0, 255);
           }
         }
       }
