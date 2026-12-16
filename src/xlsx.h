@@ -491,7 +491,7 @@ inline std::string buildStylesXml() {
          "<bottom style=\"thin\"><color rgb=\"FF000000\"/></bottom>"
          "<diagonal/></border>"
          "</borders>"
-         "<cellXfs count=\"7\">"
+         "<cellXfs count=\"10\">"
          "<xf numFmtId=\"0\" fontId=\"0\" fillId=\"0\" borderId=\"0\" xfId=\"0\"/>"
          "<xf numFmtId=\"0\" fontId=\"0\" fillId=\"0\" borderId=\"0\" xfId=\"0\" applyAlignment=\"1\">"
          "<alignment wrapText=\"1\" vertical=\"center\"/></xf>"
@@ -505,6 +505,12 @@ inline std::string buildStylesXml() {
          "<alignment horizontal=\"right\" vertical=\"center\"/></xf>"
          "<xf numFmtId=\"4\" fontId=\"0\" fillId=\"0\" borderId=\"1\" xfId=\"0\" applyNumberFormat=\"1\" applyBorder=\"1\" applyAlignment=\"1\">"
          "<alignment horizontal=\"right\" vertical=\"center\"/></xf>"
+         "<xf numFmtId=\"0\" fontId=\"1\" fillId=\"2\" borderId=\"1\" xfId=\"0\" applyFont=\"1\" applyFill=\"1\" applyBorder=\"1\" applyAlignment=\"1\">"
+         "<alignment horizontal=\"center\" vertical=\"center\"/></xf>"
+         "<xf numFmtId=\"10\" fontId=\"1\" fillId=\"2\" borderId=\"1\" xfId=\"0\" applyNumberFormat=\"1\" applyFont=\"1\" applyFill=\"1\" applyBorder=\"1\" applyAlignment=\"1\">"
+         "<alignment horizontal=\"center\" vertical=\"center\"/></xf>"
+         "<xf numFmtId=\"4\" fontId=\"1\" fillId=\"2\" borderId=\"1\" xfId=\"0\" applyNumberFormat=\"1\" applyFont=\"1\" applyFill=\"1\" applyBorder=\"1\" applyAlignment=\"1\">"
+         "<alignment horizontal=\"center\" vertical=\"center\"/></xf>"
          "</cellXfs>"
          "</styleSheet>";
 }
@@ -558,10 +564,11 @@ inline std::string buildWorksheetXml(const std::vector<std::vector<std::string>>
         sheet += "<c r=\"" + ref + "\" s=\"" + std::to_string(baseSt) + "\"/>";
         continue;
       }
-      if (opt.smartTypes && r > 0) {
+      if (opt.smartTypes) {
         const ParsedNumber pn = tryParseExcelNumber(rows[r][c]);
         if (pn.ok) {
-          const int st = pn.isPercent ? 5 : (pn.hasCommaOrCurrency ? 6 : 4);
+          const int baseNumSt = (opt.visualStyle && r == 0) ? 7 : 4;
+          const int st = baseNumSt + (pn.isPercent ? 1 : (pn.hasCommaOrCurrency ? 2 : 0));
           char numBuf[64];
           std::snprintf(numBuf, sizeof(numBuf), "%.15g", pn.value);
           sheet += "<c r=\"" + ref + "\" s=\"" + std::to_string(st) + "\"><v>" + numBuf +
