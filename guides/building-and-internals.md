@@ -71,40 +71,7 @@ python tools\verify_release_bundle.py --dir build_cmake
 | 单元格检测 | `RT-DETR-L_wired/wireless_table_cell_det`（threshold 0.3，NMS IoU 0.3） |
 | 精度 | 默认 CPU 混合路径保持 FP32 |
 
-## 3. Golden Test
-
-改动识别核心、前后处理或表格重建后运行逐单元格对比：
-
-```bat
-python tools\verify_golden.py
-```
-
-脚本对 `verify\public\` 和本地 `verify\private\` 下的样例运行 CLI（`--algorithm self`），输出写到 `out\verify_actual\`，再与同目录的参考 `.xlsx` 逐格比对。MinerU v4.4.1 和 VLM 单独验收。
-
-```text
-skip (not strict): verify/private/bank_statement_complex_terminal_scan_2p.pdf — 扫描件无文本层且红章压字…
-== bank_statement_complex_online_6m_encrypted.pdf
-52 rows x 7 cols, 0 mismatched cell(s)
-== bank_statement_simple_online_1p.pdf
-13 rows x 6 cols, 0 mismatched cell(s)
-== Clipboard_20261206_145958.png
-6 rows x 4 cols, 0 mismatched cell(s)
-== Clipboard_20261206_150103.png
-11 rows x 4 cols, 0 mismatched cell(s)
-== Clipboard_20261206_155229.png
-12 rows x 8 cols, 0 mismatched cell(s)
-== Clipboard_20261206_204203.png
-12 rows x 6 cols, 0 mismatched cell(s)
-== 四个一体化_考评表.png
-26 rows x 13 cols, 0 mismatched cell(s)
-== 测试图.png
-43 rows x 15 cols, 0 mismatched cell(s)
-8/8 image(s) match, 0 failed
-```
-
-需要额外参数的样例登记在 `tools\verify_golden.py` 的 `IMAGE_ARGS`（加密 PDF 传 `--pdf-password`，水印考评表传 `--enhance-watermark`）。单张图可用 `run_golden.bat <图片> <参考.xlsx>` 快速对比。详细规则见 [AGENTS.md](../AGENTS.md)。
-
-## 4. 目录结构
+## 3. 目录结构
 
 ```text
 Snap2Excel-PP/
@@ -139,7 +106,7 @@ Snap2Excel-PP/
 │   ├── main.cpp             # CLI 入口
 │   └── gui.cpp              # Win32 + Direct2D 界面
 ├── resources/               # models.json、pipeline.json、config.json、版本号、图标与 manifest
-├── tools/                   # 模型/依赖拉取脚本、verify_golden.py、verify_release_bundle.py 等
+├── tools/                   # 模型/依赖拉取脚本、verify_release_bundle.py 等
 ├── guides/                  # 用户与开发文档
 ├── docs/                    # 官网静态页与 DEPLOY.md
 ├── functions/               # Cloudflare Pages Functions（/releases/* 中转）
@@ -150,7 +117,7 @@ Snap2Excel-PP/
 └── CMakeLists.txt / *.bat / wrangler.toml / AGENTS.md
 ```
 
-## 5. 实现备注
+## 4. 实现备注
 
 ### 合并单元格修正
 

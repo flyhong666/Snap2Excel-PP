@@ -22,7 +22,6 @@ Snap2Excel-PP.exe --models models --image table.png --cloud PP-OCRv6 --run 1 --e
 - `PP-OCRv6` 高峰期可能排队较久（返回 `10010` 或一直 `pending`），客户端会重试并显示状态，可随时取消；超过 10 分钟会提示换 `PP-OCRv5` 或本地模式。
 - 每个模型每天 20,000 页配额，单文件上限 50 MB，超限返回 `429`。
 - 图片会上传到百度 AI Studio，敏感数据不要用云端模式。
-- 云端结果不保证与本地 Golden Test 逐格一致，`tools\verify_golden.py` 只测本地模型。
 
 ## 2. 腾讯云表格识别
 
@@ -49,4 +48,3 @@ Snap2Excel-PP-cli.exe table.png --tencent v3 --out result.xlsx
 - 限频：V3 默认 2 次/秒，V2/V1 10 次/秒，批量识别遇限频会自动退避重试。
 - V1 为旧版接口，新账号可能返回 `FailedOperation.UnOpenError`；无行列坐标的表头单元格会被跳过。
 - 图片会上传到腾讯云且按调用计费，敏感数据请用本地离线模式。
-- 腾讯云结果不参与 `tools\verify_golden.py`。

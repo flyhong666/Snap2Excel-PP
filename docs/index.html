@@ -115,10 +115,6 @@
         <!-- Metrics -->
         <div class="ledger" aria-label="关键指标">
           <div class="ledger-item">
-            <div class="ledger-value is-ok">8 / 8 零错格</div>
-            <div class="ledger-label">Golden Test 逐单元格比对 0 mismatched</div>
-          </div>
-          <div class="ledger-item">
             <div class="ledger-value">~0.1 s</div>
             <div class="ledger-label">3 页加密电子 PDF 文本层提取与跨页合并</div>
           </div>
@@ -221,7 +217,7 @@
             <div class="engine-panel active" id="engine-self" role="tabpanel">
               <div class="engine-panel-head">
                 <h3>自研流水线（<code>self</code>）</h3>
-                <span class="engine-pill is-ok">Golden Test 8/8 · 0 错格</span>
+                <span class="engine-pill">默认引擎</span>
               </div>
               <p class="engine-desc">
                 默认引擎，结合结构模型预测与原图 CV 网格重建，覆盖常规截图、超长有线表、无线表 / 三线表、窄列、复选框与多行中文单元格。
@@ -280,7 +276,7 @@
           </div>
         </div>
 
-        <!-- Architecture Diagram + Golden Verification -->
+        <!-- Architecture Diagram -->
         <div class="arch-grid">
           <figure class="arch-figure">
             <div class="media-card">
@@ -294,26 +290,6 @@
             </div>
             <figcaption>识别流程与本地推理后端架构（点击放大）</figcaption>
           </figure>
-
-          <div class="verify-card">
-            <div class="verify-head">
-              <span>Golden Test 回归测试</span>
-              <span class="verify-pass">PASS 8 / 8</span>
-            </div>
-            <p class="verify-desc">
-              改动识别核心后逐单元格比对参考结果，覆盖密集表、考评表、剪贴板截图和加密电子 PDF。
-            </p>
-            <pre class="terminal"><code><span class="t-dim">$</span> python tools/verify_golden.py
-bank_statement_online_6m.pdf   52×7   <span class="t-ok">0 mismatched</span>
-bank_statement_simple_1p.pdf   13×6   <span class="t-ok">0 mismatched</span>
-Clipboard_20261206_145958.png   6×4   <span class="t-ok">0 mismatched</span>
-Clipboard_20261206_150103.png  11×4   <span class="t-ok">0 mismatched</span>
-Clipboard_20261206_155229.png  12×8   <span class="t-ok">0 mismatched</span>
-Clipboard_20261206_204203.png  12×6   <span class="t-ok">0 mismatched</span>
-四个一体化_考评表.png          26×13  <span class="t-ok">0 mismatched</span>
-测试图.png                     43×15  <span class="t-ok">0 mismatched</span>
-<span class="t-ok">PASS  8/8 image(s) match, 0 failed</span></code></pre>
-          </div>
         </div>
       </div>
     </section>

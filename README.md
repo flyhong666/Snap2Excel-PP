@@ -16,7 +16,7 @@ Windows x64 离线表格识别工具（C++17 / Win32 / Direct2D），把图片�
 
 - **本地多后端推理**：使用 ONNX Runtime 1.24、OpenVINO、DirectML 1.15、进程内 `llama.cpp` 和 PDFium。启动时按本机物理核数和可用内存分配线程与并发数；CPU 下卷积模型走 OpenVINO FP32，显卡支持 Intel GPU、DirectML、Vulkan（VLM）和可选的 CUDA 12 扩展包。
 - **多种识别引擎**：
-  - `self`（默认）：PP-OCRv6 + `SLANet_plus` + RT-DETR 单元格检测 + CV 网格重建，覆盖有线表、无线表 / 三线表、复选框、窄列和多行中文单元格，Golden Test 8/8 无错格。
+  - `self`（默认）：PP-OCRv6 + `SLANet_plus` + RT-DETR 单元格检测 + CV 网格重建，覆盖有线表、无线表 / 三线表、复选框、窄列和多行中文单元格。
   - `mineru`：MinerU v4.4.1 PP-OCR 表格流水线的 C++ 移植（`SLANet_plus` TableMatch + TableRecover）。
   - `mineru-standard` / `mineru-advanced`：内置 `MinerU2.5-Pro-1.2B` VLM（`llama.cpp`），Standard 对电子版 PDF 优先读文本层、扫描件和复杂图片走 VLM，Advanced 全部走 VLM。
   - 可选云端：百度 AI Studio（PP-OCRv6 / PP-OCRv5）和腾讯云表格识别（V3 / V2 / V1），密钥通过 Windows DPAPI 加密存在本地 `settings.json`。

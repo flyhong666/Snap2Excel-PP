@@ -1,4 +1,4 @@
-# verify/public — 公开 Golden 语料
+# verify/public — 公开验证语料
 
 本目录是随仓库公开提交的验证语料。每个图片 / PDF 都有一个**同名 `.xlsx` 参考结果**
 （已验收版本生成，逐单元格比对用），参考结果**不得覆盖**，实际输出只写到
@@ -17,12 +17,6 @@
 `verify/private/`（已在 `.gitignore` 中忽略）。
 
 ## 用法
-
-- 逐单元格 Golden 对比（同时扫描 `public` 与本地 `private`）：
-
-  ```bat
-  python tools\verify_golden.py
-  ```
 
 - 复杂表格基准评分（report-only）：
 

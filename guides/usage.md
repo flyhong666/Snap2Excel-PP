@@ -56,7 +56,7 @@ Snap2Excel-PP.exe --models models
 1. 点 **打开文件**、按 `Ctrl+V` 粘贴截图，或直接把图片 / PDF 拖进中间预览区。
 2. 在左侧选择识别配置：
    - 识别算法：默认 `self`（自研算法），也可切换 `MinerU v4.4.1`、`MinerU2.5-Pro Standard` 或 `MinerU2.5-Pro Advanced`。
-   - OCR 推理设备：`自动`（有 CUDA 12 EP 和 N 卡时优先 CUDA，否则走 OpenVINO FP32 + ONNX Runtime CPU）、`仅 GPU`（主包内置 DirectML，装了 `Snap2Excel-PP-cuda-ocr.zip` 后 N 卡走 CUDA 12）、`仅 CPU`（与 Golden Test FP32 精度一致）。
+   - OCR 推理设备：`自动`（有 CUDA 12 EP 和 N 卡时优先 CUDA，否则走 OpenVINO FP32 + ONNX Runtime CPU）、`仅 GPU`（主包内置 DirectML，装了 `Snap2Excel-PP-cuda-ocr.zip` 后 N 卡走 CUDA 12）、`仅 CPU`（FP32 精度）。
    - VLM 推理设备（选 Standard / Advanced 时显示）：主包内置 Vulkan 和 CPU，装了 `Snap2Excel-PP-cuda-vlm.zip` 后 N 卡走 CUDA 12。
    - 文本来源与模型组合：默认离线本地模型，可随时点 **恢复推荐方案** 重置。
 3. 原图有红/蓝章、平铺水印、多余边框或倾斜时，点预览区顶部的 **清理** 处理后再识别。
