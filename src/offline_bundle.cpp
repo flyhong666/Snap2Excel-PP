@@ -206,6 +206,21 @@ void collectRuntimeFiles(const std::wstring& exeDirectory, std::vector<BundleEnt
   addFile(exeDirectory + L"\\docs\\DEPLOY.md", "docs/DEPLOY.md");
 }
 
+std::string pickSelectedChoice(const std::vector<Choice>& list, const std::string& preferred,
+                               const std::vector<std::string>& selected) {
+  auto hasId = [&](const std::string& id) {
+    return !id.empty() && std::find(selected.begin(), selected.end(), id) != selected.end();
+  };
+  if (hasId(preferred)) return preferred;
+  const std::string def = defaultChoiceDir(list);
+  if (hasId(def)) return def;
+  for (const auto& c : list) {
+    const std::string d = narrowUtf8(c.dir);
+    if (hasId(d)) return d;
+  }
+  return "";
+}
+
 std::string buildOfflineSettingsJson(const OfflineBuildRequest& req, const OfflinePlan& plan,
                                      const AppConfig& cfg) {
   nlohmann::json settings = {
@@ -218,6 +233,31 @@ std::string buildOfflineSettingsJson(const OfflineBuildRequest& req, const Offli
       settings["structureModel"] = req.selection.structureModel;
     if (!req.selection.detModel.empty()) settings["detModel"] = req.selection.detModel;
     if (!req.selection.recModel.empty()) settings["recModel"] = req.selection.recModel;
+  } else if (req.preset == OfflineModelPreset::Custom) {
+    const std::string s =
+        pickSelectedChoice(cfg.structure, req.selection.structureModel, plan.onnxModelIds);
+    const std::string d = pickSelectedChoice(cfg.det, req.selection.detModel, plan.onnxModelIds);
+    const std::string r = pickSelectedChoice(cfg.rec, req.selection.recModel, plan.onnxModelIds);
+    const bool hasOcr = !s.empty() || !d.empty() || !r.empty();
+    int alg = 0;
+    if (hasOcr) {
+      if ((req.selection.tableAlgorithm == 2 || req.selection.tableAlgorithm == 3) &&
+          plan.includeVlm) {
+        alg = req.selection.tableAlgorithm;
+      } else if (req.selection.tableAlgorithm == 0 || req.selection.tableAlgorithm == 1) {
+        alg = req.selection.tableAlgorithm;
+      } else {
+        alg = 0;
+      }
+    } else if (plan.includeVlm) {
+      alg = (req.selection.tableAlgorithm == 2 || req.selection.tableAlgorithm == 3)
+                ? req.selection.tableAlgorithm
+                : 3;
+    }
+    settings["tableAlgorithm"] = alg;
+    if (!s.empty()) settings["structureModel"] = s;
+    if (!d.empty()) settings["detModel"] = d;
+    if (!r.empty()) settings["recModel"] = r;
   } else {
     settings["tableAlgorithm"] = 0;  // self (recommended)
     const std::string defStruct = defaultChoiceDir(cfg.structure);
@@ -227,7 +267,6 @@ std::string buildOfflineSettingsJson(const OfflineBuildRequest& req, const Offli
     if (!defDet.empty()) settings["detModel"] = defDet;
     if (!defRec.empty()) settings["recModel"] = defRec;
   }
-  (void)plan;
   nlohmann::json root = {
       {"version", 1},
       {"settings", std::move(settings)},
@@ -250,6 +289,9 @@ std::string buildOfflineReadmeTxt(const OfflineBuildRequest& req, const OfflineP
       break;
     case OfflineModelPreset::CurrentSelection:
       presetName = "当前已选模型套装";
+      break;
+    case OfflineModelPreset::Custom:
+      presetName = "自由勾选模型组合";
       break;
   }
 
@@ -571,64 +613,8 @@ bool writeZipBundle(const std::vector<BundleEntry>& entries, const std::wstring&
   return true;
 }
 
-}  // namespace
-
-std::wstring formatOfflineBytes(long long bytes) {
-  if (bytes <= 0) return L"0 B";
-  wchar_t buf[32]{};
-  if (bytes >= 1000LL * 1000 * 1000) {
-    swprintf_s(buf, L"%.2f GB", static_cast<double>(bytes) / 1e9);
-  } else if (bytes >= 1000LL * 1000) {
-    swprintf_s(buf, L"%.0f MB", static_cast<double>(bytes) / 1e6);
-  } else if (bytes >= 1000LL) {
-    swprintf_s(buf, L"%.0f KB", static_cast<double>(bytes) / 1e3);
-  } else {
-    swprintf_s(buf, L"%lld B", bytes);
-  }
-  return buf;
-}
-
-OfflinePlan planOfflineBundle(const AppConfig& cfg, const ModelCatalog& cat,
-                              const std::wstring& exeDirectory,
-                              const std::wstring& modelsDirectory,
-                              OfflineModelPreset preset,
-                              const OfflineSelectionContext& sel) {
-  OfflinePlan plan;
-
-  auto addRecommendedOcr = [&]() {
-    pushUnique(plan.onnxModelIds, defaultChoiceDir(cfg.structure));
-    pushUnique(plan.onnxModelIds, defaultChoiceDir(cfg.det));
-    pushUnique(plan.onnxModelIds, defaultChoiceDir(cfg.rec));
-    pushUnique(plan.onnxModelIds, cfg.auxTableCls);
-    pushUnique(plan.onnxModelIds, cfg.auxCellWired);
-    pushUnique(plan.onnxModelIds, cfg.auxCellWireless);
-  };
-
-  if (preset == OfflineModelPreset::RecommendedOcr) {
-    addRecommendedOcr();
-    plan.includeVlm = false;
-  } else if (preset == OfflineModelPreset::FullWithVlm) {
-    addRecommendedOcr();
-    plan.includeVlm = true;
-  } else {
-    const bool isVlmAlg = (sel.tableAlgorithm == 2 || sel.tableAlgorithm == 3);
-    if (isVlmAlg) {
-      plan.includeVlm = true;
-    } else {
-      const std::string s =
-          sel.structureModel.empty() ? defaultChoiceDir(cfg.structure) : sel.structureModel;
-      const std::string d = sel.detModel.empty() ? defaultChoiceDir(cfg.det) : sel.detModel;
-      const std::string r = sel.recModel.empty() ? defaultChoiceDir(cfg.rec) : sel.recModel;
-      pushUnique(plan.onnxModelIds, s);
-      pushUnique(plan.onnxModelIds, d);
-      pushUnique(plan.onnxModelIds, r);
-      pushUnique(plan.onnxModelIds, cfg.auxTableCls);
-      pushUnique(plan.onnxModelIds, cfg.auxCellWired);
-      pushUnique(plan.onnxModelIds, cfg.auxCellWireless);
-      plan.includeVlm = false;
-    }
-  }
-
+OfflinePlan finalizeOfflinePlan(const ModelCatalog& cat, const std::wstring& exeDirectory,
+                                const std::wstring& modelsDirectory, OfflinePlan plan) {
   for (const auto& id : plan.onnxModelIds) {
     const ModelSpec* spec = findModelSpec(cat, id);
     const std::string dir = spec ? spec->dir : id;
@@ -659,6 +645,11 @@ OfflinePlan planOfflineBundle(const AppConfig& cfg, const ModelCatalog& cat,
   collectRuntimeFiles(exeDirectory, runtimeEntries);
   for (const auto& e : runtimeEntries) plan.estimatedRuntimeBytes += e.size;
 
+  if (plan.onnxModelIds.empty() && !plan.includeVlm) {
+    plan.summaryText = L"尚未选择任何模型，请至少勾选一个模型";
+    return plan;
+  }
+
   const long long totalEst = plan.estimatedRuntimeBytes + plan.estimatedModelsBytes;
   std::wstring parts;
   if (!plan.onnxModelIds.empty() && plan.includeVlm) {
@@ -676,6 +667,153 @@ OfflinePlan planOfflineBundle(const AppConfig& cfg, const ModelCatalog& cat,
                        formatOfflineBytes(plan.estimatedDownloadBytes) + L"）";
   }
   return plan;
+}
+
+}  // namespace
+
+std::wstring formatOfflineBytes(long long bytes) {
+  if (bytes <= 0) return L"0 B";
+  wchar_t buf[32]{};
+  if (bytes >= 1000LL * 1000 * 1000) {
+    swprintf_s(buf, L"%.2f GB", static_cast<double>(bytes) / 1e9);
+  } else if (bytes >= 1000LL * 1000) {
+    swprintf_s(buf, L"%.0f MB", static_cast<double>(bytes) / 1e6);
+  } else if (bytes >= 1000LL) {
+    swprintf_s(buf, L"%.0f KB", static_cast<double>(bytes) / 1e3);
+  } else {
+    swprintf_s(buf, L"%lld B", bytes);
+  }
+  return buf;
+}
+
+std::vector<OfflineModelItem> listOfflineModelItems(const AppConfig& cfg,
+                                                    const ModelCatalog& cat,
+                                                    const std::wstring& modelsDirectory) {
+  std::vector<OfflineModelItem> items;
+  std::set<std::string> seen;
+
+  auto addOnnx = [&](const std::string& id, const std::wstring& label, OfflineModelGroup group,
+                     bool isDefault) {
+    if (id.empty() || !seen.insert(id).second) return;
+    const ModelSpec* spec = findModelSpec(cat, id);
+    const std::string dir = spec ? spec->dir : id;
+    const bool ready = modelDirReady(modelsDirectory, dir);
+    OfflineModelItem item;
+    item.id = id;
+    item.label = label.empty() ? widenUtf8(spec && !spec->display.empty() ? spec->display : id)
+                               : label;
+    item.group = group;
+    item.isVlm = false;
+    item.isDefault = isDefault;
+    item.ready = ready;
+    item.bytes = estimateModelBytes(cat, modelsDirectory, id, ready);
+    items.push_back(std::move(item));
+  };
+
+  for (const auto& c : cfg.structure) {
+    addOnnx(narrowUtf8(c.dir), c.label, OfflineModelGroup::Structure, c.isDefault);
+  }
+  for (const auto& c : cfg.det) {
+    addOnnx(narrowUtf8(c.dir), c.label, OfflineModelGroup::Det, c.isDefault);
+  }
+  for (const auto& c : cfg.rec) {
+    addOnnx(narrowUtf8(c.dir), c.label, OfflineModelGroup::Rec, c.isDefault);
+  }
+  if (!cfg.auxTableCls.empty()) {
+    addOnnx(cfg.auxTableCls, L"表格有线/无线分类 · " + widenUtf8(cfg.auxTableCls),
+            OfflineModelGroup::Aux, true);
+  }
+  if (!cfg.auxCellWired.empty()) {
+    addOnnx(cfg.auxCellWired, L"有线单元格检测 · " + widenUtf8(cfg.auxCellWired),
+            OfflineModelGroup::Aux, true);
+  }
+  if (!cfg.auxCellWireless.empty()) {
+    addOnnx(cfg.auxCellWireless, L"无线单元格检测 · " + widenUtf8(cfg.auxCellWireless),
+            OfflineModelGroup::Aux, true);
+  }
+
+  // Include any additional ONNX models declared in models.json not listed in config.json.
+  for (const auto& m : cat.models) {
+    if (m.id.empty() || seen.count(m.id) != 0) continue;
+    addOnnx(m.id, widenUtf8(m.display.empty() ? m.id : m.display), OfflineModelGroup::Aux, false);
+  }
+
+  // MinerU2.5-Pro VLM entry.
+  OfflineModelItem vlmItem;
+  vlmItem.id = cat.vlm.dir.empty() ? "MinerU2.5-Pro-1.2B" : cat.vlm.dir;
+  vlmItem.label = widenUtf8(vlmItem.id) + L"（VLM 多模态大模型）";
+  vlmItem.group = OfflineModelGroup::Vlm;
+  vlmItem.isVlm = true;
+  vlmItem.isDefault = false;
+  std::wstring vlmModel, vlmMmproj;
+  long long vlmBytes = 0;
+  if (probeVlmLocal(modelsDirectory, vlmModel, vlmMmproj, vlmBytes)) {
+    vlmItem.ready = true;
+    vlmItem.bytes = vlmBytes;
+  } else {
+    vlmItem.ready = false;
+    vlmItem.bytes = estimateVlmDownloadBytes(cat.vlm);
+  }
+  items.push_back(std::move(vlmItem));
+
+  return items;
+}
+
+OfflinePlan planOfflineBundle(const AppConfig& cfg, const ModelCatalog& cat,
+                              const std::wstring& exeDirectory,
+                              const std::wstring& modelsDirectory,
+                              OfflineModelPreset preset,
+                              const OfflineSelectionContext& sel) {
+  OfflinePlan plan;
+
+  auto addRecommendedOcr = [&]() {
+    pushUnique(plan.onnxModelIds, defaultChoiceDir(cfg.structure));
+    pushUnique(plan.onnxModelIds, defaultChoiceDir(cfg.det));
+    pushUnique(plan.onnxModelIds, defaultChoiceDir(cfg.rec));
+    pushUnique(plan.onnxModelIds, cfg.auxTableCls);
+    pushUnique(plan.onnxModelIds, cfg.auxCellWired);
+    pushUnique(plan.onnxModelIds, cfg.auxCellWireless);
+  };
+
+  if (preset == OfflineModelPreset::RecommendedOcr) {
+    addRecommendedOcr();
+    plan.includeVlm = false;
+  } else if (preset == OfflineModelPreset::FullWithVlm) {
+    addRecommendedOcr();
+    plan.includeVlm = true;
+  } else if (preset == OfflineModelPreset::CurrentSelection) {
+    const bool isVlmAlg = (sel.tableAlgorithm == 2 || sel.tableAlgorithm == 3);
+    if (isVlmAlg) {
+      plan.includeVlm = true;
+    } else {
+      const std::string s =
+          sel.structureModel.empty() ? defaultChoiceDir(cfg.structure) : sel.structureModel;
+      const std::string d = sel.detModel.empty() ? defaultChoiceDir(cfg.det) : sel.detModel;
+      const std::string r = sel.recModel.empty() ? defaultChoiceDir(cfg.rec) : sel.recModel;
+      pushUnique(plan.onnxModelIds, s);
+      pushUnique(plan.onnxModelIds, d);
+      pushUnique(plan.onnxModelIds, r);
+      pushUnique(plan.onnxModelIds, cfg.auxTableCls);
+      pushUnique(plan.onnxModelIds, cfg.auxCellWired);
+      pushUnique(plan.onnxModelIds, cfg.auxCellWireless);
+      plan.includeVlm = false;
+    }
+  }
+
+  return finalizeOfflinePlan(cat, exeDirectory, modelsDirectory, std::move(plan));
+}
+
+OfflinePlan planOfflineBundleCustom(const AppConfig& cfg, const ModelCatalog& cat,
+                                    const std::wstring& exeDirectory,
+                                    const std::wstring& modelsDirectory,
+                                    const OfflineCustomSelection& customSel) {
+  (void)cfg;
+  OfflinePlan plan;
+  for (const auto& id : customSel.onnxModelIds) {
+    pushUnique(plan.onnxModelIds, id);
+  }
+  plan.includeVlm = customSel.includeVlm;
+  return finalizeOfflinePlan(cat, exeDirectory, modelsDirectory, std::move(plan));
 }
 
 OfflineBuildResult buildOfflineBundle(const AppConfig& cfg, const ModelCatalog& cat,
@@ -701,8 +839,16 @@ OfflineBuildResult buildOfflineBundle(const AppConfig& cfg, const ModelCatalog& 
     }
   }
 
-  const OfflinePlan plan = planOfflineBundle(cfg, cat, req.exeDirectory, req.modelsDirectory,
-                                             req.preset, req.selection);
+  const OfflinePlan plan =
+      (req.preset == OfflineModelPreset::Custom)
+          ? planOfflineBundleCustom(cfg, cat, req.exeDirectory, req.modelsDirectory,
+                                    req.customSelection)
+          : planOfflineBundle(cfg, cat, req.exeDirectory, req.modelsDirectory, req.preset,
+                              req.selection);
+  if (plan.onnxModelIds.empty() && !plan.includeVlm) {
+    res.error = L"请至少选择一个要内置的模型。";
+    return res;
+  }
   const bool needDownload = !plan.missingOnnxIds.empty() || plan.missingVlm;
   const int dlSpan = needDownload ? 50 : 0;
   const int packBase = dlSpan;

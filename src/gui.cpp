@@ -247,8 +247,12 @@ constexpr int kOffHitNone = 0;
 constexpr int kOffHitClose = 1;
 constexpr int kOffHitPrimary = 2;
 constexpr int kOffHitSecondary = 3;
-constexpr int kOffHitPresetBase = 10;  // 10..12: 3 model presets
+constexpr int kOffHitQuickBase = 10;   // 10..15: 6 quick-select preset buttons
 constexpr int kOffHitFormatBase = 20;  // 20..21: Zip / Folder
+constexpr int kOffHitModelBase = 100;  // 100..: individual model toggle rows
+
+constexpr int kOffQuickCount = 6;
+constexpr int kOffGroupCount = 5;
 
 constexpr int kInpHitNone = 0;
 constexpr int kInpHitPrimary = 1;
@@ -1504,14 +1508,21 @@ struct AppState {
   bool offlineRunning = false;
   bool offlineDialogOpen = false;
   OfflineDialogPhase offlinePhase = OfflineDialogPhase::Config;
-  tr::OfflineModelPreset offlinePreset = tr::OfflineModelPreset::RecommendedOcr;
   tr::OfflineOutputFormat offlineFormat = tr::OfflineOutputFormat::Zip;
-  tr::OfflinePlan offlinePlans[3]{};
+  std::vector<tr::OfflineModelItem> offlineModelItems;
+  std::vector<bool> offlineModelChecked;
+  tr::OfflinePlan offlineCurrentPlan{};
+  int offlineActiveQuick = 0;  // 0..4 when matching a quick preset, -1 when custom
   int offlineDialogHot = kOffHitNone;
   int offlineDialogDown = kOffHitNone;
   D2D1_RECT_F offlineDialogRect{};
   D2D1_RECT_F offlineDialogCloseBtn{};
-  D2D1_RECT_F offlinePresetRects[3]{};
+  D2D1_RECT_F offlineQuickRects[kOffQuickCount]{};
+  D2D1_RECT_F offlineModelViewport{};
+  D2D1_RECT_F offlineGroupHeaderRects[kOffGroupCount]{};
+  std::vector<D2D1_RECT_F> offlineModelRowRects;
+  float offlineModelScrollY = 0.0f;
+  float offlineModelMaxScrollY = 0.0f;
   D2D1_RECT_F offlineFormatSegRects[2]{};
   D2D1_RECT_F offlineDialogPrimaryBtn{};
   D2D1_RECT_F offlineDialogSecondaryBtn{};
@@ -4250,8 +4261,9 @@ void layoutModals() {
 
   // One-click offline portable builder dialog (unified Fluent card-modal proportions).
   {
-    const float dlgW = std::min(528.0f, W - 40.0f);
-    const float dlgH = (g->offlinePhase == OfflineDialogPhase::Config) ? 454.0f : 300.0f;
+    const bool isConfig = (g->offlinePhase == OfflineDialogPhase::Config);
+    const float dlgW = isConfig ? std::min(620.0f, W - 40.0f) : std::min(528.0f, W - 40.0f);
+    const float dlgH = isConfig ? std::min(620.0f, H - 40.0f) : 300.0f;
     const float footerH = 58.0f;
     const float headerH = 52.0f;
     const float dcx = W * 0.5f, dcy = H * 0.5f;
@@ -4262,21 +4274,78 @@ void layoutModals() {
 
     const float padL = d.left + 22.0f;
     const float padR = d.right - 22.0f;
-    float py = d.top + headerH + 86.0f;
-    for (int i = 0; i < 3; ++i) {
-      g->offlinePresetRects[i] = D2D1::RectF(padL, py, padR, py + 58.0f);
-      py += 64.0f;
+
+    // Quick-select preset buttons row (below infoCard: headerH + 12 .. +54).
+    const float quickTop = d.top + headerH + 64.0f;
+    const float quickH = 28.0f;
+    const float quickGap = 6.0f;
+    const float quickAvailW = std::max(1.0f, padR - padL - quickGap * (kOffQuickCount - 1));
+    const float quickW = quickAvailW / static_cast<float>(kOffQuickCount);
+    for (int i = 0; i < kOffQuickCount; ++i) {
+      const float x0 = padL + static_cast<float>(i) * (quickW + quickGap);
+      g->offlineQuickRects[i] = D2D1::RectF(x0, quickTop, x0 + quickW, quickTop + quickH);
     }
-    const float fmtCardTop = py + 12.0f;
-    const float fmtCardBot = fmtCardTop + 52.0f;
+
+    // Bottom section above footer: format card (48px) + summary bar (26px).
+    const float fmtCardBot = d.bottom - footerH - 10.0f;
+    const float fmtCardTop = fmtCardBot - 48.0f;
     const float fmtTrackR = padR - 14.0f;
-    const float fmtTrackW = 248.0f;
+    const float fmtTrackW = 236.0f;
     const float fmtTrackL = fmtTrackR - fmtTrackW;
     const float fmtMidY = (fmtCardTop + fmtCardBot) * 0.5f;
     const float fmtSegW = (fmtTrackW - 6.0f) * 0.5f;
     for (int k = 0; k < 2; ++k) {
       const float x0 = fmtTrackL + 3.0f + static_cast<float>(k) * fmtSegW;
       g->offlineFormatSegRects[k] = D2D1::RectF(x0, fmtMidY - 13.0f, x0 + fmtSegW, fmtMidY + 13.0f);
+    }
+
+    // Scrollable model checklist viewport between quick row and summary bar.
+    const float vpTop = quickTop + quickH + 10.0f;
+    const float vpBot = std::max(vpTop + 60.0f, fmtCardTop - 34.0f);
+    g->offlineModelViewport = D2D1::RectF(padL, vpTop, padR, vpBot);
+
+    g->offlineModelRowRects.assign(g->offlineModelItems.size(), D2D1::RectF(0, 0, 0, 0));
+    for (int grp = 0; grp < kOffGroupCount; ++grp) {
+      g->offlineGroupHeaderRects[grp] = D2D1::RectF(0, 0, 0, 0);
+    }
+    const float rowR = padR - 8.0f;
+    const float rowH = 34.0f;
+    const float rowGap = 4.0f;
+    const float grpH = 22.0f;
+    float my = vpTop + 2.0f;
+    for (int grp = 0; grp < kOffGroupCount; ++grp) {
+      bool anyInGroup = false;
+      for (const auto& item : g->offlineModelItems) {
+        if (static_cast<int>(item.group) == grp) {
+          anyInGroup = true;
+          break;
+        }
+      }
+      if (!anyInGroup) continue;
+      if (my > vpTop + 4.0f) my += 6.0f;
+      g->offlineGroupHeaderRects[grp] = D2D1::RectF(padL, my, rowR, my + grpH);
+      my += grpH + 3.0f;
+      for (size_t i = 0; i < g->offlineModelItems.size(); ++i) {
+        if (static_cast<int>(g->offlineModelItems[i].group) != grp) continue;
+        g->offlineModelRowRects[i] = D2D1::RectF(padL, my, rowR, my + rowH);
+        my += rowH + rowGap;
+      }
+    }
+    const float totalListH = std::max(0.0f, (my - rowGap) - vpTop);
+    const float vpH = std::max(1.0f, vpBot - vpTop);
+    g->offlineModelMaxScrollY = std::max(0.0f, totalListH - vpH + 4.0f);
+    g->offlineModelScrollY = std::clamp(g->offlineModelScrollY, 0.0f, g->offlineModelMaxScrollY);
+    if (g->offlineModelScrollY > 0.0f) {
+      for (int grp = 0; grp < kOffGroupCount; ++grp) {
+        if (g->offlineGroupHeaderRects[grp].bottom > g->offlineGroupHeaderRects[grp].top) {
+          g->offlineGroupHeaderRects[grp].top -= g->offlineModelScrollY;
+          g->offlineGroupHeaderRects[grp].bottom -= g->offlineModelScrollY;
+        }
+      }
+      for (auto& r : g->offlineModelRowRects) {
+        r.top -= g->offlineModelScrollY;
+        r.bottom -= g->offlineModelScrollY;
+      }
     }
 
     const float bH = 34.0f, bGap = 10.0f, bPadR = 22.0f;
@@ -9803,6 +9872,8 @@ void paintResultPopup() {
                    IconKind::Check);
 }
 
+bool hasOfflineModelsSelected();
+
 void paintOfflineDialog() {
   if (!g->offlineDialogOpen) return;
   const D2D1_RECT_F& dlg = g->offlineDialogRect;
@@ -9837,66 +9908,151 @@ void paintOfflineDialog() {
   const float padR = dlg.right - 22.0f;
 
   // Runtime summary card
+  const float infoH = (g->offlinePhase == OfflineDialogPhase::Config) ? 42.0f : 46.0f;
   const D2D1_RECT_F infoCard =
-      D2D1::RectF(padL, dlg.top + headerH + 12.0f, padR, dlg.top + headerH + 58.0f);
+      D2D1::RectF(padL, dlg.top + headerH + 12.0f, padR, dlg.top + headerH + 12.0f + infoH);
   fillRound(infoCard, kRadiusInfoBar, g->theme.modalCardFill);
   strokeRound(infoCard, kRadiusInfoBar, 1.0f, g->theme.cardStroke);
   const std::wstring variantLabel = tr::variantDisplayName(tr::detectInstalledVariant(tr::exeDir()));
   drawText(L"当前程序 · v" APP_VERSION_W L" · " + variantLabel, g->fmtBodyStrong,
-           D2D1::RectF(infoCard.left + 14.0f, infoCard.top + 6.0f, infoCard.right - 14.0f,
-                       infoCard.top + 25.0f),
+           D2D1::RectF(infoCard.left + 14.0f, infoCard.top + 4.0f, infoCard.right - 14.0f,
+                       infoCard.top + 22.0f),
            g->theme.textPrimary);
-  drawText(L"将自动下载缺失模型、关闭启动检查更新，并打包成拷走即用的绿色离线版", g->fmtCaption,
-           D2D1::RectF(infoCard.left + 14.0f, infoCard.top + 26.0f, infoCard.right - 14.0f,
-                       infoCard.bottom - 6.0f),
+  drawText(L"自由勾选任意模型，将自动下载缺失项并打包成拷走即用的绿色离线版", g->fmtCaption,
+           D2D1::RectF(infoCard.left + 14.0f, infoCard.top + 22.0f, infoCard.right - 14.0f,
+                       infoCard.bottom - 4.0f),
            g->theme.textTertiary);
 
+  const bool hasSelected = hasOfflineModelsSelected();
+
   if (g->offlinePhase == OfflineDialogPhase::Config) {
-    drawText(L"选择内置模型套餐", g->fmtSection,
-             D2D1::RectF(padL, dlg.top + headerH + 66.0f, padR, dlg.top + headerH + 84.0f),
-             g->theme.textPrimary);
-
-    const wchar_t* presetTitles[3] = {
-        L"默认推荐 OCR 套装",
-        L"含 VLM 完整离线",
-        L"当前已选模型",
+    // Quick-select preset buttons row
+    const wchar_t* quickLabels[kOffQuickCount] = {
+        L"默认推荐", L"含 VLM", L"当前配置", L"仅本地已有", L"全选", L"清空",
     };
-    const int curPreset = static_cast<int>(g->offlinePreset);
-    for (int i = 0; i < 3; ++i) {
-      const D2D1_RECT_F& r = g->offlinePresetRects[i];
-      const bool sel = (curPreset == i);
-      const bool hot = (g->offlineDialogHot == kOffHitPresetBase + i);
-      const bool down = hot && (g->offlineDialogDown == kOffHitPresetBase + i);
-      fillRound(r, kRadiusInfoBar,
-                sel ? g->theme.accentSubtle
-                    : (down ? g->theme.ctrlPressed
-                            : (hot ? g->theme.ctrlHover : g->theme.modalCardFill)));
-      strokeRound(r, kRadiusInfoBar, sel ? 1.5f : 1.0f,
-                  sel ? g->theme.accent : g->theme.cardStroke);
-
-      // Radio indicator
-      const float rcx = r.left + 20.0f;
-      const float rcy = (r.top + r.bottom) * 0.5f;
-      setBrush(sel ? g->theme.accent : g->theme.ctrlStroke);
-      g->dc->DrawEllipse(D2D1::Ellipse(D2D1::Point2F(rcx, rcy), 7.5f, 7.5f), g->brush,
-                         sel ? 2.0f : 1.25f);
-      if (sel) {
-        setBrush(g->theme.accent);
-        g->dc->FillEllipse(D2D1::Ellipse(D2D1::Point2F(rcx, rcy), 3.8f, 3.8f), g->brush);
-      }
-
-      drawText(presetTitles[i], g->fmtBodyStrong,
-               D2D1::RectF(r.left + 38.0f, r.top + 8.0f, r.right - 14.0f, r.top + 28.0f),
-               sel ? g->theme.accent : g->theme.textPrimary);
-      const std::wstring& sub = g->offlinePlans[i].summaryText;
-      drawText(sub.empty() ? L"正在计算模型信息…" : sub, g->fmtCaption,
-               D2D1::RectF(r.left + 38.0f, r.top + 29.0f, r.right - 14.0f, r.bottom - 6.0f),
-               g->theme.textSecondary);
+    for (int i = 0; i < kOffQuickCount; ++i) {
+      const D2D1_RECT_F& qr = g->offlineQuickRects[i];
+      const bool active = (g->offlineActiveQuick == i);
+      const bool hot = (g->offlineDialogHot == kOffHitQuickBase + i);
+      const bool down = hot && (g->offlineDialogDown == kOffHitQuickBase + i);
+      fillRound(qr, kRadiusCtrl,
+                active ? g->theme.accentSubtle
+                       : (down ? g->theme.ctrlPressed
+                               : (hot ? g->theme.ctrlHover : g->theme.ctrlFill)));
+      strokeRound(qr, kRadiusCtrl, active ? 1.25f : 1.0f,
+                  active ? g->theme.accent : g->theme.ctrlStroke);
+      drawText(quickLabels[i], g->fmtCaptionWrapCenter, qr,
+               active ? g->theme.accent : g->theme.textPrimary);
     }
 
+    // Scrollable grouped model checklist
+    const wchar_t* groupTitles[kOffGroupCount] = {
+        L"表格结构模型", L"文本检测模型", L"文本识别模型", L"表格辅助模型", L"多模态大模型 (VLM)",
+    };
+    const D2D1_RECT_F& vp = g->offlineModelViewport;
+    g->dc->PushAxisAlignedClip(vp, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+
+    for (int grp = 0; grp < kOffGroupCount; ++grp) {
+      const D2D1_RECT_F& gr = g->offlineGroupHeaderRects[grp];
+      if (gr.bottom > gr.top && gr.bottom >= vp.top && gr.top <= vp.bottom) {
+        int grpTotal = 0;
+        int grpSel = 0;
+        for (size_t i = 0; i < g->offlineModelItems.size(); ++i) {
+          if (static_cast<int>(g->offlineModelItems[i].group) != grp) continue;
+          ++grpTotal;
+          if (i < g->offlineModelChecked.size() && g->offlineModelChecked[i]) ++grpSel;
+        }
+        const std::wstring grpTitle = std::wstring(groupTitles[grp]) + L"  (" +
+                                      std::to_wstring(grpSel) + L"/" + std::to_wstring(grpTotal) +
+                                      L")";
+        drawText(grpTitle, g->fmtSection, gr, g->theme.textSecondary);
+      }
+
+      for (size_t i = 0; i < g->offlineModelItems.size(); ++i) {
+        const auto& item = g->offlineModelItems[i];
+        if (static_cast<int>(item.group) != grp) continue;
+        if (i >= g->offlineModelRowRects.size()) continue;
+        const D2D1_RECT_F& r = g->offlineModelRowRects[i];
+        if (r.bottom < vp.top || r.top > vp.bottom) continue;
+
+        const bool checked = (i < g->offlineModelChecked.size() && g->offlineModelChecked[i]);
+        const bool hot = (g->offlineDialogHot == kOffHitModelBase + static_cast<int>(i));
+        const bool down = hot && (g->offlineDialogDown == kOffHitModelBase + static_cast<int>(i));
+
+        fillRound(r, kRadiusCtrl,
+                  checked ? g->theme.accentSubtle
+                          : (down ? g->theme.ctrlPressed
+                                  : (hot ? g->theme.ctrlHover : g->theme.modalCardFill)));
+        strokeRound(r, kRadiusCtrl, checked ? 1.25f : 1.0f,
+                    checked ? g->theme.accent : g->theme.cardStroke);
+
+        // Checkbox (16x16 rounded square)
+        const float cbSize = 15.0f;
+        const float cbL = r.left + 12.0f;
+        const float cbT = (r.top + r.bottom - cbSize) * 0.5f;
+        const D2D1_RECT_F cbRect = D2D1::RectF(cbL, cbT, cbL + cbSize, cbT + cbSize);
+        if (checked) {
+          fillRound(cbRect, 3.5f, g->theme.accent);
+          setBrush(g->theme.textOnAccent);
+          const float cx = cbL + cbSize * 0.5f;
+          const float cy = cbT + cbSize * 0.5f;
+          g->dc->DrawLine(D2D1::Point2F(cx - 3.8f, cy + 0.2f), D2D1::Point2F(cx - 1.1f, cy + 3.0f),
+                          g->brush, 1.8f);
+          g->dc->DrawLine(D2D1::Point2F(cx - 1.1f, cy + 3.0f), D2D1::Point2F(cx + 4.0f, cy - 2.8f),
+                          g->brush, 1.8f);
+        } else {
+          fillRound(cbRect, 3.5f, g->theme.ctrlFill);
+          strokeRound(cbRect, 3.5f, 1.2f, hot ? g->theme.textSecondary : g->theme.ctrlStroke);
+        }
+
+        // Right-side size text + readiness badge
+        const float sizeW = 62.0f;
+        const float badgeW = 48.0f;
+        const float sizeL = r.right - 10.0f - sizeW;
+        const float badgeL = sizeL - 6.0f - badgeW;
+        const float badgeT = (r.top + r.bottom - 18.0f) * 0.5f;
+        const D2D1_RECT_F badgeRect = D2D1::RectF(badgeL, badgeT, badgeL + badgeW, badgeT + 18.0f);
+        if (item.ready) {
+          fillRound(badgeRect, 4.0f, g->theme.successBg);
+          drawText(L"已就绪", g->fmtCaptionWrapCenter, badgeRect, g->theme.successAccent);
+        } else {
+          fillRound(badgeRect, 4.0f, g->theme.warnBg);
+          drawText(L"需下载", g->fmtCaptionWrapCenter, badgeRect, g->theme.warnAccent);
+        }
+
+        drawText(tr::formatOfflineBytes(item.bytes), g->fmtCaptionWrapCenter,
+                 D2D1::RectF(sizeL, r.top, r.right - 10.0f, r.bottom), g->theme.textSecondary);
+
+        // Model label
+        drawText(item.label, checked ? g->fmtBodyStrong : g->fmtBody,
+                 D2D1::RectF(cbL + cbSize + 10.0f, r.top, badgeL - 8.0f, r.bottom),
+                 checked ? g->theme.textPrimary : g->theme.textSecondary);
+      }
+    }
+    g->dc->PopAxisAlignedClip();
+
+    // Scrollbar thumb
+    if (g->offlineModelMaxScrollY > 0.5f && vp.bottom > vp.top) {
+      const float vpH = std::max(1.0f, vp.bottom - vp.top);
+      const float totalH = vpH + g->offlineModelMaxScrollY;
+      const float thumbH = std::max(26.0f, vpH * (vpH / totalH));
+      const float frac = g->offlineModelScrollY / g->offlineModelMaxScrollY;
+      const float thumbY = vp.top + frac * (vpH - thumbH);
+      D2D1_RECT_F thumbRect = D2D1::RectF(padR - 4.0f, thumbY, padR, thumbY + thumbH);
+      fillRound(thumbRect, 2.0f, g->theme.scrollThumb);
+    }
+
+    // Live summary bar above format card
+    const float fmtCardBot = dlg.bottom - footerH - 10.0f;
+    const float fmtCardTop = fmtCardBot - 48.0f;
+    const D2D1_RECT_F sumRect = D2D1::RectF(padL + 2.0f, fmtCardTop - 28.0f, padR, fmtCardTop - 4.0f);
+    const std::wstring& sumText = g->offlineCurrentPlan.summaryText;
+    drawText(sumText.empty() ? L"正在计算模型信息…" : sumText,
+             hasSelected ? g->fmtCaption : g->fmtBodyStrong, sumRect,
+             hasSelected ? g->theme.textSecondary : g->theme.warnAccent);
+
     // Output format segmented card
-    const float fmtTop = g->offlinePresetRects[2].bottom + 12.0f;
-    const D2D1_RECT_F fmtCard = D2D1::RectF(padL, fmtTop, padR, fmtTop + 52.0f);
+    const D2D1_RECT_F fmtCard = D2D1::RectF(padL, fmtCardTop, padR, fmtCardBot);
     fillRound(fmtCard, kRadiusInfoBar, g->theme.modalCardFill);
     strokeRound(fmtCard, kRadiusInfoBar, 1.0f, g->theme.cardStroke);
 
@@ -9905,12 +10061,12 @@ void paintOfflineDialog() {
     const D2D1_RECT_F track = D2D1::RectF(trackL, g->offlineFormatSegRects[0].top - 2.0f, trackR,
                                           g->offlineFormatSegRects[0].bottom + 2.0f);
     drawText(L"输出形式", g->fmtBodyStrong,
-             D2D1::RectF(fmtCard.left + 14.0f, fmtCard.top + 8.0f, trackL - 10.0f,
-                         fmtCard.top + 27.0f),
+             D2D1::RectF(fmtCard.left + 14.0f, fmtCard.top + 6.0f, trackL - 10.0f,
+                         fmtCard.top + 24.0f),
              g->theme.textPrimary);
     drawText(L"大体积模型采用零压缩直存，打包极快", g->fmtCaption,
-             D2D1::RectF(fmtCard.left + 14.0f, fmtCard.top + 27.0f, trackL - 10.0f,
-                         fmtCard.bottom - 6.0f),
+             D2D1::RectF(fmtCard.left + 14.0f, fmtCard.top + 24.0f, trackL - 10.0f,
+                         fmtCard.bottom - 5.0f),
              g->theme.textTertiary);
     fillRound(track, kRadiusCtrl, g->theme.segTrackFill);
     strokeRound(track, kRadiusCtrl, 1.0f, g->theme.cardStroke);
@@ -10018,10 +10174,16 @@ void paintOfflineDialog() {
                      g->offlineDialogDown == kOffHitSecondary &&
                          g->offlineDialogHot == kOffHitSecondary);
   }
-  paintModalButton(g->offlineDialogPrimaryBtn, priLabel, priAccent,
-                   g->offlineDialogHot == kOffHitPrimary,
-                   g->offlineDialogDown == kOffHitPrimary &&
-                       g->offlineDialogHot == kOffHitPrimary);
+  if (g->offlinePhase == OfflineDialogPhase::Config && !hasSelected) {
+    fillRound(g->offlineDialogPrimaryBtn, kRadiusCtrl, g->theme.ctrlDisabled);
+    strokeRound(g->offlineDialogPrimaryBtn, kRadiusCtrl, 1.0f, g->theme.cardStroke);
+    drawText(priLabel, g->fmtBodyCenter, g->offlineDialogPrimaryBtn, g->theme.textTertiary);
+  } else {
+    paintModalButton(g->offlineDialogPrimaryBtn, priLabel, priAccent,
+                     g->offlineDialogHot == kOffHitPrimary,
+                     g->offlineDialogDown == kOffHitPrimary &&
+                         g->offlineDialogHot == kOffHitPrimary);
+  }
 }
 
 void paintSettings() {
@@ -10707,13 +10869,24 @@ int hitUpdateDialogElement(float x, float y) {
 int hitOfflineDialogElement(float x, float y) {
   if (!g->offlineDialogOpen) return kOffHitNone;
   if (ptInRect(g->offlineDialogCloseBtn, x, y)) return kOffHitClose;
-  if (ptInRect(g->offlineDialogPrimaryBtn, x, y)) return kOffHitPrimary;
+  if (ptInRect(g->offlineDialogPrimaryBtn, x, y)) {
+    if (g->offlinePhase != OfflineDialogPhase::Config || hasOfflineModelsSelected()) {
+      return kOffHitPrimary;
+    }
+  }
   if (g->offlineDialogSecondaryBtn.right > g->offlineDialogSecondaryBtn.left &&
       ptInRect(g->offlineDialogSecondaryBtn, x, y))
     return kOffHitSecondary;
   if (g->offlinePhase == OfflineDialogPhase::Config) {
-    for (int i = 0; i < 3; ++i) {
-      if (ptInRect(g->offlinePresetRects[i], x, y)) return kOffHitPresetBase + i;
+    for (int i = 0; i < kOffQuickCount; ++i) {
+      if (ptInRect(g->offlineQuickRects[i], x, y)) return kOffHitQuickBase + i;
+    }
+    if (ptInRect(g->offlineModelViewport, x, y)) {
+      for (size_t i = 0; i < g->offlineModelRowRects.size(); ++i) {
+        if (ptInRect(g->offlineModelRowRects[i], x, y)) {
+          return kOffHitModelBase + static_cast<int>(i);
+        }
+      }
     }
     for (int k = 0; k < 2; ++k) {
       if (ptInRect(g->offlineFormatSegRects[k], x, y)) return kOffHitFormatBase + k;
@@ -12061,15 +12234,106 @@ tr::OfflineSelectionContext currentOfflineSelection() {
   return sel;
 }
 
+bool hasOfflineModelsSelected() {
+  for (bool c : g->offlineModelChecked) {
+    if (c) return true;
+  }
+  return false;
+}
+
+tr::OfflineCustomSelection buildCustomOfflineSelection() {
+  tr::OfflineCustomSelection out;
+  const size_t n = std::min(g->offlineModelItems.size(), g->offlineModelChecked.size());
+  for (size_t i = 0; i < n; ++i) {
+    if (!g->offlineModelChecked[i]) continue;
+    const auto& item = g->offlineModelItems[i];
+    if (item.isVlm) {
+      out.includeVlm = true;
+    } else {
+      out.onnxModelIds.push_back(item.id);
+    }
+  }
+  return out;
+}
+
+std::vector<bool> computeOfflineQuickMask(int quickIdx, const tr::ModelCatalog& cat) {
+  std::vector<bool> mask(g->offlineModelItems.size(), false);
+  if (quickIdx == 5) return mask;  // 清空
+  if (quickIdx == 4) {
+    mask.assign(g->offlineModelItems.size(), true);  // 全选
+    return mask;
+  }
+  if (quickIdx == 3) {
+    for (size_t i = 0; i < g->offlineModelItems.size(); ++i) {
+      mask[i] = g->offlineModelItems[i].ready;  // 仅本地已有
+    }
+    return mask;
+  }
+  tr::OfflineModelPreset preset = tr::OfflineModelPreset::RecommendedOcr;
+  if (quickIdx == 1) preset = tr::OfflineModelPreset::FullWithVlm;
+  if (quickIdx == 2) preset = tr::OfflineModelPreset::CurrentSelection;
+  const tr::OfflinePlan p = tr::planOfflineBundle(
+      g_config, cat, tr::exeDir(), g->modelsDir, preset, currentOfflineSelection());
+  for (size_t i = 0; i < g->offlineModelItems.size(); ++i) {
+    const auto& item = g->offlineModelItems[i];
+    if (item.isVlm) {
+      mask[i] = p.includeVlm;
+    } else {
+      mask[i] = (std::find(p.onnxModelIds.begin(), p.onnxModelIds.end(), item.id) !=
+                 p.onnxModelIds.end());
+    }
+  }
+  return mask;
+}
+
+void refreshOfflinePlanFromChecks() {
+  tr::ModelCatalog cat;
+  tr::loadModelCatalog(cat);
+  const tr::OfflineCustomSelection customSel = buildCustomOfflineSelection();
+  g->offlineCurrentPlan =
+      tr::planOfflineBundleCustom(g_config, cat, tr::exeDir(), g->modelsDir, customSel);
+
+  g->offlineActiveQuick = -1;
+  for (int q = 0; q < 5; ++q) {
+    if (g->offlineModelChecked == computeOfflineQuickMask(q, cat)) {
+      g->offlineActiveQuick = q;
+      break;
+    }
+  }
+}
+
+void applyOfflineQuickPreset(int quickIdx) {
+  tr::ModelCatalog cat;
+  tr::loadModelCatalog(cat);
+  g->offlineModelChecked = computeOfflineQuickMask(quickIdx, cat);
+  refreshOfflinePlanFromChecks();
+}
+
 void refreshOfflinePlans() {
   tr::ModelCatalog cat;
   tr::loadModelCatalog(cat);
-  const std::wstring exeD = tr::exeDir();
-  const tr::OfflineSelectionContext sel = currentOfflineSelection();
-  for (int i = 0; i < 3; ++i) {
-    g->offlinePlans[i] = tr::planOfflineBundle(
-        g_config, cat, exeD, g->modelsDir, static_cast<tr::OfflineModelPreset>(i), sel);
+
+  // Preserve previous selection by model id if the list was already initialized.
+  std::map<std::string, bool> prevChecked;
+  const bool hadPrev =
+      !g->offlineModelItems.empty() && g->offlineModelItems.size() == g->offlineModelChecked.size();
+  if (hadPrev) {
+    for (size_t i = 0; i < g->offlineModelItems.size(); ++i) {
+      prevChecked[g->offlineModelItems[i].id] = g->offlineModelChecked[i];
+    }
   }
+
+  g->offlineModelItems = tr::listOfflineModelItems(g_config, cat, g->modelsDir);
+  if (!hadPrev) {
+    g->offlineModelChecked = computeOfflineQuickMask(0, cat);
+  } else {
+    g->offlineModelChecked.assign(g->offlineModelItems.size(), false);
+    for (size_t i = 0; i < g->offlineModelItems.size(); ++i) {
+      auto it = prevChecked.find(g->offlineModelItems[i].id);
+      if (it != prevChecked.end()) g->offlineModelChecked[i] = it->second;
+    }
+  }
+  refreshOfflinePlanFromChecks();
 }
 
 void openOfflineDialog() {
@@ -12080,6 +12344,7 @@ void openOfflineDialog() {
   if (!g->offlineRunning) {
     g->offlinePhase = OfflineDialogPhase::Config;
     g->offlineErrorMessage.clear();
+    g->offlineModelScrollY = 0.0f;
     refreshOfflinePlans();
   }
   g->offlineDialogOpen = true;
@@ -12098,11 +12363,13 @@ void closeOfflineDialog() {
 }
 
 bool pickOfflineOutputPath(std::wstring& outPath) {
-  const wchar_t* presetTag = L"ocr";
-  if (g->offlinePreset == tr::OfflineModelPreset::FullWithVlm) {
+  const wchar_t* presetTag = L"custom";
+  if (g->offlineActiveQuick == 0) {
+    presetTag = L"ocr";
+  } else if (g->offlineActiveQuick == 1) {
     presetTag = L"full";
-  } else if (g->offlinePreset == tr::OfflineModelPreset::CurrentSelection) {
-    presetTag = L"custom";
+  } else if (g->offlineActiveQuick == 4) {
+    presetTag = L"all";
   }
   const std::wstring baseName =
       std::wstring(L"Snap2Excel-PP-v" APP_VERSION_W L"-offline-") + presetTag;
@@ -12172,6 +12439,10 @@ bool pickOfflineOutputPath(std::wstring& outPath) {
 
 void startOfflineBuild() {
   if (g->offlineRunning) return;
+  if (!hasOfflineModelsSelected()) {
+    setInfoBar(InfoSeverity::Warning, L"请至少勾选一个要内置的模型。");
+    return;
+  }
   if (g->offlineWorker.joinable()) g->offlineWorker.join();
 
   std::wstring outPath;
@@ -12181,9 +12452,10 @@ void startOfflineBuild() {
   req.exeDirectory = tr::exeDir();
   req.modelsDirectory = g->modelsDir;
   req.outputPath = outPath;
-  req.preset = g->offlinePreset;
+  req.preset = tr::OfflineModelPreset::Custom;
   req.format = g->offlineFormat;
   req.selection = currentOfflineSelection();
+  req.customSelection = buildCustomOfflineSelection();
   req.appVersion = APP_VERSION_STRING;
 
   g->offlineRunning = true;
@@ -15802,14 +16074,21 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
         if (b != kOffHitNone && b == down) {
           if (b == kOffHitClose) {
             closeOfflineDialog();
-          } else if (b >= kOffHitPresetBase && b < kOffHitPresetBase + 3) {
-            g->offlinePreset = static_cast<tr::OfflineModelPreset>(b - kOffHitPresetBase);
+          } else if (b >= kOffHitQuickBase && b < kOffHitQuickBase + kOffQuickCount) {
+            applyOfflineQuickPreset(b - kOffHitQuickBase);
+          } else if (b >= kOffHitModelBase &&
+                     b < kOffHitModelBase + static_cast<int>(g->offlineModelItems.size())) {
+            const size_t idx = static_cast<size_t>(b - kOffHitModelBase);
+            if (idx < g->offlineModelChecked.size()) {
+              g->offlineModelChecked[idx] = !g->offlineModelChecked[idx];
+              refreshOfflinePlanFromChecks();
+            }
           } else if (b >= kOffHitFormatBase && b < kOffHitFormatBase + 2) {
             g->offlineFormat = static_cast<tr::OfflineOutputFormat>(b - kOffHitFormatBase);
           } else if (b == kOffHitPrimary) {
             switch (g->offlinePhase) {
               case OfflineDialogPhase::Config:
-                startOfflineBuild();
+                if (hasOfflineModelsSelected()) startOfflineBuild();
                 break;
               case OfflineDialogPhase::Running:
                 cancelOfflineBuild();
@@ -16095,8 +16374,27 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
         }
         return 0;
       }
-      if (g->closeDialogOpen || g->updateDialogOpen || g->offlineDialogOpen || g->inputModal.open)
+      if (g->offlineDialogOpen) {
+        if (g->offlinePhase == OfflineDialogPhase::Config && g->offlineModelMaxScrollY > 0.5f) {
+          POINT pt{GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)};
+          ScreenToClient(hwnd, &pt);
+          D2D1_POINT_2F dp = clientPxToDip(pt);
+          if (ptInRect(g->offlineModelViewport, dp.x, dp.y)) {
+            int delta = GET_WHEEL_DELTA_WPARAM(wParam);
+            float step = (delta > 0 ? -1.0f : 1.0f) * 52.0f;
+            float next =
+                std::clamp(g->offlineModelScrollY + step, 0.0f, g->offlineModelMaxScrollY);
+            if (next != g->offlineModelScrollY) {
+              g->offlineModelScrollY = next;
+              layoutModals();
+              g->offlineDialogHot = hitOfflineDialogElement(dp.x, dp.y);
+              InvalidateRect(hwnd, nullptr, FALSE);
+            }
+          }
+        }
         return 0;
+      }
+      if (g->closeDialogOpen || g->updateDialogOpen || g->inputModal.open) return 0;
       POINT pt{GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)};
       ScreenToClient(hwnd, &pt);
       D2D1_POINT_2F dp = clientPxToDip(pt);
@@ -16464,7 +16762,7 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
           closeOfflineDialog();
         } else if (wParam == VK_RETURN) {
           if (g->offlinePhase == OfflineDialogPhase::Config) {
-            startOfflineBuild();
+            if (hasOfflineModelsSelected()) startOfflineBuild();
           } else if (g->offlinePhase == OfflineDialogPhase::Done) {
             revealOfflineOutput();
           } else if (g->offlinePhase == OfflineDialogPhase::Error) {
