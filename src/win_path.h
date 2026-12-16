@@ -79,23 +79,26 @@ inline std::wstring toWin32LongPath(const std::wstring& path) {
 // boundary knows the path, so the reason is produced here rather than re-probed there).
 inline bool readFileBytes(const std::wstring& path, std::string& out,
                           std::wstring* why = nullptr) {
-  auto fail = [&](const wchar_t* reason) {
+  auto fail = [&](const std::wstring& reason) {
     if (why) *why = reason;
     out.clear();
     return false;
   };
   const std::wstring winPath = toWin32LongPath(path);
-  HANDLE h = CreateFileW(winPath.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING,
-                         FILE_ATTRIBUTE_NORMAL, nullptr);
+  HANDLE h = CreateFileW(winPath.c_str(), GENERIC_READ,
+                         FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr,
+                         OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
   if (h == INVALID_HANDLE_VALUE) {
     const DWORD e = GetLastError();
     if (e == ERROR_FILE_NOT_FOUND || e == ERROR_PATH_NOT_FOUND)
       return fail(L"文件不存在或路径无效");
+    if (e == ERROR_INVALID_NAME || e == ERROR_BAD_PATHNAME)
+      return fail(L"文件名或路径包含无效字符");
     if (e == ERROR_FILENAME_EXCED_RANGE) return fail(L"文件路径过长");
     if (e == ERROR_ACCESS_DENIED) return fail(L"没有访问权限");
     if (e == ERROR_SHARING_VIOLATION || e == ERROR_LOCK_VIOLATION)
       return fail(L"文件正被其他程序占用");
-    return fail(L"无法打开文件");
+    return fail(L"无法打开文件（错误码 " + std::to_wstring(e) + L"）");
   }
   LARGE_INTEGER size{};
   if (!GetFileSizeEx(h, &size)) {
@@ -123,7 +126,7 @@ inline bool readFileBytes(const std::wstring& path, std::string& out,
 // receives a short Chinese reason suitable for an error message.
 inline bool writeFileBytes(const std::wstring& path, const void* data, size_t size,
                            std::wstring* why = nullptr) {
-  auto fail = [&](const wchar_t* reason) {
+  auto fail = [&](const std::wstring& reason) {
     if (why) *why = reason;
     return false;
   };
@@ -134,11 +137,13 @@ inline bool writeFileBytes(const std::wstring& path, const void* data, size_t si
     const DWORD e = GetLastError();
     if (e == ERROR_ACCESS_DENIED) return fail(L"没有写入权限");
     if (e == ERROR_PATH_NOT_FOUND || e == ERROR_FILE_NOT_FOUND) return fail(L"路径不存在");
+    if (e == ERROR_INVALID_NAME || e == ERROR_BAD_PATHNAME)
+      return fail(L"文件名或路径包含无效字符");
     if (e == ERROR_FILENAME_EXCED_RANGE) return fail(L"文件路径过长");
     if (e == ERROR_SHARING_VIOLATION || e == ERROR_LOCK_VIOLATION)
       return fail(L"文件正被其他程序占用");
     if (e == ERROR_DISK_FULL || e == ERROR_HANDLE_DISK_FULL) return fail(L"磁盘空间不足");
-    return fail(L"无法创建文件");
+    return fail(L"无法创建文件（错误码 " + std::to_wstring(e) + L"）");
   }
   const char* p = (const char*)data;
   size_t done = 0;
