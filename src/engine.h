@@ -87,31 +87,21 @@ inline HardwareProfile detectHardwareProfile() {
     hp.availRamMB = (uint64_t)(ms.ullAvailPhys / (1024ULL * 1024ULL));
   }
 
-  hp.lowMemory = (hp.availRamMB > 0 && hp.availRamMB < 3072ULL);
+  hp.lowMemory = (hp.availRamMB > 0 && hp.availRamMB < 2048ULL);
   hp.highMemory = (hp.availRamMB >= 8192ULL);
   hp.allowParallelBranches = !hp.lowMemory && hp.physicalCores >= 4;
-
-  if (hp.allowParallelBranches) {
-    hp.tableBranchThreads = std::clamp(hp.perfCores / 2, 1, 6);
-  } else {
-    hp.tableBranchThreads = std::clamp(hp.perfCores, 1, 8);
-  }
+  hp.tableBranchThreads = std::clamp(hp.perfCores, 1, 8);
+  hp.detHighResLimit = 1440;
 
   const bool hasSmt = hp.logicalCores > hp.physicalCores;
   if (hp.lowMemory) {
     hp.recWorkers = std::clamp(hp.physicalCores, 1, 2);
-    hp.detHighResLimit = 1280;
     hp.onednnCacheCapacity = 50;
-  } else if (hp.highMemory) {
-    const int smtTarget = hasSmt ? (hp.perfCores + hp.perfCores / 2) : hp.perfCores;
-    hp.recWorkers = std::clamp(std::max(hp.physicalCores, smtTarget), 2, 16);
-    hp.detHighResLimit = 1440;
-    hp.onednnCacheCapacity = 200;
   } else {
     const int smtTarget = hasSmt ? (hp.perfCores + hp.perfCores / 2) : hp.perfCores;
-    hp.recWorkers = std::clamp(smtTarget, 1, 6);
-    hp.detHighResLimit = 1440;
-    hp.onednnCacheCapacity = 100;
+    const int maxWorkers = hp.highMemory ? 16 : 8;
+    hp.recWorkers = std::clamp(std::max(hp.physicalCores, smtTarget), 2, maxWorkers);
+    hp.onednnCacheCapacity = hp.highMemory ? 200 : 100;
   }
   return hp;
 }
@@ -247,6 +237,7 @@ struct OpenVinoApi {
   using ShapeFreeFn = Status(__cdecl*)(OvShape*);
   using CoreGetAvailDevsFn = Status(__cdecl*)(const OvCoreOpaque*, OvAvailableDevices*);
   using AvailDevsFreeFn = void(__cdecl*)(OvAvailableDevices*);
+  using CoreGetPropertyFn = Status(__cdecl*)(const OvCoreOpaque*, const char*, const char*, char**);
   using CoreReadModelUniFn = Status(__cdecl*)(const OvCoreOpaque*, const wchar_t*, const wchar_t*,
                                               OvModelOpaque**);
   using ModelReshapeSingleFn = Status(__cdecl*)(const OvModelOpaque*, OvPartialShape);
@@ -260,7 +251,11 @@ struct OpenVinoApi {
   HMODULE openclDll = nullptr;
   OvCoreOpaque* core = nullptr;
   bool ready = false;
+  bool gpuProbed = false;
   bool gpuAvailable = false;
+  bool gpuIsIntegrated = false;
+  std::mutex gpuProbeMutex;
+  std::wstring exeDir;
   std::string cacheDirUtf8;
 
   CoreCreateFn coreCreate = nullptr;
@@ -288,6 +283,7 @@ struct OpenVinoApi {
   ShapeFreeFn shapeFree = nullptr;
   CoreGetAvailDevsFn coreGetAvailDevs = nullptr;
   AvailDevsFreeFn availDevsFree = nullptr;
+  CoreGetPropertyFn coreGetProperty = nullptr;
   CoreReadModelUniFn coreReadModelUni = nullptr;
   ModelReshapeSingleFn modelReshapeSingle = nullptr;
   ModelFreeFn modelFree = nullptr;
@@ -298,6 +294,63 @@ struct OpenVinoApi {
   static OpenVinoApi& instance() {
     static OpenVinoApi api;
     return api;
+  }
+
+  void ensureGpuProbed() {
+    std::lock_guard<std::mutex> lock(gpuProbeMutex);
+    if (gpuProbed) return;
+    gpuProbed = true;
+    if (!ready || !core || !coreGetAvailDevs || !availDevsFree ||
+        !fileExistsNearExe(L"openvino_intel_gpu_plugin.dll")) {
+      return;
+    }
+    DWORD prevErrMode = 0;
+    const bool errModeSet =
+        SetThreadErrorMode(SEM_FAILCRITICALERRORS | SEM_NOOPENFILEERRORBOX, &prevErrMode) != 0;
+    struct ErrModeGuard {
+      DWORD prev;
+      bool active;
+      ~ErrModeGuard() {
+        if (active) SetThreadErrorMode(prev, nullptr);
+      }
+    } errModeGuard{prevErrMode, errModeSet};
+
+    // Pre-load our bundled Khronos OpenCL 3.0 ICD loader next to the exe when present
+    // so machines with a newer GPU driver but an outdated System32\OpenCL.dll can still
+    // use OpenVINO Intel GPU. Probed lazily so pure-CPU runs never initialize OpenCL drivers.
+    HMODULE hOpenCl = nullptr;
+    const std::wstring localOpenCl = exeDir.empty() ? std::wstring() : exeDir + L"\\OpenCL.dll";
+    if (!localOpenCl.empty() &&
+        GetFileAttributesW(localOpenCl.c_str()) != INVALID_FILE_ATTRIBUTES) {
+      hOpenCl = LoadLibraryExW(localOpenCl.c_str(), nullptr,
+                               LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR |
+                                   LOAD_LIBRARY_SEARCH_DEFAULT_DIRS);
+    }
+    if (!hOpenCl) {
+      hOpenCl = LoadLibraryExW(L"OpenCL.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
+    }
+    if (hOpenCl && GetProcAddress(hOpenCl, "clCreateBufferWithProperties") != nullptr) {
+      openclDll = hOpenCl;
+      OvAvailableDevices devs{};
+      if (coreGetAvailDevs(core, &devs) == kOk) {
+        for (size_t i = 0; i < devs.size; ++i) {
+          if (devs.devices && devs.devices[i] && std::strncmp(devs.devices[i], "GPU", 3) == 0) {
+            gpuAvailable = true;
+            break;
+          }
+        }
+        availDevsFree(&devs);
+      }
+      if (gpuAvailable && coreGetProperty) {
+        char* devType = nullptr;
+        if (coreGetProperty(core, "GPU", "DEVICE_TYPE", &devType) == kOk && devType) {
+          gpuIsIntegrated = (std::strcmp(devType, "integrated") == 0);
+          freeStr(devType);
+        }
+      }
+    } else if (hOpenCl) {
+      FreeLibrary(hOpenCl);
+    }
   }
 
  private:
@@ -313,8 +366,9 @@ struct OpenVinoApi {
       }
     } errModeGuard{prevErrMode, errModeSet};
 
-    const std::wstring dir = exeDirPath();
-    const std::wstring path = dir.empty() ? std::wstring(L"openvino_c.dll") : dir + L"\\openvino_c.dll";
+    exeDir = exeDirPath();
+    const std::wstring path =
+        exeDir.empty() ? std::wstring(L"openvino_c.dll") : exeDir + L"\\openvino_c.dll";
     if (GetFileAttributesW(path.c_str()) == INVALID_FILE_ATTRIBUTES) return;
     dll = LoadLibraryExW(path.c_str(), nullptr,
                          LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_DEFAULT_DIRS);
@@ -351,6 +405,7 @@ struct OpenVinoApi {
     if (!ok) return;
     load(coreGetAvailDevs, "ov_core_get_available_devices");
     load(availDevsFree, "ov_available_devices_free");
+    load(coreGetProperty, "ov_core_get_property");
     load(coreReadModelUni, "ov_core_read_model_unicode");
     load(modelReshapeSingle, "ov_model_reshape_single_input");
     load(modelFree, "ov_model_free");
@@ -359,43 +414,10 @@ struct OpenVinoApi {
     load(partialShapeFree, "ov_partial_shape_free");
     if (coreCreate(&core) == kOk && core != nullptr) {
       ready = true;
-      if (!dir.empty()) {
-        const std::wstring cdir = dir + L"\\ov_cache";
+      if (!exeDir.empty()) {
+        const std::wstring cdir = exeDir + L"\\ov_cache";
         CreateDirectoryW(cdir.c_str(), nullptr);
         cacheDirUtf8 = narrowUtf8(cdir);
-      }
-      if (coreGetAvailDevs && availDevsFree && fileExistsNearExe(L"openvino_intel_gpu_plugin.dll")) {
-        // Pre-load our bundled Khronos OpenCL 3.0 ICD loader next to the exe when present
-        // so machines with a newer GPU driver but an outdated System32\OpenCL.dll can still
-        // use OpenVINO Intel GPU. If neither copy exports OpenCL 3.0's
-        // clCreateBufferWithProperties, skip GPU probing cleanly without loading the plugin.
-        HMODULE hOpenCl = nullptr;
-        const std::wstring localOpenCl = dir.empty() ? std::wstring() : dir + L"\\OpenCL.dll";
-        if (!localOpenCl.empty() &&
-            GetFileAttributesW(localOpenCl.c_str()) != INVALID_FILE_ATTRIBUTES) {
-          hOpenCl = LoadLibraryExW(localOpenCl.c_str(), nullptr,
-                                   LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR |
-                                       LOAD_LIBRARY_SEARCH_DEFAULT_DIRS);
-        }
-        if (!hOpenCl) {
-          hOpenCl = LoadLibraryExW(L"OpenCL.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
-        }
-        if (hOpenCl && GetProcAddress(hOpenCl, "clCreateBufferWithProperties") != nullptr) {
-          openclDll = hOpenCl;
-          OvAvailableDevices devs{};
-          if (coreGetAvailDevs(core, &devs) == kOk) {
-            for (size_t i = 0; i < devs.size; ++i) {
-              if (devs.devices && devs.devices[i] &&
-                  std::strncmp(devs.devices[i], "GPU", 3) == 0) {
-                gpuAvailable = true;
-                break;
-              }
-            }
-            availDevsFree(&devs);
-          }
-        } else if (hOpenCl) {
-          FreeLibrary(hOpenCl);
-        }
       }
     }
   }
@@ -458,8 +480,15 @@ inline bool ortDmlEpAvailable() {
 }
 
 inline bool openVinoGpuAvailable() {
-  return detail::fileExistsNearExe(L"openvino_intel_gpu_plugin.dll") &&
-         detail::OpenVinoApi::instance().gpuAvailable;
+  if (!detail::fileExistsNearExe(L"openvino_intel_gpu_plugin.dll")) return false;
+  auto& ov = detail::OpenVinoApi::instance();
+  ov.ensureGpuProbed();
+  return ov.gpuAvailable;
+}
+
+inline bool openVinoGpuIsIntegrated() {
+  if (!openVinoGpuAvailable()) return false;
+  return detail::OpenVinoApi::instance().gpuIsIntegrated;
 }
 
 // Compatibility name kept for recognizer.cpp / gui.cpp callers: true when the bundled
@@ -546,7 +575,11 @@ class Engine {
           return;
         }
       } else if (isCell) {
-        if (tryBuildOpenVino(numThreads, true, "f32")) {
+        // On integrated Intel GPUs (unified system RAM), dynamic RT-DETR-L on OpenCL pins
+        // ~470+ MB of shared RAM and is slower than ORT CPU MLAS (~1.75s load+infer, 187 MB).
+        // Reserve OpenVINO GPU cell_det for discrete Intel Arc GPUs or explicit GPU mode.
+        if ((opt.device == PaddleDevice::Gpu || !openVinoGpuIsIntegrated()) &&
+            tryBuildOpenVino(numThreads, true, "f32")) {
           usingGpu_ = true;
           return;
         }
@@ -611,8 +644,14 @@ class Engine {
           usingGpu_ = false;
           usingCuda_ = false;
         }
-      } else if (openVinoGpuAvailable()) {
-        buildOpenVinoIntelGpu();
+      } else {
+        // Avoid probing/loading OpenCL drivers in Auto mode unless an explicit static-shape
+        // Intel GPU fast-path engine (e.g. RecModel >=96 boxes or extreme-tall DetModel) asks
+        // for it; dynamic models (det, cell_det, table_cls, SLANet) stay on fast low-RAM CPU.
+        const bool wantsOvGpu = !opt.staticInputShape.empty();
+        if (wantsOvGpu && openVinoGpuAvailable()) {
+          buildOpenVinoIntelGpu();
+        }
       }
     }
 
@@ -671,15 +710,25 @@ class Engine {
     outNames.reserve(outputNames_.size());
     for (const auto& n : outputNames_) outNames.push_back(n.c_str());
 
+    Ort::RunOptions runOpts{nullptr};
+    if (!usingGpu_) {
+      runOpts = Ort::RunOptions{};
+      runOpts.AddConfigEntry("memory.enable_memory_arena_shrinkage", "cpu:0");
+    }
     std::vector<Ort::Value> ortOuts;
     try {
-      ortOuts = session_->Run(Ort::RunOptions{nullptr}, inNames.data(), inVals.data(),
+      ortOuts = session_->Run(runOpts, inNames.data(), inVals.data(),
                               inVals.size(), outNames.data(), outNames.size());
     } catch (const Ort::Exception&) {
       if (!usingCuda_) throw;
       fallbackFromCuda();
       if (ov_) return runOpenVino(inputs);
-      ortOuts = session_->Run(Ort::RunOptions{nullptr}, inNames.data(), inVals.data(),
+      Ort::RunOptions cpuRunOpts{nullptr};
+      if (!usingGpu_) {
+        cpuRunOpts = Ort::RunOptions{};
+        cpuRunOpts.AddConfigEntry("memory.enable_memory_arena_shrinkage", "cpu:0");
+      }
+      ortOuts = session_->Run(cpuRunOpts, inNames.data(), inVals.data(),
                               inVals.size(), outNames.data(), outNames.size());
     }
 
@@ -694,7 +743,7 @@ class Engine {
   }
 
   // Zero-allocation single-input/single-output path: reuses `out.data` capacity across calls.
-  void runSingleInto(const Tensor& in, Tensor& out) {
+  void runSingleInto(const Tensor& in, Tensor& out, bool shrinkCpuArena = false) {
     if (inputNames_.size() != 1) throw std::runtime_error("model expects != 1 input");
     if (outputNames_.size() != 1) throw std::runtime_error("model expects != 1 output");
     if (ov_) {
@@ -709,9 +758,14 @@ class Engine {
         memInfo, const_cast<float*>(in.data.data()), in.data.size(), shp.data(), shp.size());
     const char* inName = inputNames_[0].c_str();
     const char* outName = outputNames_[0].c_str();
+    Ort::RunOptions runOpts{nullptr};
+    if (shrinkCpuArena && !usingGpu_) {
+      runOpts = Ort::RunOptions{};
+      runOpts.AddConfigEntry("memory.enable_memory_arena_shrinkage", "cpu:0");
+    }
     std::vector<Ort::Value> ortOuts;
     try {
-      ortOuts = session_->Run(Ort::RunOptions{nullptr}, &inName, &inVal, 1, &outName, 1);
+      ortOuts = session_->Run(runOpts, &inName, &inVal, 1, &outName, 1);
     } catch (const Ort::Exception&) {
       if (!usingCuda_) throw;
       fallbackFromCuda();
@@ -742,7 +796,8 @@ class Engine {
   }
 
   // Creates an independent inference session for concurrent worker execution (e.g. RecModel).
-  // Separate 1-thread ORT sessions avoid CPU memory-arena mutex contention across workers.
+  // Separate 1-thread ORT sessions avoid CPU memory-arena mutex contention across workers while
+  // sharing prepacked weights across all clones via `prepacked_`.
   Engine clone() const {
     if (ov_) {
       Engine e(*this);
@@ -766,10 +821,15 @@ class Engine {
     so.SetInterOpNumThreads(1);
     const int numThreads = opt_.threads > 0 ? opt_.threads : detectPhysicalCores();
     so.SetIntraOpNumThreads(numThreads);
-    if (numThreads == 1) {
-      so.AddConfigEntry("session.intra_op.allow_spinning", "0");
+    so.AddConfigEntry("session.intra_op.allow_spinning", "0");
+    so.AddConfigEntry("session.inter_op.allow_spinning", "0");
+    so.AddConfigEntry("session.use_device_allocator_for_initializers", "1");
+    if (e.prepacked_) {
+      e.session_ = std::make_shared<Ort::Session>(detail::sharedOrtEnv(), onnxPath_.c_str(), so,
+                                                  *e.prepacked_);
+    } else {
+      e.session_ = std::make_shared<Ort::Session>(detail::sharedOrtEnv(), onnxPath_.c_str(), so);
     }
-    e.session_ = std::make_shared<Ort::Session>(detail::sharedOrtEnv(), onnxPath_.c_str(), so);
     return e;
   }
 
@@ -816,9 +876,15 @@ class Engine {
       }
     } else {
       so.SetIntraOpNumThreads(numThreads);
-      if (numThreads == 1) {
-        so.AddConfigEntry("session.intra_op.allow_spinning", "0");
+      so.AddConfigEntry("session.intra_op.allow_spinning", "0");
+      so.AddConfigEntry("session.inter_op.allow_spinning", "0");
+      so.AddConfigEntry("session.force_spinning_stop", "1");
+      so.AddConfigEntry("session.use_device_allocator_for_initializers", "1");
+      if (!prepacked_) {
+        prepacked_ = std::make_shared<Ort::PrepackedWeightsContainer>();
       }
+      return std::make_shared<Ort::Session>(detail::sharedOrtEnv(), onnxPath_.c_str(), so,
+                                            *prepacked_);
     }
     return std::make_shared<Ort::Session>(detail::sharedOrtEnv(), onnxPath_.c_str(), so);
   }
@@ -826,7 +892,10 @@ class Engine {
   bool tryBuildOpenVino(int numThreads, bool useGpu = false, const char* precHint = "f32") {
     auto& ov = detail::OpenVinoApi::instance();
     if (!ov.ready || !ov.core) return false;
-    if (useGpu && !ov.gpuAvailable) return false;
+    if (useGpu) {
+      ov.ensureGpuProbed();
+      if (!ov.gpuAvailable) return false;
+    }
     static std::mutex ovCompileMutex;
     std::lock_guard<std::mutex> lock(ovCompileMutex);
     detail::OvCompiledModelOpaque* compiled = nullptr;
@@ -870,9 +939,12 @@ class Engine {
       }
     } else {
       const std::string thrStr = std::to_string(numThreads);
-      st = ov.compileFileUni(ov.core, onnxPath_.c_str(), "CPU", 4, &compiled,
+      st = ov.compileFileUni(ov.core, onnxPath_.c_str(), "CPU", 10, &compiled,
                              "INFERENCE_PRECISION_HINT", precHint,
-                             "INFERENCE_NUM_THREADS", thrStr.c_str());
+                             "INFERENCE_NUM_THREADS", thrStr.c_str(),
+                             "NUM_STREAMS", "1",
+                             "CPU_RUNTIME_CACHE_CAPACITY", "0",
+                             "ENABLE_MMAP", "YES");
     }
     if (st != detail::OpenVinoApi::kOk || !compiled) return false;
     detail::OvInferRequestOpaque* req = nullptr;
@@ -1060,6 +1132,7 @@ class Engine {
 
   std::wstring onnxPath_;
   EngineOptions opt_;
+  mutable std::shared_ptr<Ort::PrepackedWeightsContainer> prepacked_;
   std::shared_ptr<Ort::Session> session_;
   std::shared_ptr<detail::OvModelHolder> ov_;
   std::shared_ptr<detail::OvModelHolder> ovParentRef_;

@@ -76,7 +76,8 @@ class ClsModel {
       }
     }
 
-    Tensor out = eng_.runSingle(in);
+    Tensor out;
+    eng_.runSingleInto(in, out, /*shrinkCpuArena=*/true);
     int best = 0;
     for (int i = 1; i < (int)out.data.size(); ++i)
       if (out.data[i] > out.data[best]) best = i;
@@ -241,6 +242,15 @@ class OcrPipeline {
         refine_(refine) {}
 
   void setRefine(bool refine) { refine_ = refine; }
+  void setReuseModels(bool reuse) {
+    reuseModels_ = reuse;
+    if (!reuse) {
+      det_.reset();
+      rec_.reset();
+      highAccRec_.reset();
+    }
+  }
+  void releaseDet() { det_.reset(); }
   void setHighAccRecDir(const std::string& dir) {
     if (highAccRecDir_ != dir) {
       highAccRecDir_ = dir;
@@ -279,6 +289,7 @@ class OcrPipeline {
     // Pre-detected polygons from an unscaled autoOrient probe on the exact same image,
     // avoiding a duplicate DetModel inference pass.
     const std::vector<std::vector<cv::Point>>* precomputedPolys = nullptr;
+    bool deferRecRelease = false;   // keep rec_ loaded across postprocess re-OCR until caller resets ocr
   };
 
   // `refinePolys` runs on the detected polygons before cropping; the caller uses it
@@ -321,7 +332,9 @@ class OcrPipeline {
         StageTimer rt("run_det");
         polys = detectTextPolys(bgr, cancel, refinePolys, &scores);
       }
-      if (!reuseModels_) det_.reset();
+      if (!reuseModels_ || longSide > 1600) {
+        det_.reset();
+      }
     }
     if (cancel && cancel->load()) return {};
     polys = sortQuadBoxes(polys);
@@ -432,7 +445,7 @@ class OcrPipeline {
             if (onRecProgress) onRecProgress(done, all);
           });
       if (ordered.empty() && total > 0) {
-        if (!reuseModels_) rec_.reset();
+        if (!reuseModels_ && !runOpt.deferRecRelease) rec_.reset();
         return {};
       }
       for (int k = 0; k < total; ++k) results[order[k].idx] = std::move(ordered[(size_t)k]);
@@ -598,7 +611,7 @@ class OcrPipeline {
         }
       }
     }
-    if (!reuseModels_) rec_.reset();
+    if (!reuseModels_ && !runOpt.deferRecRelease) rec_.reset();
 
     std::vector<OcrBox> out;
     for (int i = 0; i < (int)polys.size(); ++i) {

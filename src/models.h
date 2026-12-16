@@ -643,7 +643,8 @@ class RecModel {
 
   Result recognize(const cv::Mat& crop) {
     Tensor in = recPreprocessOne(crop, cfg_);
-    Tensor out = eng_.runSingle(in);
+    Tensor out;
+    eng_.runSingleInto(in, out, /*shrinkCpuArena=*/true);
     return decodeRow(out.data.data(), out.shape[1], out.shape[2]);
   }
 
@@ -669,7 +670,8 @@ class RecModel {
     if (crop.empty()) return {};
     cv::Mat sharp = enhanceRecCrop(crop);
     Tensor in = recPreprocessOne(sharp, cfg_, cv::INTER_CUBIC);
-    Tensor out = eng_.runSingle(in);
+    Tensor out;
+    eng_.runSingleInto(in, out, /*shrinkCpuArena=*/true);
     return decodeRow(out.data.data(), out.shape[1], out.shape[2]);
   }
 
@@ -760,10 +762,10 @@ class RecModel {
     // than CPU on dense 600-box tables, single cached kernel blob forever), while keeping
     // any wide crops (> imgW) on exact ORT CPU so Golden titles stay 100% bit-exact.
     const bool canOvGpuStatic =
-        !eng_.usingGpu() &&
+        total >= 96 && !eng_.usingGpu() &&
         (opt_.device == PaddleDevice::Gpu || opt_.device == PaddleDevice::Auto) &&
         !ortCudaEpAvailable(opt_.gpuId) && openVinoGpuAvailable();
-    if (canOvGpuStatic && total >= 96) {
+    if (canOvGpuStatic) {
       const int imgW = cfg_.imgW;
       const int medW = imgW * 2;  // 640 px static bucket for medium-wide lines
       std::vector<int> stdIdx;
@@ -797,7 +799,8 @@ class RecModel {
           // Only spin up the 640px static GPU bucket when there are enough medium-wide crops
           // to amortize warm load; otherwise fold them into the multi-worker CPU pool.
           bool useGpu640 = false;
-          if ((int)medIdx.size() >= 32) {
+          const int minMedForGpu640 = openVinoGpuIsIntegrated() ? 128 : 32;
+          if ((int)medIdx.size() >= minMedForGpu640) {
             if (!gpuStatic640Eng_) {
               EngineOptions gopt640 = opt_;
               gopt640.staticInputShape = {kMedBatch, cfg_.imgC, cfg_.imgH, medW};
@@ -851,7 +854,8 @@ class RecModel {
                   if (k >= nCpu) return;
                   const int origIdx = cpuIdx[(size_t)k];
                   recPreprocessOneInto(crops[(size_t)origIdx], cfg_, in, resizedBuf);
-                  eng->runSingleInto(in, res);
+                  const bool shrink = (in.shape[3] > cfg_.imgW) || (k + cpuWorkers >= nCpu);
+                  eng->runSingleInto(in, res, shrink);
                   out[(size_t)origIdx] = decodeRow(res.data.data(), res.shape[1], res.shape[2]);
                   const int d = ++done;
                   if (onProgress) onProgress(d, total);
@@ -974,7 +978,8 @@ class RecModel {
         const int i = next.fetch_add(1);
         if (i >= total) return;
         recPreprocessOneInto(crops[(size_t)i], cfg_, in, resizedBuf);
-        eng->runSingleInto(in, res);
+        const bool shrink = (in.shape[3] > cfg_.imgW) || (i + workers >= total);
+        eng->runSingleInto(in, res, shrink);
         out[(size_t)i] = decodeRow(res.data.data(), res.shape[1], res.shape[2]);
         const int d = ++done;
         if (onProgress) onProgress(d, total);
@@ -1033,7 +1038,8 @@ class RecModel {
         if (crop.empty()) continue;
         cv::Mat sharp = enhanceRecCrop(crop);
         recPreprocessOneInto(sharp, cfg_, in, resizedBuf, cv::INTER_CUBIC);
-        eng->runSingleInto(in, res);
+        const bool shrink = (in.shape[3] > cfg_.imgW) || (i + workers >= total);
+        eng->runSingleInto(in, res, shrink);
         out[(size_t)i] = decodeRow(res.data.data(), res.shape[1], res.shape[2]);
       }
     };

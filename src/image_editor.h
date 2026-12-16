@@ -357,44 +357,49 @@ inline cv::Mat buildTextAndGridGuard(const cv::Mat& bgr, const cv::Mat& gray) {
   });
 
   // Subtract thick blobs (>= 7x7) first so large gray watermarks are never mistaken for rules.
-  cv::Mat invGray = 255 - gray;
-  cv::Mat lineBin;
-  cv::threshold(invGray, lineBin, 18, 255, cv::THRESH_BINARY);
-  cv::Mat thickBlobs, thinOnly, thinDil;
+  cv::Mat tmp, lineBin, thickBlobs, thinOnly, thinDil;
+  tmp = 255 - gray;
+  cv::threshold(tmp, lineBin, 18, 255, cv::THRESH_BINARY);
+  tmp.release();
   cv::morphologyEx(lineBin, thickBlobs, cv::MORPH_OPEN,
                    cv::getStructuringElement(cv::MORPH_RECT, cv::Size(7, 7)));
   cv::subtract(lineBin, thickBlobs, thinOnly);
+  lineBin.release();
+  thickBlobs.release();
   // Dilate 3x3 before long H/V rule opening so slightly skewed (1..2.5 deg) scanned table rules
   // are still recognized, then intersect back with thinOnly to keep exact 1-2px rule thickness.
   cv::dilate(thinOnly, thinDil, cv::getStructuringElement(cv::MORPH_RECT, cv::Size(3, 3)));
 
   const int hk = std::clamp(w / 16, 28, 120);
   const int vk = std::clamp(h / 16, 26, 110);
-  cv::Mat hLines, vLines, closeH5, closeV5, localVDiff, localHDiff, localVBin, localHBin, crispH, crispV;
-  cv::morphologyEx(thinDil, hLines, cv::MORPH_OPEN,
+  cv::morphologyEx(thinDil, tmp, cv::MORPH_OPEN,
                    cv::getStructuringElement(cv::MORPH_RECT, cv::Size(hk, 1)));
-  cv::morphologyEx(thinDil, vLines, cv::MORPH_OPEN,
+  cv::bitwise_and(tmp, thinOnly, tmp);
+  cv::bitwise_or(guard, tmp, guard);
+  cv::morphologyEx(thinDil, tmp, cv::MORPH_OPEN,
                    cv::getStructuringElement(cv::MORPH_RECT, cv::Size(1, vk)));
-  cv::bitwise_and(hLines, thinOnly, hLines);
-  cv::bitwise_and(vLines, thinOnly, vLines);
+  thinDil.release();
+  cv::bitwise_and(tmp, thinOnly, tmp);
+  thinOnly.release();
+  cv::bitwise_or(guard, tmp, guard);
   // 1D local morphological contrast catches 1-2px sub-header cell dividers even inside shaded
   // header rows (e.g. gray=215 divider inside a gray=233 header cell).
-  cv::morphologyEx(gray, closeH5, cv::MORPH_CLOSE,
+  cv::Mat tmp2;
+  cv::morphologyEx(gray, tmp, cv::MORPH_CLOSE,
                    cv::getStructuringElement(cv::MORPH_RECT, cv::Size(5, 1)));
-  cv::morphologyEx(gray, closeV5, cv::MORPH_CLOSE,
-                   cv::getStructuringElement(cv::MORPH_RECT, cv::Size(1, 5)));
-  cv::subtract(closeH5, gray, localVDiff);
-  cv::subtract(closeV5, gray, localHDiff);
-  cv::threshold(localVDiff, localVBin, 9, 255, cv::THRESH_BINARY);
-  cv::threshold(localHDiff, localHBin, 9, 255, cv::THRESH_BINARY);
-  cv::morphologyEx(localVBin, crispV, cv::MORPH_OPEN,
+  cv::subtract(tmp, gray, tmp);
+  cv::threshold(tmp, tmp, 9, 255, cv::THRESH_BINARY);
+  cv::morphologyEx(tmp, tmp2, cv::MORPH_OPEN,
                    cv::getStructuringElement(cv::MORPH_RECT, cv::Size(1, 16)));
-  cv::morphologyEx(localHBin, crispH, cv::MORPH_OPEN,
+  cv::bitwise_or(guard, tmp2, guard);
+
+  cv::morphologyEx(gray, tmp, cv::MORPH_CLOSE,
+                   cv::getStructuringElement(cv::MORPH_RECT, cv::Size(1, 5)));
+  cv::subtract(tmp, gray, tmp);
+  cv::threshold(tmp, tmp, 9, 255, cv::THRESH_BINARY);
+  cv::morphologyEx(tmp, tmp2, cv::MORPH_OPEN,
                    cv::getStructuringElement(cv::MORPH_RECT, cv::Size(16, 1)));
-  cv::bitwise_or(guard, hLines, guard);
-  cv::bitwise_or(guard, vLines, guard);
-  cv::bitwise_or(guard, crispH, guard);
-  cv::bitwise_or(guard, crispV, guard);
+  cv::bitwise_or(guard, tmp2, guard);
   return guard;
 }
 
@@ -1987,11 +1992,15 @@ inline bool detectAndRemovePeriodicWatermark(cv::Mat& img, const cv::Mat& /*bg*/
     const int dftH = cv::getOptimalDFTSize(rh + maxLY);
     cv::Mat padded = cv::Mat::zeros(dftH, dftW, CV_32F);
     R.copyTo(padded(cv::Rect(0, 0, rw, rh)));
+    R.release();
+    darkText.release();
 
-    cv::Mat freq, power, ac;
+    cv::Mat freq, ac;
     cv::dft(padded, freq, cv::DFT_COMPLEX_OUTPUT);
-    cv::mulSpectrums(freq, freq, power, 0, true);
-    cv::dft(power, ac, cv::DFT_INVERSE | cv::DFT_REAL_OUTPUT | cv::DFT_SCALE);
+    padded.release();
+    cv::mulSpectrums(freq, freq, freq, 0, true);
+    cv::dft(freq, ac, cv::DFT_INVERSE | cv::DFT_REAL_OUTPUT | cv::DFT_SCALE);
+    freq.release();
 
     const float ac0 = ac.at<float>(0, 0);
     if (ac0 <= 1e-3f) return false;

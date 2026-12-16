@@ -124,6 +124,7 @@ using DetFn = std::function<std::vector<std::vector<cv::Point>>(const cv::Mat&, 
 using RecFn = std::function<std::vector<std::pair<std::string, double>>(const std::vector<cv::Mat>&)>;
 
 inline cv::Mat downscaleToLongSide(const cv::Mat& bgr, int maxSide) {
+  if (maxSide <= 0) return bgr;
   const int m = std::max(bgr.rows, bgr.cols);
   if (m <= maxSide) return bgr;
   const double s = (double)maxSide / (double)m;

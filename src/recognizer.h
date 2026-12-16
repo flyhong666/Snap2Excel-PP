@@ -469,6 +469,10 @@ class Recognizer {
   // Safe to call between runs; the next run() reloads them. No-op otherwise.
   void releaseModels() const;
 
+  // Updates model residency policy in place; setting `reuse = false` immediately releases
+  // any cached predictors and switches subsequent runs to non-overlapping stage lifetimes.
+  void setReuseModels(bool reuse);
+
   // Replaces the on-demand model provisioner. The GUI uses this so a long-lived
   // recognizer picks up the current run's download callback instead of a stale one.
   void setProvision(ProvisionFn provision);

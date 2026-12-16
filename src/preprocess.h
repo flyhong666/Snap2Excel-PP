@@ -756,48 +756,43 @@ inline cv::Mat maybeRemoveColoredOverlays(const cv::Mat& bgr, PreprocessInfo* in
   const int h = bgr.rows, w = bgr.cols;
   if (h < 120 || w < 120) return bgr;
 
-  cv::Mat gray;
-  cv::cvtColor(bgr, gray, cv::COLOR_BGR2GRAY);
-
-  // Per-channel saturated ink masks (0=Blue, 1=Green, 2=Red). Separating by dominant
-  // channel ensures pastel yellow highlighters never block red/blue stamps or annotations
-  // drawn on top of them, and prevents adjacent red annotations and blue checkmarks from
-  // merging into a single component with a mismatched dominant channel.
-  cv::Mat darkNeutral = cv::Mat::zeros(h, w, CV_8U);
-  cv::Mat chRaw[3];
+  // Zero-allocation pre-scan: clean grayscale/neutral tables exit immediately without
+  // allocating gray, darkNeutral, or 3 full-resolution channel masks.
   int chCounts[3] = {0, 0, 0};
-  for (int c = 0; c < 3; ++c) chRaw[c] = cv::Mat::zeros(h, w, CV_8U);
-
   for (int y = 0; y < h; ++y) {
     const uchar* bp = bgr.ptr<uchar>(y);
-    const uchar* gp = gray.ptr<uchar>(y);
-    uchar* dnp = darkNeutral.ptr<uchar>(y);
-    uchar* cp0 = chRaw[0].ptr<uchar>(y);
-    uchar* cp1 = chRaw[1].ptr<uchar>(y);
-    uchar* cp2 = chRaw[2].ptr<uchar>(y);
     for (int x = 0; x < w; ++x) {
       const int b = bp[3 * x], g = bp[3 * x + 1], r = bp[3 * x + 2];
-      const int mx = std::max({b, g, r});
       const int mn = std::min({b, g, r});
-      const int chroma = mx - mn;
-      if (gp[x] < 150 && chroma < 30) dnp[x] = 255;
-
       const int rDom = r - std::max(g, b);
       const int bDom = b - std::max(r, g);
       const int gDom = g - std::max(r, b);
       if (rDom >= 36 && mn <= 205 && rDom * 255 >= 48 * std::max(1, r)) {
-        cp2[x] = 255;
         ++chCounts[2];
       } else if (bDom >= 42 && mn <= 205 && bDom * 255 >= 55 * std::max(1, b)) {
-        cp0[x] = 255;
         ++chCounts[0];
       } else if (gDom >= 42 && mn <= 185 && gDom * 255 >= 55 * std::max(1, g)) {
-        cp1[x] = 255;
         ++chCounts[1];
       }
     }
   }
   if (chCounts[0] + chCounts[1] + chCounts[2] < 80) return bgr;
+
+  cv::Mat gray;
+  cv::cvtColor(bgr, gray, cv::COLOR_BGR2GRAY);
+
+  cv::Mat darkNeutral = cv::Mat::zeros(h, w, CV_8U);
+  for (int y = 0; y < h; ++y) {
+    const uchar* bp = bgr.ptr<uchar>(y);
+    const uchar* gp = gray.ptr<uchar>(y);
+    uchar* dnp = darkNeutral.ptr<uchar>(y);
+    for (int x = 0; x < w; ++x) {
+      if (gp[x] < 150) {
+        const int b = bp[3 * x], g = bp[3 * x + 1], r = bp[3 * x + 2];
+        if (std::max({b, g, r}) - std::min({b, g, r}) < 30) dnp[x] = 255;
+      }
+    }
+  }
 
   // Neutral dark table grid lines (H and V).
   const int hk = std::max(30, w / 10);
@@ -807,8 +802,10 @@ inline cv::Mat maybeRemoveColoredOverlays(const cv::Mat& bgr, PreprocessInfo* in
                    cv::getStructuringElement(cv::MORPH_RECT, cv::Size(hk, 1)));
   cv::morphologyEx(darkNeutral, vlines, cv::MORPH_OPEN,
                    cv::getStructuringElement(cv::MORPH_RECT, cv::Size(1, vk)));
+  darkNeutral.release();
   cv::bitwise_or(hlines, vlines, grid);
   cv::dilate(grid, gridDil, cv::getStructuringElement(cv::MORPH_RECT, cv::Size(5, 5)));
+  grid.release();
 
   // Neutral dark table text (excluding grid lines).
   cv::Mat darkText = cv::Mat::zeros(h, w, CV_8U);
@@ -824,8 +821,11 @@ inline cv::Mat maybeRemoveColoredOverlays(const cv::Mat& bgr, PreprocessInfo* in
       if (gp[x] < 95 && chroma < 28) dtp[x] = 255;
     }
   }
+  gray.release();
+  gridDil.release();
   cv::Mat darkTextDil;
   cv::dilate(darkText, darkTextDil, cv::getStructuringElement(cv::MORPH_RECT, cv::Size(3, 3)));
+  darkText.release();
 
   struct EraseJob {
     int domCh = 2;
@@ -840,15 +840,38 @@ inline cv::Mat maybeRemoveColoredOverlays(const cv::Mat& bgr, PreprocessInfo* in
   for (int domCh = 0; domCh < 3; ++domCh) {
     if (chCounts[domCh] < 40) continue;
 
+    // Build only the active channel's saturated ink mask (0=Blue, 1=Green, 2=Red).
+    cv::Mat chRaw = cv::Mat::zeros(h, w, CV_8U);
+    for (int y = 0; y < h; ++y) {
+      const uchar* bp = bgr.ptr<uchar>(y);
+      uchar* cp = chRaw.ptr<uchar>(y);
+      for (int x = 0; x < w; ++x) {
+        const int b = bp[3 * x], g = bp[3 * x + 1], r = bp[3 * x + 2];
+        const int mn = std::min({b, g, r});
+        const int rDom = r - std::max(g, b);
+        const int bDom = b - std::max(r, g);
+        const int gDom = g - std::max(r, b);
+        if (rDom >= 36 && mn <= 205 && rDom * 255 >= 48 * std::max(1, r)) {
+          if (domCh == 2) cp[x] = 255;
+        } else if (bDom >= 42 && mn <= 205 && bDom * 255 >= 55 * std::max(1, b)) {
+          if (domCh == 0) cp[x] = 255;
+        } else if (gDom >= 42 && mn <= 185 && gDom * 255 >= 55 * std::max(1, g)) {
+          if (domCh == 1) cp[x] = 255;
+        }
+      }
+    }
+
     // Exclude solid saturated banners/diagrams of this hue (without letting pastel
     // cell fills/highlighters hide saturated ink overlays of another hue).
     cv::Mat fillOpen, fillGuard;
-    cv::morphologyEx(chRaw[domCh], fillOpen, cv::MORPH_OPEN,
+    cv::morphologyEx(chRaw, fillOpen, cv::MORPH_OPEN,
                      cv::getStructuringElement(cv::MORPH_RECT, cv::Size(11, 11)));
     cv::dilate(fillOpen, fillGuard, cv::getStructuringElement(cv::MORPH_RECT, cv::Size(9, 9)));
+    fillOpen.release();
 
-    cv::Mat colStroke = chRaw[domCh].clone();
+    cv::Mat colStroke = std::move(chRaw);
     colStroke.setTo(0, fillGuard);
+    fillGuard.release();
     if (cv::countNonZero(colStroke) < 40) continue;
 
     // Separate long horizontal colored strikethrough lines that cross vertical grid

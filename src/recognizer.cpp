@@ -977,7 +977,9 @@ namespace {
 ModelEngineOptions defaultEngineOptions() {
   ModelEngineOptions o;
   o.det.enableOnednn = true;
-  o.cell.enableOnednn = true;
+  // RT-DETR-L cell_det loads 2.4x faster and uses ~330 MB less RAM on ORT CPU MLAS than
+  // OpenVINO CPU while matching FP32 box coordinates; keep OpenVINO CPU for DBNet det.
+  o.cell.enableOnednn = false;
   const char* env = std::getenv("SNAP2EXCEL_ONEDNN");
   if (!env || !*env) return o;
   const std::string list = env;
@@ -1058,20 +1060,14 @@ Recognizer::Recognizer(const ModelDirs& dirs, ProvisionFn provision, bool reuseM
   // Skip Paddle GPU probing for backends that never touch paddle_inference.dll so VLM and
   // Tencent Cloud runs do not trigger delay-loading Paddle or initializing nvcuda.dll.
   const bool needsPaddle = !dirs.useTencentOcr && !isMinerUVlmAlgorithm(dirs.tableAlgorithm);
-  const bool useOvIntelGpu =
-      needsPaddle &&
-      (paddleDev == PaddleDevice::Gpu || paddleDev == PaddleDevice::Auto) &&
-      !ortCudaEpAvailable(gpuId) && openVinoGpuAvailable();
-  const bool useGpuRuntime =
-      needsPaddle && ((paddleDev == PaddleDevice::Gpu) ||
-                      (paddleDev == PaddleDevice::Auto && paddleGpuAvailable(gpuId)));
-  if (useGpuRuntime) {
-    // Under OpenVINO Intel GPU, det runs on CPU while cell runs on GPU, and rec stays on
-    // multi-worker ORT CPU, so keep full CPU+iGPU concurrency (parallel branches + recWorkers).
-    if (!useOvIntelGpu) {
-      impl_->hwProfile.allowParallelBranches = false;
-      impl_->hwProfile.recWorkers = 1;
-    }
+  const bool useCuda =
+      needsPaddle && (paddleDev != PaddleDevice::Cpu) && ortCudaEpAvailable(gpuId);
+  const bool useDmlOnly =
+      needsPaddle && (paddleDev == PaddleDevice::Gpu) && !useCuda &&
+      !detail::fileExistsNearExe(L"openvino_intel_gpu_plugin.dll") && ortDmlEpAvailable();
+  if (useCuda || useDmlOnly) {
+    impl_->hwProfile.allowParallelBranches = false;
+    impl_->hwProfile.recWorkers = 1;
   } else if (const char* envW = std::getenv("SNAP2EXCEL_REC_WORKERS"); envW && *envW) {
     const int parsed = std::atoi(envW);
     if (parsed >= 1) impl_->hwProfile.recWorkers = parsed;
@@ -1082,7 +1078,7 @@ Recognizer::Recognizer(const ModelDirs& dirs, ProvisionFn provision, bool reuseM
               impl_->hwProfile.perfCores, impl_->hwProfile.physicalCores,
               impl_->hwProfile.lowMemory ? 1 : 0, impl_->hwProfile.highMemory ? 1 : 0,
               impl_->hwProfile.allowParallelBranches ? 1 : 0, impl_->hwProfile.recWorkers,
-              useGpuRuntime ? 1 : 0);
+              (useCuda || useDmlOnly) ? 1 : 0);
 }
 
 void Recognizer::releaseModels() const {
@@ -1093,6 +1089,12 @@ void Recognizer::releaseModels() const {
   impl_->cellDir_.clear();
   if (impl_->vlmEngine) impl_->vlmEngine->release();
   impl_->vlmEngine.reset();
+}
+
+void Recognizer::setReuseModels(bool reuse) {
+  impl_->reuseModels = reuse;
+  if (impl_->ocr) impl_->ocr->setReuseModels(reuse);
+  if (!reuse) releaseModels();
 }
 
 const ModelDirs& Recognizer::dirs() const { return impl_->dirs; }
@@ -2616,37 +2618,43 @@ std::vector<TableResult> Recognizer::Impl::runImage(const cv::Mat& bgrIn,
   // parity holds. The rotation is applied before every stage, so no coordinate remapping
   // is needed downstream.
   cv::Mat orientedIn = bgrIn;
+  AppliedPreprocess applied =
+      applyConfiguredPreprocessing(orientedIn, dirs.enhance, isPdfPage, progress);
+  cv::Mat bgr = suppressTableInterference(applied.image, nullptr, applied.info.watermarkRemoved);
+
   std::vector<std::vector<cv::Point>> precomputedOrientPolys;
   bool hasPrecomputedOrientPolys = false;
   if (dirs.enhance.autoOrient && !dirs.useCloudOcr) {
-    auto ensureOcr = [&]() -> OcrPipeline& {
-      // Auto mode resolves its refine flag only after preprocessing detection below;
-      // the orientation probe just needs a working pipeline, and the later ensureOcr
-      // paths re-apply effRefine once it is known.
-      if (!ocr)
-        ocr = std::make_unique<OcrPipeline>(dirs.det, dirs.rec, reuseModels, engineOpts.det,
-                                            engineOpts.rec, hwProfile.recWorkers,
-                                            hwProfile.detHighResLimit, dirs.enhance.refineLowConf);
-      return *ocr;
-    };
-    ensureOcr();
+    if (!ocr)
+      ocr = std::make_unique<OcrPipeline>(dirs.det, dirs.rec, reuseModels, engineOpts.det,
+                                          engineOpts.rec, hwProfile.recWorkers,
+                                          hwProfile.detHighResLimit, applied.refineLowConf);
     auto detFn = [&](const cv::Mat& img, std::vector<double>* sc) {
       return ocr->detectOnly(img, sc, cancel, /*keepDetLoaded=*/true);
     };
     auto recFn = [&](const std::vector<cv::Mat>& crops) {
       return ocr->recognizeCrops(crops, cancel);
     };
+    orientation::Config orientCfg{};
+    orientCfg.probeMaxSide = OcrPipeline::isExtremeTall(bgr.rows, bgr.cols) ? 1600 : 0;
     report(3, L"正在检测页面方向…");
     orientation::OrientationDecision dec =
-        orientation::decideOrientation(bgrIn, detFn, recFn, orientation::Config{}, cancel);
+        orientation::decideOrientation(bgr, detFn, recFn, orientCfg, cancel);
     if (dec.degrees != 0) {
       TR_LOG_INFO("orient", "rotated degrees=%d reason=%s", dec.degrees, dec.reason);
       orientedIn = orientation::rotateMat(bgrIn, dec.degrees);
       std::wstring msg = L"正在校正页面方向(" + std::to_wstring(dec.degrees) + L"°)…";
       report(6, msg.c_str());
+      applied = applyConfiguredPreprocessing(orientedIn, dirs.enhance, isPdfPage, progress);
+      bgr = suppressTableInterference(applied.image, nullptr, applied.info.watermarkRemoved);
     } else if (!dec.fullPolys.empty()) {
       precomputedOrientPolys = std::move(dec.fullPolys);
       hasPrecomputedOrientPolys = true;
+      if (!reuseModels || (std::max(bgr.rows, bgr.cols) > 1600 && !hwProfile.highMemory)) {
+        ocr->releaseDet();
+      }
+    } else if (!reuseModels) {
+      ocr->releaseDet();
     }
     if (const char* dbg = std::getenv("SNAP2EXCEL_ORIENT_DEBUG")) {
       if (*dbg)
@@ -2658,27 +2666,22 @@ std::vector<TableResult> Recognizer::Impl::runImage(const cv::Mat& bgrIn,
     }
   }
 
-  // Opt-in pure-CV preprocessing (margin crop, dark-mode inversion, deskew). Each
-  // step is toggled independently and off by default because preprocessing rescales or
-  // transforms detection input, which can change recognised text; the Golden Test
-  // compares against references made without them.
-  // PDF pages have already passed through preprocessPdfPageImage() (margin crop, deskew,
-  // watermark/red-stamp removal, scan normalization), so only honor dark-mode inversion
-  // if explicitly requested.
-  const AppliedPreprocess applied =
-      applyConfiguredPreprocessing(orientedIn, dirs.enhance, isPdfPage, progress);
   const bool effRefine = applied.refineLowConf;
   const bool effColorRules = applied.colorRules;
   const GridSensitivity effGridSens =
       (dirs.gridSensitivity == GridSensitivity::Auto) ? applied.gridSensitivity : dirs.gridSensitivity;
-  const cv::Mat bgr = suppressTableInterference(applied.image, nullptr, applied.info.watermarkRemoved);
 
   TableResult result;
 
-  // The OCR branch (det+rec) and the table branch (cls -> struct -> cell) only read
-  // `bgr`, so they can run concurrently when both core count and available RAM allow.
+  // Run OCR recognition and the table branch concurrently only when RecModel offloads
+  // >=96 crops to OpenVINO Intel GPU while Cls/Struct/Cell run on ORT CPU (true heterogeneous
+  // CPU+GPU execution after DetModel has already freed its memory). Pure-CPU runs execute
+  // stage-by-stage across all physical cores with strictly non-overlapping model memory.
   const bool parallelBranches =
-      hwProfile.allowParallelBranches && !dirs.useCloudOcr && !dirs.useTencentOcr;
+      hwProfile.allowParallelBranches && !dirs.useCloudOcr && !dirs.useTencentOcr &&
+      hasPrecomputedOrientPolys && precomputedOrientPolys.size() >= 96 &&
+      (engineOpts.rec.device == PaddleDevice::Auto || engineOpts.rec.device == PaddleDevice::Gpu) &&
+      !ortCudaEpAvailable(engineOpts.rec.gpuId) && openVinoGpuAvailable();
 
   std::vector<OcrBox> ocrBoxes;
   StructResult structRes;
@@ -2727,13 +2730,13 @@ std::vector<TableResult> Recognizer::Impl::runImage(const cv::Mat& bgrIn,
       const bool colorRules = effColorRules;
       const GridSensitivity gridSens = effGridSens;
       OcrPipeline::RunOptions ocrOpt;
+      ocrOpt.deferRecRelease = true;
       if (isPdfPage) {
         ocrOpt.isPdfPage = true;
         ocrOpt.pdfDetLimit =
             hwProfile.lowMemory ? 1280 : (hwProfile.highMemory ? 1920 : 1600);
       }
-      if (hasPrecomputedOrientPolys && bgr.data == bgrIn.data && bgr.rows == bgrIn.rows &&
-          bgr.cols == bgrIn.cols) {
+      if (hasPrecomputedOrientPolys) {
         ocrOpt.precomputedPolys = &precomputedOrientPolys;
       }
       // Grid-rule splitting repairs text lines that detection merged across a drawn
@@ -2745,7 +2748,6 @@ std::vector<TableResult> Recognizer::Impl::runImage(const cv::Mat& bgrIn,
             return wired_detail::splitPolygonsAtGridRules(img, polys, colorRules, gridSens);
           };
       ocrBoxes = ocr->run(bgr, onRecProgress, cancel, splitAtRules, ocrOpt);
-      if (!reuseModels) ocr.reset();
     }
   };
 
@@ -2786,6 +2788,7 @@ std::vector<TableResult> Recognizer::Impl::runImage(const cv::Mat& bgrIn,
       StageTimer rt("run_struct");
       structRes = structure->run(bgr);
     }
+    if (!reuseModels) structure.reset();
     checkBranch();
 
     tblReport(80, L"正在检测单元格…");
@@ -2808,6 +2811,10 @@ std::vector<TableResult> Recognizer::Impl::runImage(const cv::Mat& bgrIn,
     {
       StageTimer rt("run_cell");
       rawCells = cell->detect(bgr, 0.3);
+    }
+    if (!reuseModels) {
+      cell.reset();
+      cellDir_.clear();
     }
   };
 
@@ -2863,12 +2870,21 @@ std::vector<TableResult> Recognizer::Impl::runImage(const cv::Mat& bgrIn,
     // the run before the post-processing work.
     checkCancel(cancel);
   } else {
-    auto serialReport = [&](int pct, const std::wstring& stage) {
-      if (progress) progress(pct, stage);
+    // Run table branch first (freeing cls, structure, and cell sequentially when !reuseModels),
+    // then OCR recognition (keeping rec_ alive across postprocess re-OCR without overlap).
+    auto tblSerialReport = [&](int pct, const std::wstring& stage) {
+      if (!progress) return;
+      const int mapped = 8 + std::clamp(pct - 56, 0, 30) * 32 / 30;
+      progress(mapped, stage);
     };
-    runOcrBranch(serialReport);
+    auto ocrSerialReport = [&](int pct, const std::wstring& stage) {
+      if (!progress) return;
+      const int mapped = 42 + std::clamp(pct - 8, 0, 46) * 48 / 46;
+      progress(mapped, stage);
+    };
+    runTableBranch(tblSerialReport);
     checkCancel(cancel);
-    runTableBranch(serialReport);
+    runOcrBranch(ocrSerialReport);
     checkCancel(cancel);
   }
   recoverVisualCheckboxes(bgr, ocrBoxes);
@@ -3130,7 +3146,7 @@ std::vector<TableResult> Recognizer::Impl::runImage(const cv::Mat& bgrIn,
     const double minAspect = isPdfPage ? 1.15 : 1.8;
     const int minBandTriggerRows = isPdfPage ? 20 : 25;
     if (!improved && bgr.rows > (int)(bgr.cols * minAspect) && ocrRows >= minBandTriggerRows &&
-        outerRows < (int)(ocrRows * 0.85) && structure && cell) {
+        outerRows < (int)(ocrRows * 0.85)) {
       std::vector<double> heights, centers;
       for (const auto& b : ocrBoxes) {
         if (b.text.empty()) continue;
@@ -3962,7 +3978,19 @@ bool Recognizer::Impl::runStructureOnStrip(const cv::Mat& stripBgr,
                                            const std::vector<OcrBox>& fullOcr, int xLeft,
                                            int xRight, const std::atomic<bool>* cancel,
                                            TableResult* out) const {
-  if (!structure || !cell) return false;
+  if (!structure) {
+    StageTimer lt("load_struct");
+    structure = std::make_unique<StructModel>(dirs.structure, engineOpts.structure);
+  }
+  if (!cell || cellDir_ != dirs.wiredCell) {
+    if (provision) {
+      std::string error;
+      if (!provision(dirs.wiredCell, error)) return false;
+    }
+    StageTimer lt("load_cell");
+    cell = std::make_unique<CellDetModel>(dirs.wiredCell, engineOpts.cell);
+    cellDir_ = dirs.wiredCell;
+  }
   const int stripW = stripBgr.cols, stripH = stripBgr.rows;
   // Reuse the whole-image OCR boxes whose centre falls inside this strip, shifted into
   // strip coordinates. No detection or recognition runs here.
@@ -3994,7 +4022,21 @@ bool Recognizer::Impl::runStructureOnRowStrip(const cv::Mat& stripBgr,
                                               int yBottom, const std::string& tableCls,
                                               const std::atomic<bool>* cancel,
                                               TableResult* out) const {
-  if (!structure || !cell) return false;
+  if (!structure) {
+    StageTimer lt("load_struct");
+    structure = std::make_unique<StructModel>(dirs.structure, engineOpts.structure);
+  }
+  const std::string& wantCellDir =
+      (tableCls == "wireless_table") ? dirs.wirelessCell : dirs.wiredCell;
+  if (!cell || cellDir_ != wantCellDir) {
+    if (provision) {
+      std::string error;
+      if (!provision(wantCellDir, error)) return false;
+    }
+    StageTimer lt("load_cell");
+    cell = std::make_unique<CellDetModel>(wantCellDir, engineOpts.cell);
+    cellDir_ = wantCellDir;
+  }
   const int stripW = stripBgr.cols, stripH = stripBgr.rows;
   std::vector<OcrBox> stripOcr;
   stripOcr.reserve(fullOcr.size());

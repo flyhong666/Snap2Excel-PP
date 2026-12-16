@@ -47,6 +47,7 @@
 #include <condition_variable>
 #include <cstdint>
 #include <cstdlib>
+#include <malloc.h>
 #include <memory>
 #include <mutex>
 #include <string>
@@ -1112,9 +1113,8 @@ struct AppState {
     ID2D1Bitmap* bmp = nullptr;
     UINT pixelW = 0;
     UINT pixelH = 0;
-    cv::Mat bgr;
   };
-  static constexpr size_t kMaxPdfPreviewCache = 8;
+  static constexpr size_t kMaxPdfPreviewCache = 4;
   std::shared_ptr<tr::PdfDoc> pdfDoc;     // open PDF handle kept for multi-page preview
   int pdfPageCount = 0;                   // >0 when current file is a PDF
   int pdfCurrentPage = 0;                 // 0-based page index currently shown in preview
@@ -1181,6 +1181,7 @@ struct AppState {
     bool detectOnly = false;
     bool applyCrop = false;
     bool resetViewAfter = false;
+    bool clearCacheOnly = false;
   };
   struct CleanupAsyncResult {
     uint64_t gen = 0;
@@ -5290,12 +5291,17 @@ struct PdfPageRenderResult {
   int pageIndex = 0;
   bool ok = false;
   bool cancelled = false;
-  std::string pngBytes;
+  cv::Mat bgr;
   std::wstring err;
 };
 
 void clampPreviewPan();
 void resetPreviewViewForCurrentImage();
+
+void trimProcessMemory() {
+  _heapmin();
+  SetProcessWorkingSetSizeEx(GetCurrentProcess(), (SIZE_T)-1, (SIZE_T)-1, 0);
+}
 
 void clearPdfPreviewCache() {
   for (auto& cp : g->pdfPageCache) release(cp.bmp);
@@ -5324,14 +5330,7 @@ void storePdfPageInCache(int pageIndex, ID2D1Bitmap* bmp, UINT w, UINT h) {
     g->pdfPageCache.erase(g->pdfPageCache.begin());
   }
   bmp->AddRef();
-  g->pdfPageCache.push_back({pageIndex, bmp, w, h, {}});
-}
-
-void storePdfPageInCacheWithBgr(int pageIndex, ID2D1Bitmap* bmp, UINT w, UINT h, cv::Mat bgr) {
-  storePdfPageInCache(pageIndex, bmp, w, h);
-  if (!g->pdfPageCache.empty() && g->pdfPageCache.back().pageIndex == pageIndex) {
-    g->pdfPageCache.back().bgr = std::move(bgr);
-  }
+  g->pdfPageCache.push_back({pageIndex, bmp, w, h});
 }
 
 bool previewCropApplied() {
@@ -5405,11 +5404,22 @@ void stopCleanupWorker() {
   g->cleanupWorkerStarted = false;
 }
 
-void cancelPendingCleanupJobs() {
+void cancelPendingCleanupJobs(bool clearWorkerCache = false) {
   if (!g) return;
-  std::lock_guard<std::mutex> lk(g->cleanupMtx);
-  ++g->cleanupJobGen;
-  g->cleanupHasPending = false;
+  bool notify = false;
+  {
+    std::lock_guard<std::mutex> lk(g->cleanupMtx);
+    ++g->cleanupJobGen;
+    g->cleanupPendingJob = AppState::CleanupAsyncJob{};
+    if (clearWorkerCache && g->cleanupWorkerStarted) {
+      g->cleanupPendingJob.clearCacheOnly = true;
+      g->cleanupHasPending = true;
+      notify = true;
+    } else {
+      g->cleanupHasPending = false;
+    }
+  }
+  if (notify) g->cleanupCv.notify_one();
 }
 
 void startCleanupWorkerIfNeeded() {
@@ -5430,6 +5440,13 @@ void startCleanupWorkerIfNeeded() {
         job = std::move(g->cleanupPendingJob);
         g->cleanupHasPending = false;
       }
+      if (job.clearCacheOnly) {
+        workerCache.clear();
+        lastRawData = nullptr;
+        lastRawW = lastRawH = 0;
+        _heapmin();
+        continue;
+      }
       if (job.rawBgr.empty()) continue;
       if (job.rawBgr.data != lastRawData || job.rawBgr.cols != lastRawW ||
           job.rawBgr.rows != lastRawH) {
@@ -5442,7 +5459,7 @@ void startCleanupWorkerIfNeeded() {
       const bool wasValid = workerCache.valid() && workerCache.rotateQuarter == rotQ;
       const bool ok = tr::buildCleanupCache(job.rawBgr, job.cfg.rotateQuarter,
                                             /*maxLongEdge=*/job.maxTex, &workerCache,
-                                            /*maxPixels=*/20000000);
+                                            /*maxPixels=*/4000000);
       auto* res = new AppState::CleanupAsyncResult();
       res->gen = job.gen;
       res->detectOnly = job.detectOnly;
@@ -5493,8 +5510,21 @@ void startCleanupWorkerIfNeeded() {
   });
 }
 
+bool ensurePreviewRawBgr() {
+  if (!g) return false;
+  if (!g->previewRawBgr.empty()) return true;
+  if (g->imagePath.empty()) return false;
+  std::wstring err;
+  if (g->pdfDoc && g->pdfDoc->isOpen()) {
+    return g->pdfDoc->renderPageBgr(g->pdfCurrentPage, 150, 2400, &g->previewRawBgr, &err) &&
+           !g->previewRawBgr.empty();
+  }
+  g->previewRawBgr = tr::decodeImageFile(wideToUtf8(g->imagePath), &err);
+  return !g->previewRawBgr.empty();
+}
+
 void requestAsyncPreviewCleanup(bool detectOnly, bool resetViewAfter = false) {
-  if (!g || g->previewRawBgr.empty()) return;
+  if (!g || !ensurePreviewRawBgr()) return;
   startCleanupWorkerIfNeeded();
   int maxTex = 16384;
   if (g->dc) {
@@ -5516,7 +5546,7 @@ void requestAsyncPreviewCleanup(bool detectOnly, bool resetViewAfter = false) {
 }
 
 bool ensurePreviewCleanupCache() {
-  if (g->previewRawBgr.empty()) return false;
+  if (!ensurePreviewRawBgr()) return false;
   const bool wasValid =
       g->previewCleanupCache.valid() &&
       g->previewCleanupCache.rotateQuarter == ((g->imageCleanup.rotateQuarter % 4) + 4) % 4;
@@ -5526,7 +5556,7 @@ bool ensurePreviewCleanupCache() {
   }
   const bool ok = tr::buildCleanupCache(g->previewRawBgr, g->imageCleanup.rotateQuarter,
                                         /*maxLongEdge=*/maxTex, &g->previewCleanupCache,
-                                        /*maxPixels=*/20000000);
+                                        /*maxPixels=*/4000000);
   if (ok && !wasValid) {
     g->smartHint = tr::autoDetectInterference(g->previewCleanupCache);
     if (!g->imageCleanup.isActive() && g->smartHint.any() &&
@@ -5539,7 +5569,7 @@ bool ensurePreviewCleanupCache() {
 }
 
 void rebuildEditedPreviewBitmap(bool resetViewAfter = false) {
-  if (!g->imageCleanup.isActive() || g->previewRawBgr.empty() || !g->dc) {
+  if (!g->imageCleanup.isActive() || !g->dc || !ensurePreviewRawBgr()) {
     cancelPendingCleanupJobs();
     release(g->previewEditedBmp);
     release(g->previewOrigWorkBmp);
@@ -5584,7 +5614,7 @@ void pushEditUndo() {
 void applySmartBannerToAll() {
   if (g->smartBannerKind == AppState::SmartBannerKind::None ||
       g->smartBannerKind == AppState::SmartBannerKind::Notice) return;
-  if (g->previewRawBgr.empty()) return;
+  if (!ensurePreviewRawBgr()) return;
   pushEditUndo();
   if (g->smartBannerKind == AppState::SmartBannerKind::AutoDetected) {
     if (g->smartHint.foundRedStamp) g->imageCleanup.autoRedStamp = true;
@@ -5708,13 +5738,14 @@ void resetImageEdit(bool keepBarOpen) {
   g->editingCrop = false;
   g->cropDragMode = AppState::CropDragMode::None;
   g->editSliderDragging = false;
-  cancelPendingCleanupJobs();
+  cancelPendingCleanupJobs(!keepBarOpen);
   release(g->previewEditedBmp);
   release(g->previewOrigWorkBmp);
   g->origWorkBmpKey = 0;
   if (!keepBarOpen) {
     g->editBarOpen = false;
     g->editTool = AppState::EditTool::Pan;
+    g->previewRawBgr.release();
   }
 }
 
@@ -5727,12 +5758,16 @@ bool applyCachedPdfPage(int pageIndex) {
       release(g->previewBmp);
       g->previewBmp = entry.bmp;
       if (g->previewBmp) g->previewBmp->AddRef();
-      g->previewRawBgr = entry.bgr;
+      g->previewRawBgr.release();
       g->previewCleanupCache.clear();
       g->imgPixelW = entry.pixelW;
       g->imgPixelH = entry.pixelH;
       if (g->imageCleanup.applyToAllPdfPages && g->imageCleanup.isActive()) {
         rebuildEditedPreviewBitmap();
+      } else if (g->editBarOpen) {
+        release(g->previewEditedBmp);
+        release(g->previewOrigWorkBmp);
+        requestAsyncPreviewCleanup(/*detectOnly=*/true);
       } else {
         release(g->previewEditedBmp);
         release(g->previewOrigWorkBmp);
@@ -5756,8 +5791,7 @@ void startPdfPageRender(int pageIndex) {
     auto* res = new PdfPageRenderResult();
     res->gen = gen;
     res->pageIndex = pageIndex;
-    res->ok = doc->renderPageToPngBytes(pageIndex, 150, 2400, &res->pngBytes, &res->err,
-                                        cancel.get());
+    res->ok = doc->renderPageBgr(pageIndex, 150, 2400, &res->bgr, &res->err, cancel.get());
     res->cancelled = cancel->load();
     if (!hwnd || !PostMessageW(hwnd, WM_APP_PDF_PAGE_READY, 0,
                                reinterpret_cast<LPARAM>(res))) {
@@ -5785,52 +5819,6 @@ void navigatePdfPage(int targetPage) {
   }
   layoutUI();
   InvalidateRect(g->hwnd, nullptr, FALSE);
-}
-
-bool decodePreviewBitmapFromMemory(const std::string& bytes, ID2D1Bitmap** outBmp, UINT* outW,
-                                   UINT* outH, std::wstring* err) {
-  if (!outBmp || !outW || !outH) return false;
-  *outBmp = nullptr;
-  *outW = *outH = 0;
-  createDeviceResources();
-  ensureWic();
-  if (!g->wic || !g->dc) {
-    if (err) *err = L"图形设备初始化失败";
-    return false;
-  }
-  IWICStream* stream = nullptr;
-  IWICBitmapDecoder* decoder = nullptr;
-  IWICBitmapFrameDecode* frame = nullptr;
-  IWICFormatConverter* converter = nullptr;
-  bool ok = false;
-  if (SUCCEEDED(g->wic->CreateStream(&stream)) &&
-      SUCCEEDED(stream->InitializeFromMemory(
-          const_cast<BYTE*>(reinterpret_cast<const BYTE*>(bytes.data())), (DWORD)bytes.size())) &&
-      SUCCEEDED(g->wic->CreateDecoderFromStream(stream, nullptr, WICDecodeMetadataCacheOnDemand,
-                                                &decoder)) &&
-      SUCCEEDED(decoder->GetFrame(0, &frame))) {
-    frame->GetSize(outW, outH);
-    if (SUCCEEDED(g->wic->CreateFormatConverter(&converter)) &&
-        SUCCEEDED(converter->Initialize(frame, GUID_WICPixelFormat32bppPBGRA,
-                                        WICBitmapDitherTypeNone, nullptr, 0.0,
-                                        WICBitmapPaletteTypeCustom))) {
-      HRESULT bmpHr = g->dc->CreateBitmapFromWicBitmap(converter, nullptr, outBmp);
-      if (FAILED(bmpHr) && (isDeviceLostHr(bmpHr) || !g->usingWarpRender)) {
-        discardDeviceResources("decode_preview_mem_bitmap_failed", bmpHr, true);
-        createDeviceResources();
-        if (g->dc) {
-          bmpHr = g->dc->CreateBitmapFromWicBitmap(converter, nullptr, outBmp);
-        }
-      }
-      ok = SUCCEEDED(bmpHr);
-    }
-  }
-  if (!ok && err) *err = L"PDF 预览解码失败";
-  release(converter);
-  release(frame);
-  release(decoder);
-  release(stream);
-  return ok;
 }
 
 bool loadPreviewBitmap(const std::wstring& path, std::wstring* err) {
@@ -5861,7 +5849,7 @@ bool loadPreviewBitmap(const std::wstring& path, std::wstring* err) {
       // freeze the UI while PDFium rasterizes it.
       tr::PdfOpenStatus st = tr::PdfOpenStatus::Error;
       std::wstring pdfWhy;
-      std::string pngBytes;
+      cv::Mat firstBgr;
       int pageCount = 0;
       std::shared_ptr<tr::PdfDoc> openedDoc;
       std::thread renderThread([&]() {
@@ -5870,20 +5858,24 @@ bool loadPreviewBitmap(const std::wstring& path, std::wstring* err) {
         if (st == tr::PdfOpenStatus::Ok && doc->isOpen()) {
           pageCount = doc->pageCount();
           std::wstring renderWhy;
-          if (!doc->renderPageToPngBytes(0, 150, 2400, &pngBytes, &renderWhy)) {
+          if (!doc->renderPageBgr(0, 150, 2400, &firstBgr, &renderWhy)) {
             st = tr::PdfOpenStatus::Error;
             pdfWhy = renderWhy.empty() ? L"PDF 首页渲染失败" : renderWhy;
-            pngBytes.clear();
+            firstBgr.release();
           } else {
             openedDoc = std::move(doc);
           }
         }
       });
       renderThread.join();
-      if (st == tr::PdfOpenStatus::Ok && !pngBytes.empty() && openedDoc) {
+      if (st == tr::PdfOpenStatus::Ok && !firstBgr.empty() && openedDoc) {
         ID2D1Bitmap* firstBmp = nullptr;
-        UINT w = 0, h = 0;
-        if (!decodePreviewBitmapFromMemory(pngBytes, &firstBmp, &w, &h, err)) return false;
+        if (!createD2DBitmapFromBgr(firstBgr, &firstBmp) || !firstBmp) {
+          if (err) *err = L"PDF 预览位图创建失败";
+          return false;
+        }
+        const UINT w = (UINT)firstBgr.cols;
+        const UINT h = (UINT)firstBgr.rows;
         g->previewBmp = firstBmp;
         g->imgPixelW = w;
         g->imgPixelH = h;
@@ -5891,10 +5883,8 @@ bool loadPreviewBitmap(const std::wstring& path, std::wstring* err) {
         g->pdfPageCount = pageCount;
         g->pdfCurrentPage = 0;
         g->pdfPassword = std::move(pwd);
-        std::vector<uchar> rawBuf(pngBytes.begin(), pngBytes.end());
-        cv::Mat firstBgr = cv::imdecode(rawBuf, cv::IMREAD_COLOR);
-        g->previewRawBgr = firstBgr;
-        storePdfPageInCacheWithBgr(0, firstBmp, w, h, std::move(firstBgr));
+        g->previewRawBgr.release();
+        storePdfPageInCache(0, firstBmp, w, h);
         return true;
       }
       if (st == tr::PdfOpenStatus::PasswordRequired) {
@@ -5964,12 +5954,7 @@ bool loadPreviewBitmap(const std::wstring& path, std::wstring* err) {
   release(converter);
   release(frame);
   release(decoder);
-  if (ok) {
-    std::wstring decodeErr;
-    g->previewRawBgr = tr::decodeImageFile(wideToUtf8(path), &decodeErr);
-  } else {
-    g->previewRawBgr.release();
-  }
+  g->previewRawBgr.release();
   return ok;
 }
 
@@ -6095,6 +6080,8 @@ void clearImage() {
   stopPdfPreviewRender();
   clearPdfPreviewCache();
   g->pdfDoc.reset();
+  resetImageEdit(/*keepBarOpen=*/false);
+  g->previewRawBgr.release();
   release(g->previewBmp);
   if (!g->tempClipboardFile.empty()) {
     DeleteFileW(g->tempClipboardFile.c_str());
@@ -6121,6 +6108,7 @@ void clearImage() {
   clearInfoBar();
   layoutUI();
   InvalidateRect(g->hwnd, nullptr, FALSE);
+  trimProcessMemory();
 }
 
 // Copies one of the detected tables into the existing working fields so all the drawing,
@@ -6687,10 +6675,12 @@ void startRecognition() {
       tr::Recognizer* rec;
       {
         std::lock_guard<std::mutex> lock(g->recMutex);
+        const bool wantReuse = (g->modelCachePolicy != kModelCacheReleaseNow);
         if (!g->cachedRec || !g->cachedDirs.sameModels(dirs)) {
-          g->cachedRec = std::make_unique<tr::Recognizer>(dirs, provision, true);
+          g->cachedRec = std::make_unique<tr::Recognizer>(dirs, provision, wantReuse);
           g->cachedDirs = dirs;
         } else {
+          g->cachedRec->setReuseModels(wantReuse);
           if (g->cachedDirs.enhance != dirs.enhance) {
             g->cachedRec->setEnhance(dirs.enhance);
             g->cachedDirs.enhance = dirs.enhance;
@@ -11430,8 +11420,11 @@ void applyModelCachePolicyAfterRun() {
   KillTimer(g->hwnd, kModelIdleTimerId);
   if (g->busy) return;
   if (g->modelCachePolicy == kModelCacheReleaseNow) {
-    std::lock_guard<std::mutex> lock(g->recMutex);
-    if (g->cachedRec) g->cachedRec->releaseModels();
+    {
+      std::lock_guard<std::mutex> lock(g->recMutex);
+      if (g->cachedRec) g->cachedRec->releaseModels();
+    }
+    trimProcessMemory();
   } else if (g->modelCachePolicy == kModelCacheIdle5Min) {
     SetTimer(g->hwnd, kModelIdleTimerId, kModelIdleReleaseMs, nullptr);
   }
@@ -12241,6 +12234,18 @@ void minimizeToTray() {
   g->updateDialogOpen = false;
   g->offlineDialogOpen = false;
   ShowWindow(g->hwnd, SW_HIDE);
+  if (!g->busy) {
+    if (!g->editBarOpen && !g->imageCleanup.isActive()) {
+      g->previewCleanupCache.clear();
+      g->previewRawBgr.release();
+      cancelPendingCleanupJobs(/*clearWorkerCache=*/true);
+    }
+    if (g->modelCachePolicy == kModelCacheReleaseNow) {
+      std::lock_guard<std::mutex> lock(g->recMutex);
+      if (g->cachedRec) g->cachedRec->releaseModels();
+    }
+    trimProcessMemory();
+  }
   // Remind once per session that a staged update waits for exit (the tray menu keeps
   // showing it on every open, so repeating the balloon on each minimize would nag).
   if (!g->stagedUpdateVersion.empty() && !g->stagedUpdateReminded) {
@@ -13604,6 +13609,11 @@ void onCommand(int id) {
           g->editCompareHolding = false;
           g->compareSplitDragging = false;
           g->previewHoverInImg = false;
+          if (!g->imageCleanup.isActive()) {
+            g->previewCleanupCache.clear();
+            g->previewRawBgr.release();
+            cancelPendingCleanupJobs(/*clearWorkerCache=*/true);
+          }
         } else {
           requestAsyncPreviewCleanup(/*detectOnly=*/true);
           if (g->editTool == AppState::EditTool::Pan) {
@@ -14580,8 +14590,11 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
         // cached recognizer. Free its predictors and let the next run reload them.
         KillTimer(hwnd, kModelIdleTimerId);
         if (!g->busy) {
-          std::lock_guard<std::mutex> lock(g->recMutex);
-          if (g->cachedRec) g->cachedRec->releaseModels();
+          {
+            std::lock_guard<std::mutex> lock(g->recMutex);
+            if (g->cachedRec) g->cachedRec->releaseModels();
+          }
+          trimProcessMemory();
         }
         return 0;
       }
@@ -17092,30 +17105,33 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
       if (res->gen == g->pdfRenderGen && g->pdfDoc && g->pdfPageCount > 0 &&
           res->pageIndex == g->pdfCurrentPage) {
         g->pdfLoadingPage = -1;
-        if (res->ok && !res->pngBytes.empty()) {
+        if (res->ok && !res->bgr.empty()) {
           ID2D1Bitmap* newBmp = nullptr;
-          UINT w = 0, h = 0;
-          std::wstring err;
-          if (decodePreviewBitmapFromMemory(res->pngBytes, &newBmp, &w, &h, &err)) {
-            std::vector<uchar> rawBuf(res->pngBytes.begin(), res->pngBytes.end());
-            cv::Mat pageBgr = cv::imdecode(rawBuf, cv::IMREAD_COLOR);
-            g->previewRawBgr = pageBgr;
-            storePdfPageInCacheWithBgr(res->pageIndex, newBmp, w, h, std::move(pageBgr));
+          if (createD2DBitmapFromBgr(res->bgr, &newBmp) && newBmp) {
+            const UINT w = (UINT)res->bgr.cols;
+            const UINT h = (UINT)res->bgr.rows;
+            storePdfPageInCache(res->pageIndex, newBmp, w, h);
             release(g->previewBmp);
             g->previewBmp = newBmp;
             g->imgPixelW = w;
             g->imgPixelH = h;
             g->previewCleanupCache.clear();
             if (g->imageCleanup.applyToAllPdfPages && g->imageCleanup.isActive()) {
+              g->previewRawBgr = std::move(res->bgr);
               rebuildEditedPreviewBitmap();
+            } else if (g->editBarOpen) {
+              g->previewRawBgr = std::move(res->bgr);
+              release(g->previewEditedBmp);
+              release(g->previewOrigWorkBmp);
+              requestAsyncPreviewCleanup(/*detectOnly=*/true);
             } else {
+              g->previewRawBgr.release();
               release(g->previewEditedBmp);
               release(g->previewOrigWorkBmp);
             }
           } else {
             setInfoBar(InfoSeverity::Error,
-                       L"PDF 第 " + std::to_wstring(res->pageIndex + 1) + L" 页预览解码失败：" +
-                           (err.empty() ? L"未知错误" : err));
+                       L"PDF 第 " + std::to_wstring(res->pageIndex + 1) + L" 页预览位图创建失败");
           }
         } else if (!res->cancelled) {
           setInfoBar(InfoSeverity::Error,
