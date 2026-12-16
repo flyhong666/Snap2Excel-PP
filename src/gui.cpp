@@ -1030,6 +1030,7 @@ struct Layout {
   D2D1_RECT_F tableFormulaInput{};
   D2D1_RECT_F tableBody{};
   D2D1_RECT_F tableFooter{};
+  D2D1_RECT_F tableZoomDock{};
   D2D1_RECT_F quickModeHint{};
   D2D1_RECT_F enhanceHeader{};
   D2D1_RECT_F comboPopup{};
@@ -1271,7 +1272,7 @@ struct AppState {
   bool autoCopyTsvBackground = false;     // legacy mirror of backgroundAction == kBgActionCopyTsv
   int backgroundAction = kBgActionPopup;  // 0 = popup, 1 = auto copy TSV, 2 = auto send to WPS
   bool autoRecognize = false;             // start recognition automatically after loading an image
-  bool sidebarCollapsed = false;          // hide left config sidebar for full 2-pane view
+  bool sidebarCollapsed = true;           // hide left config sidebar by default for full 2-pane view
   bool advancedExpanded = false;          // expand expert model/device/enhance controls in sidebar
   bool windowPlacementValid = false;      // persisted main window geometry
   int windowX = 0;
@@ -3342,7 +3343,12 @@ void syncControlStates() {
   }
   if (Ctrl* sb = findCtrl(kCtrlSidebarToggle)) {
     sb->checked = showSidebar;
-    sb->tooltip = showSidebar ? L"收起左侧设置栏（获得更大视图）" : L"展开左侧设置栏";
+    std::wstring modeName;
+    if (Ctrl* qm = findCtrl(kCtrlComboQuickMode); qm && qm->sel >= 0 && qm->sel < qm->itemCount) {
+      modeName = qm->items[qm->sel].label;
+    }
+    const std::wstring modeSuffix = modeName.empty() ? L"" : (L"（当前：" + modeName + L"）");
+    sb->tooltip = (showSidebar ? L"收起左侧设置栏" : L"展开左侧设置栏") + modeSuffix;
   }
   setState(kCtrlZoomOut, hasImg, hasImg);
   setState(kCtrlZoomFit, hasImg, hasImg);
@@ -3479,16 +3485,16 @@ void syncControlStates() {
     if (g->busy) {
       const bool cancelling = g->cancel.load();
       runBtn->enabled = !cancelling;
-      runBtn->visible = true;
+      runBtn->visible = !fullStageEdit;
       runBtn->variant = BtnVariant::Danger;
       runBtn->icon = IconKind::Stop;
       runBtn->label = cancelling ? L"正在取消…" : L"取消识别";
     } else {
-      runBtn->enabled = hasImg;
-      runBtn->visible = showSidebar || (hasImg && hasGrid);
-      runBtn->variant = showSidebar ? BtnVariant::Accent : BtnVariant::Subtle;
+      runBtn->enabled = hasImg && !fullStageEdit;
+      runBtn->visible = hasImg && hasGrid && !fullStageEdit;
+      runBtn->variant = BtnVariant::Subtle;
       runBtn->icon = IconKind::Play;
-      runBtn->label = hasGrid ? L"重新识别" : (L"开始识别" + shortcutSuffix(kScStartRec));
+      runBtn->label = L"重新识别";
     }
   }
 }
@@ -3517,14 +3523,18 @@ void layoutUI() {
   g->layout.capMax = D2D1::RectF(W - 2 * capBtnW, 0, W - capBtnW, titleH);
   g->layout.capMin = D2D1::RectF(W - 3 * capBtnW, 0, W - 2 * capBtnW, titleH);
 
-  // Uniform titlebar utility icon row (right-to-left before the caption divider).
+  // Left-anchored sidebar toggle aligned with the sidebar it controls.
   const float tbBtnW = 32.0f;
   const float tbBtnGap = 4.0f;
   const float tbTop = 7.0f;
   const float tbBot = titleH - 7.0f;
+  if (Ctrl* sb = findCtrl(kCtrlSidebarToggle)) {
+    sb->rect = D2D1::RectF(12.0f, tbTop, 12.0f + tbBtnW, tbBot);
+  }
+
+  // Uniform titlebar utility icon row (right-to-left before the caption divider).
   float tbRight = g->layout.capMin.left - 12.0f;
-  for (int id : {kCtrlThemeToggle, kCtrlPinToggle, kCtrlAbout, kCtrlCheckUpdate, kCtrlSettings,
-                 kCtrlSidebarToggle}) {
+  for (int id : {kCtrlThemeToggle, kCtrlPinToggle, kCtrlSettings, kCtrlCheckUpdate, kCtrlAbout}) {
     if (Ctrl* c = findCtrl(id)) {
       c->rect = D2D1::RectF(tbRight - tbBtnW, tbTop, tbRight, tbBot);
       tbRight -= (tbBtnW + tbBtnGap);
@@ -3669,9 +3679,8 @@ void layoutUI() {
       cy += 28.0f + 8.0f;
     }
 
-    // Keep the primary Start/Cancel action button pinned at the bottom of the sidebar.
-    const float bottomGroupH = 44.0f;
-    const float maxCardBottom = std::max(cardTop + 96.0f, H - pad - bottomGroupH - 12.0f);
+    // Keep the settings card compactly sized to its content, scrolling only if it exceeds viewport.
+    const float maxCardBottom = std::max(cardTop + 96.0f, H - pad);
     const float naturalCardBottom = cy;
     const float cardBottom = std::min(naturalCardBottom, maxCardBottom);
     g->layout.modelCard = D2D1::RectF(sx, cardTop, sx + sw, cardBottom);
@@ -3692,9 +3701,6 @@ void layoutUI() {
         }
       }
     }
-
-    float by = std::max(cardBottom + 12.0f, H - pad - bottomGroupH);
-    if (Ctrl* c = findCtrl(kCtrlRunOrCancel)) c->rect = D2D1::RectF(sx, by, sx + sw, by + 44.0f);
   } else {
     g->layout.sidebar = D2D1::RectF(0, 0, 0, 0);
     g->layout.modelCard = D2D1::RectF(0, 0, 0, 0);
@@ -3748,67 +3754,53 @@ void layoutUI() {
     const float barR = midR - 12.0f;
     const float barT = ry + cardHdrH;
     if (!multiPdf) {
-      pdfBarH = 36.0f;
+      pdfBarH = 32.0f;
       g->layout.previewPdfRangeLabel = D2D1::RectF(barL, barT, barL + 84.0f, barT + pdfBarH);
-      const float chipY = barT + (pdfBarH - 24.0f) * 0.5f;
+      const float chipY = barT + (pdfBarH - 22.0f) * 0.5f;
       if (Ctrl* c = findCtrl(kCtrlPdfChipTextLayer)) {
-        c->rect = D2D1::RectF(barR - 64.0f, chipY, barR, chipY + 24.0f);
+        c->label = L"文本层";
+        c->rect = D2D1::RectF(barR - 60.0f, chipY, barR, chipY + 22.0f);
       }
-    } else if (previewW >= 460.0f) {
-      pdfBarH = 40.0f;
+    } else {
+      // Always single-row compact bar (36px) so vertical preview space is never eaten by a 2-row stack.
+      pdfBarH = 36.0f;
       const float midBarY = barT + pdfBarH * 0.5f;
-      const float pdfChipGap = 5.0f;
-      const float wStrip = 64.0f;
-      const float wMerge = 64.0f;
-      const float wText = 54.0f;
+      const bool compactPdf = (previewW < 440.0f);
+      const float pdfChipGap = compactPdf ? 3.0f : 5.0f;
+      const float wStrip = compactPdf ? 38.0f : 64.0f;
+      const float wMerge = compactPdf ? 38.0f : 64.0f;
+      const float wText = compactPdf ? 38.0f : 54.0f;
       float rxChip = barR;
       if (Ctrl* c = findCtrl(kCtrlPdfChipStripNoise)) {
-        c->rect = D2D1::RectF(rxChip - wStrip, midBarY - 12.0f, rxChip, midBarY + 12.0f);
+        c->label = compactPdf ? L"去噪" : L"去页眉脚";
+        c->rect = D2D1::RectF(rxChip - wStrip, midBarY - 11.0f, rxChip, midBarY + 11.0f);
         rxChip -= (wStrip + pdfChipGap);
       }
       if (Ctrl* c = findCtrl(kCtrlPdfChipMerge)) {
-        c->rect = D2D1::RectF(rxChip - wMerge, midBarY - 12.0f, rxChip, midBarY + 12.0f);
+        c->label = compactPdf ? L"合并" : L"跨页合并";
+        c->rect = D2D1::RectF(rxChip - wMerge, midBarY - 11.0f, rxChip, midBarY + 11.0f);
         rxChip -= (wMerge + pdfChipGap);
       }
       if (Ctrl* c = findCtrl(kCtrlPdfChipTextLayer)) {
-        c->rect = D2D1::RectF(rxChip - wText, midBarY - 12.0f, rxChip, midBarY + 12.0f);
-        rxChip -= (wText + 10.0f);
+        c->label = compactPdf ? L"文本" : L"文本层";
+        c->rect = D2D1::RectF(rxChip - wText, midBarY - 11.0f, rxChip, midBarY + 11.0f);
+        rxChip -= (wText + (compactPdf ? 6.0f : 10.0f));
       }
-      g->layout.previewPdfRangeLabel = D2D1::RectF(barL, barT, barL + 30.0f, barT + pdfBarH);
-      const float editL = barL + 32.0f;
-      const float curBtnW = 62.0f;
-      const float editW = std::clamp(rxChip - editL - curBtnW - 6.0f, 82.0f, 136.0f);
+      float editL = barL;
+      if (!compactPdf) {
+        g->layout.previewPdfRangeLabel = D2D1::RectF(barL, barT, barL + 30.0f, barT + pdfBarH);
+        editL = barL + 32.0f;
+      }
+      const float curBtnW = compactPdf ? 46.0f : 62.0f;
+      const float curGap = compactPdf ? 4.0f : 6.0f;
+      const float editW = std::clamp(rxChip - editL - curBtnW - curGap, 48.0f, 136.0f);
       if (Ctrl* c = findCtrl(kCtrlPdfRangeEdit)) {
-        c->rect = D2D1::RectF(editL, midBarY - 13.0f, editL + editW, midBarY + 13.0f);
+        c->rect = D2D1::RectF(editL, midBarY - 12.0f, editL + editW, midBarY + 12.0f);
       }
       if (Ctrl* c = findCtrl(kCtrlPdfRangeCurrent)) {
-        c->rect = D2D1::RectF(editL + editW + 6.0f, midBarY - 12.0f, editL + editW + 6.0f + curBtnW,
-                              midBarY + 12.0f);
-      }
-    } else {
-      pdfBarH = 70.0f;
-      const float row1T = barT + 6.0f;
-      const float row1B = row1T + 26.0f;
-      g->layout.previewPdfRangeLabel = D2D1::RectF(barL, row1T, barL + 30.0f, row1B);
-      const float curBtnW = 62.0f;
-      const float editL = barL + 32.0f;
-      const float editR = std::max(editL + 48.0f, barR - curBtnW - 6.0f);
-      if (Ctrl* c = findCtrl(kCtrlPdfRangeEdit)) {
-        c->rect = D2D1::RectF(editL, row1T, editR, row1B);
-      }
-      if (Ctrl* c = findCtrl(kCtrlPdfRangeCurrent)) {
-        c->rect = D2D1::RectF(editR + 6.0f, row1T + 1.0f, barR, row1B - 1.0f);
-      }
-      const float row2T = row1B + 8.0f;
-      const float row2B = row2T + 24.0f;
-      const float pdfChipGap = 5.0f;
-      const float chipW = std::max(40.0f, (barR - barL - 2.0f * pdfChipGap) / 3.0f);
-      const int chipIds[3] = {kCtrlPdfChipTextLayer, kCtrlPdfChipMerge, kCtrlPdfChipStripNoise};
-      for (int k = 0; k < 3; ++k) {
-        if (Ctrl* c = findCtrl(chipIds[k])) {
-          const float x0 = barL + (float)k * (chipW + pdfChipGap);
-          c->rect = D2D1::RectF(x0, row2T, x0 + chipW, row2B);
-        }
+        c->label = compactPdf ? L"仅此页" : L"仅当前页";
+        c->rect = D2D1::RectF(editL + editW + curGap, midBarY - 11.0f,
+                              editL + editW + curGap + curBtnW, midBarY + 11.0f);
       }
     }
     g->layout.previewPdfBar = D2D1::RectF(midL + 1.0f, barT, midR - 1.0f, barT + pdfBarH);
@@ -4166,6 +4158,7 @@ void layoutUI() {
     g->layout.tableFormulaInput = D2D1::RectF(0, 0, 0, 0);
     g->layout.tableBody = D2D1::RectF(0, 0, 0, 0);
     g->layout.tableFooter = D2D1::RectF(0, 0, 0, 0);
+    g->layout.tableZoomDock = D2D1::RectF(0, 0, 0, 0);
   } else {
     g->layout.splitter = D2D1::RectF(midR, ry, midR + splitterW, botY);
 
@@ -4215,30 +4208,34 @@ void layoutUI() {
     g->layout.tableFooter = D2D1::RectF(rightL + 1.0f, botY - 1.0f - footerH, rightR - 1.0f, botY - 1.0f);
     const float fy1 = g->layout.tableFooter.top + 8.0f;
     const float fy2 = g->layout.tableFooter.bottom - 8.0f;
-    const float fGap = 8.0f;
     const float availW = std::max(120.0f, (rightR - rightL) - 24.0f);
-    const bool compactFooter = (availW < 340.0f);
-    const float copyW = compactFooter ? 88.0f : 108.0f;
-    const float exportW = compactFooter ? 88.0f : 108.0f;
-    const float wpsW = compactFooter ? 82.0f : 100.0f;
+    const bool ultraCompact = (availW < 340.0f);
+    const bool compactFooter = (!ultraCompact && availW < 440.0f);
+    const float fGap = ultraCompact ? 4.0f : 8.0f;
+    const float copyW = ultraCompact ? 58.0f : (compactFooter ? 86.0f : 108.0f);
+    const float exportW = ultraCompact ? 58.0f : (compactFooter ? 86.0f : 108.0f);
+    const float wpsW = ultraCompact ? 56.0f : (compactFooter ? 80.0f : 100.0f);
     float fx = rightR - 12.0f;
     if (Ctrl* c = findCtrl(kCtrlSendToWps)) {
+      c->label = ultraCompact ? L"WPS" : L"写入 WPS";
       c->rect = D2D1::RectF(fx - wpsW, fy1, fx, fy2);
       fx -= (wpsW + fGap);
     }
     if (Ctrl* c = findCtrl(kCtrlExportXlsx)) {
+      c->label = ultraCompact ? L"导出" : L"导出 Excel";
       c->rect = D2D1::RectF(fx - exportW, fy1, fx, fy2);
       fx -= (exportW + fGap);
     }
     if (Ctrl* c = findCtrl(kCtrlCopyTable)) {
+      c->label = ultraCompact ? L"复制" : L"复制表格";
       c->rect = D2D1::RectF(fx - copyW, fy1, fx, fy2);
       fx -= (copyW + fGap);
     }
-    if (!showSidebar) {
-      if (Ctrl* c = findCtrl(kCtrlRunOrCancel)) {
-        const float reW = std::min(96.0f, std::max(64.0f, fx - (rightL + 12.0f)));
-        c->rect = D2D1::RectF(rightL + 12.0f, fy1, rightL + 12.0f + reW, fy2);
-      }
+    if (Ctrl* c = findCtrl(kCtrlRunOrCancel)) {
+      const float maxReW = std::max(52.0f, fx - (rightL + 12.0f));
+      const float reW = std::min(ultraCompact ? 56.0f : 96.0f, maxReW);
+      c->label = (reW < 78.0f) ? L"重识" : L"重新识别";
+      c->rect = D2D1::RectF(rightL + 12.0f, fy1, rightL + 12.0f + reW, fy2);
     }
   } else {
     g->layout.tableFooter = D2D1::RectF(0, 0, 0, 0);
@@ -4249,44 +4246,55 @@ void layoutUI() {
         const float btnW = std::min(200.0f, std::max(130.0f, (rightR - rightL) - 64.0f));
         rn->rect = D2D1::RectF(bcx - btnW * 0.5f, bcy + 26.0f, bcx + btnW * 0.5f, bcy + 66.0f);
       }
-    } else if (g->busy && !showSidebar) {
+    } else if (g->busy) {
       if (Ctrl* c = findCtrl(kCtrlRunOrCancel)) {
         c->rect = D2D1::RectF(bcx - 68.0f, bcy + 68.0f, bcx + 68.0f, bcy + 102.0f);
       }
     }
   }
-  {
-    float tx = rightR - 10.0f;
-    const float ty1 = ry + 8.0f, ty2 = ry + cardHdrH - 8.0f;
-    if (Ctrl* c = findCtrl(kCtrlTableZoomIn)) {
-      c->rect = D2D1::RectF(tx - 28.0f, ty1, tx, ty2);
-      tx -= 32.0f;
-    }
-    if (Ctrl* c = findCtrl(kCtrlTableZoom100)) {
-      c->rect = D2D1::RectF(tx - 46.0f, ty1, tx, ty2);
-      tx -= 50.0f;
+  if (showResultFooter) {
+    // Floating bottom-right zoom capsule inside tableBody (matches previewZoomDock)
+    const D2D1_RECT_F& tb = g->layout.tableBody;
+    const float dockW = 172.0f;
+    const float dockH = 34.0f;
+    const float dockR = tb.right - 18.0f;
+    const float dockB = tb.bottom - 18.0f;
+    const float dockL = std::max(tb.left + 8.0f, dockR - dockW);
+    const float dockT = std::max(tb.top + 8.0f, dockB - dockH);
+    g->layout.tableZoomDock = D2D1::RectF(dockL, dockT, dockL + dockW, dockT + dockH);
+    float zx = dockL + 8.0f;
+    const float zy1 = dockT + 4.0f, zy2 = dockT + dockH - 4.0f;
+    if (Ctrl* c = findCtrl(kCtrlTableZoomOut)) {
+      c->rect = D2D1::RectF(zx, zy1, zx + 28.0f, zy2);
+      zx += 32.0f;
     }
     if (Ctrl* c = findCtrl(kCtrlTableZoomFit)) {
-      c->rect = D2D1::RectF(tx - 44.0f, ty1, tx, ty2);
-      tx -= 48.0f;
+      c->rect = D2D1::RectF(zx, zy1, zx + 44.0f, zy2);
+      zx += 48.0f;
     }
-    if (Ctrl* c = findCtrl(kCtrlTableZoomOut)) {
-      c->rect = D2D1::RectF(tx - 28.0f, ty1, tx, ty2);
-      tx -= 36.0f;
+    if (Ctrl* c = findCtrl(kCtrlTableZoom100)) {
+      c->rect = D2D1::RectF(zx, zy1, zx + 44.0f, zy2);
+      zx += 48.0f;
     }
-    if (g->tables.size() > 1) {
-      std::wstring tblLbl = L"表 " + std::to_wstring(g->activeTable + 1) + L"/" +
-                            std::to_wstring(g->tables.size());
-      const float lblW = std::max(44.0f, textWidth(tblLbl, g->fmtMicro) + 12.0f);
-      const float bw = 24.0f;
-      const float midY = ry + cardHdrH * 0.5f;
-      if (Ctrl* next = findCtrl(kCtrlTableNext)) {
-        next->rect = D2D1::RectF(tx - bw, midY - 12.0f, tx, midY + 12.0f);
-      }
-      if (Ctrl* prev = findCtrl(kCtrlTablePrev)) {
-        const float prevR = tx - bw - lblW;
-        prev->rect = D2D1::RectF(prevR - bw, midY - 12.0f, prevR, midY + 12.0f);
-      }
+    if (Ctrl* c = findCtrl(kCtrlTableZoomIn)) {
+      c->rect = D2D1::RectF(zx, zy1, zx + 28.0f, zy2);
+    }
+  } else {
+    g->layout.tableZoomDock = D2D1::RectF(0, 0, 0, 0);
+  }
+  if (g->tables.size() > 1) {
+    float tx = rightR - 10.0f;
+    std::wstring tblLbl = L"表 " + std::to_wstring(g->activeTable + 1) + L"/" +
+                          std::to_wstring(g->tables.size());
+    const float lblW = std::max(44.0f, textWidth(tblLbl, g->fmtMicro) + 12.0f);
+    const float bw = 24.0f;
+    const float midY = ry + cardHdrH * 0.5f;
+    if (Ctrl* next = findCtrl(kCtrlTableNext)) {
+      next->rect = D2D1::RectF(tx - bw, midY - 12.0f, tx, midY + 12.0f);
+    }
+    if (Ctrl* prev = findCtrl(kCtrlTablePrev)) {
+      const float prevR = tx - bw - lblW;
+      prev->rect = D2D1::RectF(prevR - bw, midY - 12.0f, prevR, midY + 12.0f);
     }
   }
   }
@@ -7073,20 +7081,20 @@ void paintTitleBar() {
   const D2D1_RECT_F& bar = g->layout.titleBar;
   const float midY = (bar.top + bar.bottom) * 0.5f;
 
-  paintAppIconBadge(D2D1::RectF(16.0f, midY - 11.0f, 38.0f, midY + 11.0f));
+  paintAppIconBadge(D2D1::RectF(52.0f, midY - 11.0f, 74.0f, midY + 11.0f));
 
   const D2D1_COLOR_F titleCol = g->windowActive ? g->theme.textPrimary : g->theme.textTertiary;
-  drawText(L"表格识别工具", g->fmtTitle, D2D1::RectF(48.0f, bar.top, 166.0f, bar.bottom), titleCol);
+  drawText(L"表格识别工具", g->fmtTitle, D2D1::RectF(84.0f, bar.top, 202.0f, bar.bottom), titleCol);
 
   if (!g->imagePath.empty()) {
     std::wstring fname = fileNameFromPath(g->imagePath);
-    float leftEdgeOfIcons = g->layout.capMin.left - 232.0f;
-    if (Ctrl* sb = findCtrl(kCtrlSidebarToggle)) leftEdgeOfIcons = sb->rect.left - 12.0f;
+    float leftEdgeOfIcons = g->layout.capMin.left - 196.0f;
+    if (Ctrl* ab = findCtrl(kCtrlAbout)) leftEdgeOfIcons = ab->rect.left - 12.0f;
     else if (Ctrl* sc = findCtrl(kCtrlSettings)) leftEdgeOfIcons = sc->rect.left - 12.0f;
-    if (leftEdgeOfIcons > 210.0f) {
+    if (leftEdgeOfIcons > 246.0f) {
       float measured = textWidth(fname, g->fmtCaption);
-      float pillW = std::min(leftEdgeOfIcons - 168.0f, std::max(56.0f, measured + 22.0f));
-      D2D1_RECT_F pill = D2D1::RectF(168.0f, midY - 11.0f, 168.0f + pillW, midY + 11.0f);
+      float pillW = std::min(leftEdgeOfIcons - 204.0f, std::max(56.0f, measured + 22.0f));
+      D2D1_RECT_F pill = D2D1::RectF(204.0f, midY - 11.0f, 204.0f + pillW, midY + 11.0f);
       fillRound(pill, 11.0f, g->theme.cardFill);
       strokeRound(pill, 11.0f, 1.0f, g->theme.cardStroke);
       drawText(fname, g->fmtCaption,
@@ -8430,15 +8438,12 @@ void paintTableCard() {
     drawText(badgeText, g->fmtMicro, badge, cancelling ? g->theme.warnAccent : g->theme.accent);
 
     if (!cancelling && hdr.right - (badge.right + 12.0f) > 120.0f) {
-      drawText(L"点击左侧「取消识别」可中止", g->fmtCaption,
+      drawText(L"按 Esc 或点击下方「取消识别」可中止", g->fmtCaption,
                D2D1::RectF(badge.right + 10.0f, hdr.top, hdr.right - 14.0f, hdr.bottom),
                g->theme.textTertiary);
     }
   } else if (!g->grid.empty()) {
     float toolbarLeft = hdr.right - 14.0f;
-    if (Ctrl* zOut = findCtrl(kCtrlTableZoomOut); zOut && zOut->visible) {
-      toolbarLeft = std::min(toolbarLeft, zOut->rect.left - 8.0f);
-    }
     if (g->tables.size() > 1) {
       if (Ctrl* prev = findCtrl(kCtrlTablePrev); prev && prev->visible) {
         toolbarLeft = std::min(toolbarLeft, prev->rect.left - 10.0f);
@@ -8976,6 +8981,18 @@ void paintTableCard() {
               (g->hThumbHot || g->hThumbDown) ? g->theme.scrollThumbHover : g->theme.scrollThumb);
   }
 
+  // 5.5) Floating translucent zoom capsule anchored at the bottom-right of the DataGrid
+  if (g->layout.tableZoomDock.right > g->layout.tableZoomDock.left &&
+      g->layout.tableZoomDock.bottom > g->layout.tableZoomDock.top) {
+    const D2D1_RECT_F& dock = g->layout.tableZoomDock;
+    const float dockR = (dock.bottom - dock.top) * 0.5f;
+    fillRound(D2D1::RectF(dock.left - 1.0f, dock.top + 2.0f, dock.right + 1.0f, dock.bottom + 5.0f),
+              dockR, rgba(0, 0, 0, g->dark ? 0.34f : 0.10f));
+    fillRound(dock, dockR,
+              g->dark ? rgba(30, 30, 34, 0.90f) : rgba(255, 255, 255, 0.94f));
+    strokeRound(dock, dockR, 1.0f, g->theme.cardStroke);
+  }
+
   // 6) Contextual Result Action Bar docked at the bottom of the Result Card
   const D2D1_RECT_F& ftr = g->layout.tableFooter;
   if (ftr.bottom > ftr.top) {
@@ -8987,17 +9004,6 @@ void paintTableCard() {
     setBrush(g->theme.divider);
     g->dc->DrawLine(D2D1::Point2F(card.left + 1.0f, ftr.top),
                     D2D1::Point2F(card.right - 1.0f, ftr.top), g->brush, 1.0f);
-    if (!g->sidebarCollapsed) {
-      float hintRight = ftr.right - 12.0f;
-      if (Ctrl* cp = findCtrl(kCtrlCopyTable); cp && cp->visible) {
-        hintRight = std::min(hintRight, cp->rect.left - 10.0f);
-      }
-      if (hintRight - (ftr.left + 14.0f) >= 96.0f) {
-        drawText(L"直接输入/双击编辑 · Ctrl+Z 撤销 · 拖动边框调宽", g->fmtCaption,
-                 D2D1::RectF(ftr.left + 14.0f, ftr.top, hintRight, ftr.bottom),
-                 g->theme.textTertiary);
-      }
-    }
   }
 }
 
@@ -16279,6 +16285,10 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
       }
 
       if (!g->busy && !g->grid.empty()) {
+        if (ptInRect(g->layout.tableZoomDock, dp.x, dp.y)) {
+          ReleaseCapture();
+          return 0;
+        }
         const bool shiftDown = (GetKeyState(VK_SHIFT) & 0x8000) != 0;
         if (ptInRect(g->layout.tableFormulaInput, dp.x, dp.y)) {
           int r = (g->selRow >= 0 && g->selRow < (int)g->grid.size()) ? g->selRow : 0;
