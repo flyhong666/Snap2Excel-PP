@@ -1535,6 +1535,522 @@ inline std::vector<double> cluster1DCenters(std::vector<double> v, double gapThr
   return centers;
 }
 
+
+// Recovers adjacent narrow-gap columns glued into a single OCR detection box in the self path:
+//   Pass A: When an unspanned OCR box physically straddles an already-established column
+//           boundary into an empty unspanned neighbor cell, split at the pixel-projection
+//           whitespace valley (ignoring thin vertical gridlines) and re-recognize both halves.
+//   Pass B: On wireless/borderless tables, when an entire unspanned column contains a clean
+//           zero-ink vertical river (>= 4px wide) with text ink on both sides across >= 80%
+//           (and >= 4) of rows, split the column into two columns and re-recognize both halves.
+template <typename RecBatchFn>
+inline void splitGluedAdjacentColumns(const cv::Mat& bgr,
+                                      const std::vector<OcrBox>& ocrBoxes,
+                                      TableResult* res,
+                                      const RecBatchFn& recBatch) {
+  if (!res || bgr.empty() || ocrBoxes.empty()) return;
+  const int R = (int)res->grid.size();
+  const int C = R > 0 ? (int)res->grid[0].size() : 0;
+  if (R < 4 || C < 3) return;
+
+  auto normText = [](const std::string& s) {
+    std::string out;
+    out.reserve(s.size());
+    for (unsigned char ch : s) {
+      if (ch > ' ') out.push_back((char)ch);
+    }
+    return out;
+  };
+  auto isUnspanned = [&](int r, int c) -> bool {
+    if (res->spans.empty()) return true;
+    if (r >= (int)res->spans.size() || c >= (int)res->spans[(size_t)r].size()) return true;
+    const CellSpan& sp = res->spans[(size_t)r][(size_t)c];
+    return sp.anchorRow < 0 && sp.rowspan <= 1 && sp.colspan <= 1;
+  };
+
+  // Build binary text-ink mask (handles both light-mode and dark-mode tables).
+  cv::Mat gray;
+  if (bgr.channels() == 3) cv::cvtColor(bgr, gray, cv::COLOR_BGR2GRAY);
+  else if (bgr.channels() == 4) cv::cvtColor(bgr, gray, cv::COLOR_BGRA2GRAY);
+  else gray = bgr;
+  const double meanLum = cv::mean(gray)[0];
+  const bool darkMode = meanLum < 110.0;
+  cv::Mat ink;
+  {
+    cv::Mat src = darkMode ? (255 - gray) : gray;
+    // Local background estimate via morphological closing removes zebra/header fills cleanly.
+    cv::Mat bgEst;
+    cv::Mat k = cv::getStructuringElement(cv::MORPH_RECT, cv::Size(21, 21));
+    cv::morphologyEx(src, bgEst, cv::MORPH_CLOSE, k);
+    cv::Mat diff;
+    cv::subtract(bgEst, src, diff);
+    cv::threshold(diff, ink, 28, 255, cv::THRESH_BINARY);
+  }
+
+  // Computes per-x text-ink column counts inside [x0, x1) x [y0, y1), ignoring thin vertical
+  // border rules that extend continuously above/below the text box.
+  auto boxInkProfile = [&](int x0, int y0, int x1, int y1, std::vector<int>* prof,
+                           std::vector<uint8_t>* isRuleCol = nullptr) {
+    const int bx0 = std::clamp(x0, 0, ink.cols);
+    const int bx1 = std::clamp(x1, bx0, ink.cols);
+    const int by0 = std::clamp(y0, 0, ink.rows);
+    const int by1 = std::clamp(y1, by0, ink.rows);
+    const int w = bx1 - bx0;
+    const int h = by1 - by0;
+    prof->assign((size_t)std::max(0, w), 0);
+    if (isRuleCol) isRuleCol->assign((size_t)std::max(0, w), 0);
+    if (w <= 0 || h <= 0) return;
+
+    const int py0 = std::max(0, by0 - 4);
+    const int py1 = std::min(ink.rows, by1 + 4);
+    const int ph = std::max(1, py1 - py0);
+    for (int dx = 0; dx < w; ++dx) {
+      const int x = bx0 + dx;
+      int cnt = 0;
+      for (int y = by0; y < by1; ++y) {
+        if (ink.at<uint8_t>(y, x)) ++cnt;
+      }
+      int extCnt = cnt;
+      for (int y = py0; y < by0; ++y) {
+        if (ink.at<uint8_t>(y, x)) ++extCnt;
+      }
+      for (int y = by1; y < py1; ++y) {
+        if (ink.at<uint8_t>(y, x)) ++extCnt;
+      }
+      // A continuous vertical border spans >= 88% of the padded vertical strip.
+      if (extCnt * 100 >= ph * 88 && (py1 - by1 >= 2 || by0 - py0 >= 2)) {
+        (*prof)[(size_t)dx] = 0;
+        if (isRuleCol) (*isRuleCol)[(size_t)dx] = 1;
+      } else {
+        (*prof)[(size_t)dx] = cnt;
+      }
+    }
+  };
+
+  // Match each non-empty unspanned cell (r, c) to a unique OCR box by exact normalized text
+  // with monotonic row/column ordering tie-breaking.
+  std::vector<std::string> boxNorm(ocrBoxes.size());
+  for (size_t i = 0; i < ocrBoxes.size(); ++i) boxNorm[i] = normText(ocrBoxes[i].text);
+  struct CellRect {
+    bool valid = false;
+    Box rect{};
+  };
+  std::vector<std::vector<CellRect>> cellRect((size_t)R, std::vector<CellRect>((size_t)C));
+  std::vector<uint8_t> boxUsed(ocrBoxes.size(), 0);
+  double medianBoxH = 18.0;
+  {
+    std::vector<double> hs;
+    hs.reserve(ocrBoxes.size());
+    for (const auto& b : ocrBoxes) {
+      if (b.rect.y2 > b.rect.y1) hs.push_back(b.rect.y2 - b.rect.y1);
+    }
+    if (!hs.empty()) {
+      std::sort(hs.begin(), hs.end());
+      medianBoxH = std::max(8.0, hs[hs.size() / 2]);
+    }
+  }
+  for (int r = 0; r < R; ++r) {
+    // Collect row y-anchors from unique text matches first to disambiguate repeated values.
+    std::vector<double> rowYs;
+    for (int c = 0; c < C; ++c) {
+      if (c >= (int)res->grid[(size_t)r].size() || !isUnspanned(r, c)) continue;
+      const std::string nt = normText(res->grid[(size_t)r][(size_t)c]);
+      if (nt.empty()) continue;
+      int matchIdx = -1, matchCnt = 0;
+      for (size_t bi = 0; bi < ocrBoxes.size(); ++bi) {
+        if (!boxUsed[bi] && boxNorm[bi] == nt) {
+          matchIdx = (int)bi;
+          ++matchCnt;
+        }
+      }
+      if (matchCnt == 1 && matchIdx >= 0) {
+        cellRect[(size_t)r][(size_t)c] = {true, ocrBoxes[(size_t)matchIdx].rect};
+        boxUsed[(size_t)matchIdx] = 1;
+        rowYs.push_back(0.5 * (ocrBoxes[(size_t)matchIdx].rect.y1 +
+                               ocrBoxes[(size_t)matchIdx].rect.y2));
+      }
+    }
+    double rowY = -1.0;
+    if (!rowYs.empty()) {
+      std::sort(rowYs.begin(), rowYs.end());
+      rowY = rowYs[rowYs.size() / 2];
+    }
+    for (int c = 0; c < C; ++c) {
+      if (cellRect[(size_t)r][(size_t)c].valid) continue;
+      if (c >= (int)res->grid[(size_t)r].size() || !isUnspanned(r, c)) continue;
+      const std::string nt = normText(res->grid[(size_t)r][(size_t)c]);
+      if (nt.empty()) continue;
+      int bestBi = -1;
+      double bestScore = 1e18;
+      for (size_t bi = 0; bi < ocrBoxes.size(); ++bi) {
+        if (boxUsed[bi] || boxNorm[bi] != nt) continue;
+        const double cy = 0.5 * (ocrBoxes[bi].rect.y1 + ocrBoxes[bi].rect.y2);
+        const double cx = 0.5 * (ocrBoxes[bi].rect.x1 + ocrBoxes[bi].rect.x2);
+        const double sc = (rowY >= 0.0) ? (std::abs(cy - rowY) * 10.0 + cx * 0.01) : (cy * 10.0 + cx);
+        if (sc < bestScore) {
+          bestScore = sc;
+          bestBi = (int)bi;
+        }
+      }
+      if (bestBi >= 0) {
+        cellRect[(size_t)r][(size_t)c] = {true, ocrBoxes[(size_t)bestBi].rect};
+        boxUsed[(size_t)bestBi] = 1;
+        if (rowY < 0.0) {
+          rowY = 0.5 * (ocrBoxes[(size_t)bestBi].rect.y1 + ocrBoxes[(size_t)bestBi].rect.y2);
+        }
+      }
+    }
+    // Multi-box cell recovery: when SLANet placed 2+ same-row OCR boxes into a single cell,
+    // match the left-to-right concatenation of unused boxes on this row and union their rects.
+    if (rowY >= 0.0) {
+      std::vector<size_t> rowCands;
+      const double yTol = std::max(14.0, medianBoxH * 0.9);
+      for (size_t bi = 0; bi < ocrBoxes.size(); ++bi) {
+        if (boxUsed[bi] || boxNorm[bi].empty()) continue;
+        const double cy = 0.5 * (ocrBoxes[bi].rect.y1 + ocrBoxes[bi].rect.y2);
+        if (std::abs(cy - rowY) <= yTol) rowCands.push_back(bi);
+      }
+      std::sort(rowCands.begin(), rowCands.end(), [&](size_t a, size_t b) {
+        return ocrBoxes[a].rect.x1 < ocrBoxes[b].rect.x1;
+      });
+      for (int c = 0; c < C; ++c) {
+        if (cellRect[(size_t)r][(size_t)c].valid) continue;
+        if (c >= (int)res->grid[(size_t)r].size() || !isUnspanned(r, c)) continue;
+        const std::string nt = normText(res->grid[(size_t)r][(size_t)c]);
+        if (nt.empty()) continue;
+        for (size_t i = 0; i < rowCands.size(); ++i) {
+          if (boxUsed[rowCands[i]]) continue;
+          std::string acc = boxNorm[rowCands[i]];
+          if (nt.rfind(acc, 0) != 0) continue;
+          Box u = ocrBoxes[rowCands[i]].rect;
+          std::vector<size_t> picked = {rowCands[i]};
+          for (size_t j = i + 1; j < rowCands.size() && acc.size() < nt.size(); ++j) {
+            if (boxUsed[rowCands[j]]) continue;
+            const std::string nextAcc = acc + boxNorm[rowCands[j]];
+            if (nt.rfind(nextAcc, 0) == 0) {
+              acc = nextAcc;
+              const auto& rj = ocrBoxes[rowCands[j]].rect;
+              u.x1 = std::min(u.x1, rj.x1);
+              u.y1 = std::min(u.y1, rj.y1);
+              u.x2 = std::max(u.x2, rj.x2);
+              u.y2 = std::max(u.y2, rj.y2);
+              picked.push_back(rowCands[j]);
+            }
+          }
+          if (acc == nt && picked.size() >= 2) {
+            cellRect[(size_t)r][(size_t)c] = {true, u};
+            for (size_t bi : picked) boxUsed[bi] = 1;
+            break;
+          }
+        }
+      }
+    }
+  }
+
+  auto makeCrop = [&](int x0, int y0, int x1, int y1) -> cv::Mat {
+    const int cx0 = std::clamp(x0 - 2, 0, bgr.cols - 1);
+    const int cy0 = std::clamp(y0 - 2, 0, bgr.rows - 1);
+    const int cx1 = std::clamp(x1 + 2, cx0 + 1, bgr.cols);
+    const int cy1 = std::clamp(y1 + 2, cy0 + 1, bgr.rows);
+    return bgr(cv::Rect(cx0, cy0, cx1 - cx0, cy1 - cy0)).clone();
+  };
+
+  // --- Pass A: Split glued cells straddling an established column boundary into an empty neighbor ---
+  struct PairSplitJob {
+    int r = 0;
+    int colL = 0;
+    int colR = 0;
+    int cropIdxL = 0;
+    int cropIdxR = 0;
+    Box rectL{};
+    Box rectR{};
+  };
+  std::vector<cv::Mat> pairCrops;
+  std::vector<PairSplitJob> pairJobs;
+  std::vector<std::vector<uint8_t>> claimed((size_t)R, std::vector<uint8_t>((size_t)C, 0));
+
+  for (int c = 0; c + 1 < C; ++c) {
+    std::vector<double> cleanLX1, cleanRX0;
+    for (int r = 0; r < R; ++r) {
+      const auto& crL = cellRect[(size_t)r][(size_t)c];
+      const auto& crR = cellRect[(size_t)r][(size_t)c + 1];
+      if (crL.valid && crR.valid) {
+        const auto& bL = crL.rect;
+        const auto& bR = crR.rect;
+        if (bL.x2 <= bR.x1 + 4.0) {
+          cleanLX1.push_back(bL.x2);
+          cleanRX0.push_back(bR.x1);
+        }
+      }
+    }
+    if (cleanLX1.empty()) continue;
+    std::sort(cleanLX1.begin(), cleanLX1.end());
+    std::sort(cleanRX0.begin(), cleanRX0.end());
+    const double leftEdgeMax = cleanLX1[(size_t)(cleanLX1.size() * 8 / 10)];
+    const double rightEdgeMin = cleanRX0[(size_t)(cleanRX0.size() * 2 / 10)];
+    if (leftEdgeMax > rightEdgeMin + 4.0) continue;
+
+    for (int r = 0; r < R; ++r) {
+      if (claimed[(size_t)r][(size_t)c] || claimed[(size_t)r][(size_t)c + 1]) continue;
+      if (!isUnspanned(r, c) || !isUnspanned(r, c + 1)) continue;
+      const bool emptyL = res->grid[(size_t)r][(size_t)c].empty();
+      const bool emptyR = res->grid[(size_t)r][(size_t)c + 1].empty();
+      if (emptyL == emptyR) continue;
+      const int srcCol = emptyL ? (c + 1) : c;
+      const auto& cr = cellRect[(size_t)r][(size_t)srcCol];
+      if (!cr.valid) continue;
+      const auto& br = cr.rect;
+      const int bx0 = (int)std::floor(br.x1);
+      const int by0 = (int)std::floor(br.y1);
+      const int bx1 = (int)std::ceil(br.x2);
+      const int by1 = (int)std::ceil(br.y2);
+      if (bx1 - bx0 < 16 || by1 - by0 < 8) continue;
+
+      // Must physically extend substantially into BOTH column c and column c+1.
+      if (!(br.x1 < leftEdgeMax - 3.0 && br.x2 > rightEdgeMin + 6.0)) continue;
+
+      std::vector<int> prof;
+      std::vector<uint8_t> ruleCol;
+      boxInkProfile(bx0, by0, bx1, by1, &prof, &ruleCol);
+      const int w = (int)prof.size();
+      const int searchLo = std::clamp((int)std::floor(leftEdgeMax - 6.0) - bx0, 4, w - 5);
+      const int searchHi = std::clamp((int)std::ceil(rightEdgeMin + 8.0) - bx0, searchLo, w - 5);
+
+      int bestRunMid = -1;
+      int bestRunLen = 0;
+      bool bestHasRule = false;
+      int curStart = -1;
+      bool curHasRule = false;
+      for (int dx = searchLo; dx <= searchHi; ++dx) {
+        if (prof[(size_t)dx] == 0) {
+          if (curStart < 0) {
+            curStart = dx;
+            curHasRule = false;
+          }
+          if (ruleCol[(size_t)dx]) curHasRule = true;
+        } else if (curStart >= 0) {
+          const int len = dx - curStart;
+          if (len > bestRunLen) {
+            bestRunLen = len;
+            bestRunMid = curStart + len / 2;
+            bestHasRule = curHasRule;
+          }
+          curStart = -1;
+        }
+      }
+      if (curStart >= 0) {
+        const int len = searchHi - curStart + 1;
+        if (len > bestRunLen) {
+          bestRunLen = len;
+          bestRunMid = curStart + len / 2;
+          bestHasRule = curHasRule;
+        }
+      }
+      const int minGap = bestHasRule ? 2 : std::max(4, (int)std::lround((by1 - by0) * 0.22));
+      if (bestRunMid < 0 || bestRunLen < minGap) continue;
+
+      // Verify genuine text ink exists on both left and right sides of the valley.
+      int leftInkCols = 0, rightInkCols = 0;
+      for (int dx = 0; dx < bestRunMid; ++dx) {
+        if (prof[(size_t)dx] > 0) ++leftInkCols;
+      }
+      for (int dx = bestRunMid + 1; dx < w; ++dx) {
+        if (prof[(size_t)dx] > 0) ++rightInkCols;
+      }
+      if (leftInkCols < 4 || rightInkCols < 4) continue;
+
+      const int splitX = bx0 + bestRunMid;
+      PairSplitJob job;
+      job.r = r;
+      job.colL = c;
+      job.colR = c + 1;
+      job.rectL = Box{(double)bx0, (double)by0, (double)splitX, (double)by1};
+      job.rectR = Box{(double)splitX, (double)by0, (double)bx1, (double)by1};
+      job.cropIdxL = (int)pairCrops.size();
+      pairCrops.push_back(makeCrop(bx0, by0, splitX, by1));
+      job.cropIdxR = (int)pairCrops.size();
+      pairCrops.push_back(makeCrop(splitX, by0, bx1, by1));
+      pairJobs.push_back(job);
+      claimed[(size_t)r][(size_t)c] = 1;
+      claimed[(size_t)r][(size_t)c + 1] = 1;
+    }
+  }
+
+  if (!pairJobs.empty()) {
+    const std::vector<std::string> recs = recBatch(pairCrops);
+    if (recs.size() == pairCrops.size()) {
+      for (const auto& j : pairJobs) {
+        const std::string& tL = recs[(size_t)j.cropIdxL];
+        const std::string& tR = recs[(size_t)j.cropIdxR];
+        if (!tL.empty() && !tR.empty()) {
+          res->grid[(size_t)j.r][(size_t)j.colL] = tL;
+          res->grid[(size_t)j.r][(size_t)j.colR] = tR;
+          cellRect[(size_t)j.r][(size_t)j.colL] = {true, j.rectL};
+          cellRect[(size_t)j.r][(size_t)j.colR] = {true, j.rectR};
+        }
+      }
+    }
+  }
+
+  // --- Pass B: Split a fully-glued wireless column with a consistent zero-ink vertical river ---
+  if (res->tableCls != "wireless_table" || R < 5) return;
+
+  for (int c = 0; c < (int)res->grid[0].size(); ++c) {
+    const int curC = (int)res->grid[0].size();
+    auto isFullRowBanner = [&](int r) -> bool {
+      if (res->spans.empty() || r >= (int)res->spans.size() || res->spans[(size_t)r].empty()) return false;
+      const CellSpan& sp0 = res->spans[(size_t)r][0];
+      return sp0.anchorRow < 0 && sp0.rowspan == 1 && sp0.colspan == curC;
+    };
+    bool allUnspanned = true;
+    int minX = bgr.cols, maxX = 0;
+    std::vector<int> matchedRows;
+    for (int r = 0; r < R; ++r) {
+      if (isFullRowBanner(r)) continue;
+      if (!isUnspanned(r, c)) {
+        allUnspanned = false;
+        break;
+      }
+      const bool ok = (c < (int)cellRect[(size_t)r].size()) && cellRect[(size_t)r][(size_t)c].valid;
+      if (ok) {
+        matchedRows.push_back(r);
+        minX = std::min(minX, (int)std::floor(cellRect[(size_t)r][(size_t)c].rect.x1));
+        maxX = std::max(maxX, (int)std::ceil(cellRect[(size_t)r][(size_t)c].rect.x2));
+      }
+    }
+    if (!allUnspanned || (int)matchedRows.size() < 4 || maxX - minX < 24) continue;
+
+    const int spanW = maxX - minX;
+    std::vector<int> inkRows((size_t)spanW, 0);
+    std::vector<int> bothSidesRows((size_t)spanW, 0);
+    for (int r : matchedRows) {
+      const auto& br = cellRect[(size_t)r][(size_t)c].rect;
+      const int bx0 = (int)std::floor(br.x1);
+      const int by0 = (int)std::floor(br.y1);
+      const int bx1 = (int)std::ceil(br.x2);
+      const int by1 = (int)std::ceil(br.y2);
+      std::vector<int> prof;
+      boxInkProfile(bx0, by0, bx1, by1, &prof);
+      const int w = (int)prof.size();
+      if (w <= 0) continue;
+      std::vector<int> pref((size_t)w + 1, 0);
+      for (int dx = 0; dx < w; ++dx) pref[(size_t)dx + 1] = pref[(size_t)dx] + (prof[(size_t)dx] > 0 ? 1 : 0);
+      const int totalInkCols = pref[(size_t)w];
+      for (int dx = 0; dx < w; ++dx) {
+        const int gx = (bx0 - minX) + dx;
+        if (gx < 0 || gx >= spanW) continue;
+        if (prof[(size_t)dx] > 0) ++inkRows[(size_t)gx];
+        const int leftCols = pref[(size_t)dx];
+        const int rightCols = totalInkCols - pref[(size_t)dx + 1];
+        if (leftCols >= 3 && rightCols >= 3) ++bothSidesRows[(size_t)gx];
+      }
+    }
+
+    const int needBoth = std::max(4, (int)std::ceil((double)matchedRows.size() * 0.80));
+    int bestMid = -1, bestLen = 0;
+    int curStart = -1;
+    for (int gx = 4; gx < spanW - 4; ++gx) {
+      if (inkRows[(size_t)gx] == 0 && bothSidesRows[(size_t)gx] >= needBoth) {
+        if (curStart < 0) curStart = gx;
+      } else if (curStart >= 0) {
+        const int len = gx - curStart;
+        if (len > bestLen) {
+          bestLen = len;
+          bestMid = curStart + len / 2;
+        }
+        curStart = -1;
+      }
+    }
+    if (curStart >= 0) {
+      const int len = (spanW - 4) - curStart;
+      if (len > bestLen) {
+        bestLen = len;
+        bestMid = curStart + len / 2;
+      }
+    }
+    if (bestMid < 0 || bestLen < 4) continue;
+
+    const int splitX = minX + bestMid;
+    std::vector<cv::Mat> colCrops;
+    colCrops.reserve(matchedRows.size() * 2);
+    for (int r : matchedRows) {
+      const auto& br = cellRect[(size_t)r][(size_t)c].rect;
+      const int bx0 = (int)std::floor(br.x1);
+      const int by0 = (int)std::floor(br.y1);
+      const int bx1 = (int)std::ceil(br.x2);
+      const int by1 = (int)std::ceil(br.y2);
+      colCrops.push_back(makeCrop(bx0, by0, std::min(bx1, splitX), by1));
+      colCrops.push_back(makeCrop(std::max(bx0, splitX), by0, bx1, by1));
+    }
+    const std::vector<std::string> recs = recBatch(colCrops);
+    if (recs.size() != colCrops.size()) continue;
+    int bothOk = 0;
+    int preservesOrig = 0;
+    std::vector<std::string> uniqL, uniqR;
+    uniqL.reserve(matchedRows.size());
+    uniqR.reserve(matchedRows.size());
+    for (size_t i = 0; i < matchedRows.size(); ++i) {
+      const std::string nL = normText(recs[i * 2]);
+      const std::string nR = normText(recs[i * 2 + 1]);
+      if (!nL.empty() && !nR.empty()) {
+        ++bothOk;
+        uniqL.push_back(nL);
+        uniqR.push_back(nR);
+        const std::string origN = normText(res->grid[(size_t)matchedRows[i]][(size_t)c]);
+        // Reject phantom icon/chrome splits where one half already equals the full original text
+        // (e.g. a file icon next to "winhttp.dll" where rec(left)="图", rec(right)="winhttp.dll").
+        if (nL != origN && nR != origN &&
+            (nL + nR == origN ||
+             (origN.rfind(nL, 0) == 0 && origN.size() + 2 >= nL.size() + nR.size()))) {
+          ++preservesOrig;
+        }
+      }
+    }
+    std::sort(uniqL.begin(), uniqL.end());
+    uniqL.erase(std::unique(uniqL.begin(), uniqL.end()), uniqL.end());
+    std::sort(uniqR.begin(), uniqR.end());
+    uniqR.erase(std::unique(uniqR.begin(), uniqR.end()), uniqR.end());
+    // Reject constant prefix/suffix unit splits (e.g. "258 KB" / "5 KB" where every right half is "KB").
+    if (bothOk < needBoth || preservesOrig < needBoth || uniqL.size() < 2 || uniqR.size() < 2) {
+      continue;
+    }
+    // Insert new column at c + 1 across grid, spans, and colPx.
+    for (int r = 0; r < R; ++r) {
+      const bool banner = isFullRowBanner(r);
+      res->grid[(size_t)r].insert(res->grid[(size_t)r].begin() + c + 1, "");
+      if (r < (int)res->spans.size() && c < (int)res->spans[(size_t)r].size()) {
+        if (banner) {
+          ++res->spans[(size_t)r][0].colspan;
+          res->spans[(size_t)r].insert(res->spans[(size_t)r].begin() + c + 1,
+                                       CellSpan{1, 1, r, 0});
+        } else {
+          res->spans[(size_t)r].insert(res->spans[(size_t)r].begin() + c + 1, CellSpan{});
+          for (size_t k = (size_t)c + 2; k < res->spans[(size_t)r].size(); ++k) {
+            if (res->spans[(size_t)r][k].anchorCol > c) ++res->spans[(size_t)r][k].anchorCol;
+          }
+        }
+      }
+      if (r < (int)cellRect.size() && c < (int)cellRect[(size_t)r].size()) {
+        cellRect[(size_t)r].insert(cellRect[(size_t)r].begin() + c + 1, CellRect{});
+      }
+    }
+    if (c < (int)res->colPx.size()) {
+      const double origW = res->colPx[(size_t)c];
+      const double fracL = std::clamp((double)(splitX - minX) / (double)std::max(1, spanW), 0.15, 0.85);
+      res->colPx[(size_t)c] = origW * fracL;
+      res->colPx.insert(res->colPx.begin() + c + 1, origW * (1.0 - fracL));
+    }
+    for (size_t i = 0; i < matchedRows.size(); ++i) {
+      const int r = matchedRows[i];
+      if (!recs[i * 2].empty() || !recs[i * 2 + 1].empty()) {
+        res->grid[(size_t)r][(size_t)c] = recs[i * 2];
+        res->grid[(size_t)r][(size_t)c + 1] = recs[i * 2 + 1];
+      }
+    }
+    ++c;  // skip newly inserted column
+  }
+}
+
 inline bool refineWirelessColumnsByOcr(const cv::Mat& bgr, const std::vector<OcrBox>& ocrBoxes,
                                        const TableResult& outer, TableResult* out) {
   if (bgr.empty() || ocrBoxes.size() < 6) return false;
@@ -3434,6 +3950,9 @@ std::vector<TableResult> Recognizer::Impl::runImage(const cv::Mat& bgrIn,
           result = std::move(wirelessRebuilt);
         }
       }
+    }
+    if (dirs.enhance.mode != PreprocessMode::RawModel) {
+      splitGluedAdjacentColumns(bgr, ocrBoxes, &result, lazyRecBatch);
     }
 
   }
