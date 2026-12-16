@@ -401,6 +401,10 @@ struct ModelDirs {
   // brush erase, scope mask, ROI crop, quarter rotation). Empty by default.
   ImageCleanupConfig cleanup;
 
+  // Optional post-OCR watermark text filter (comma/semicolon/newline-separated literal
+  // substrings or /regex/ rules stripped from every recognized cell). Empty by default.
+  std::string watermarkTextFilter;
+
   // Returns true when all model paths and backend credentials match (ignoring runtime-only
   // image-enhancement flags that can be updated in place without reloading models).
   bool sameModels(const ModelDirs& o) const {
@@ -416,7 +420,8 @@ struct ModelDirs {
 
   bool operator==(const ModelDirs& o) const {
     return sameModels(o) && enhance == o.enhance && gridSensitivity == o.gridSensitivity &&
-           pdf == o.pdf && tableAlgorithm == o.tableAlgorithm && cleanup == o.cleanup;
+           pdf == o.pdf && tableAlgorithm == o.tableAlgorithm && cleanup == o.cleanup &&
+           watermarkTextFilter == o.watermarkTextFilter;
   }
   bool operator!=(const ModelDirs& o) const { return !(*this == o); }
 };
@@ -492,6 +497,9 @@ class Recognizer {
 
   // Updates interactive image-cleanup settings in place without reloading models.
   void setImageCleanup(const ImageCleanupConfig& cleanup);
+
+  // Updates post-OCR custom watermark text filter rules in place without reloading models.
+  void setWatermarkTextFilter(const std::string& filter);
 
   // The directory set this recognizer was constructed with.
   const ModelDirs& dirs() const;

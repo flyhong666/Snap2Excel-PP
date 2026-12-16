@@ -278,6 +278,7 @@ constexpr int kSetHitThemeModeBase = 70;    // 70..72: 3-way segmented control
 constexpr int kSetHitCachePolicyBase = 80;  // 80..82: 3-way segmented control
 constexpr int kSetHitPdfDpiBase = 90;       // 90..92: 3-way segmented control (150/200/300 DPI)
 constexpr int kSetHitEnhanceBase = 300;     // 300..313: granular enhance toggle cards
+constexpr int kSetHitWatermarkTextFilter = 330;
 
 struct EnhanceItemMeta {
   const wchar_t* shortLabel;
@@ -1374,6 +1375,8 @@ struct AppState {
   D2D1_RECT_F settingsEnhanceViewport{};
   D2D1_RECT_F settingsEnhanceGroupRects[kEnhanceGroupCount]{};
   D2D1_RECT_F settingsEnhanceRects[kEnhanceItemCount]{};
+  D2D1_RECT_F settingsWatermarkFilterRect{};
+  std::string watermarkTextFilter;
   float settingsEnhanceScrollY = 0.0f;
   float settingsEnhanceMaxScrollY = 0.0f;
   // Tab 2: PDF 文档
@@ -4544,6 +4547,9 @@ void layoutModals() {
           ey += cardH + cardGap;
         }
       }
+      ey += 8.0f;
+      g->settingsWatermarkFilterRect = D2D1::RectF(contentL, ey, cardR, ey + cardH);
+      ey += cardH + cardGap;
       const float totalH = (ey - cardGap) - vpTop;
       const float vpH = std::max(1.0f, vpBot - vpTop);
       g->settingsEnhanceMaxScrollY = std::max(0.0f, totalH - vpH + 4.0f);
@@ -4558,6 +4564,8 @@ void layoutModals() {
           g->settingsEnhanceRects[i].top -= g->settingsEnhanceScrollY;
           g->settingsEnhanceRects[i].bottom -= g->settingsEnhanceScrollY;
         }
+        g->settingsWatermarkFilterRect.top -= g->settingsEnhanceScrollY;
+        g->settingsWatermarkFilterRect.bottom -= g->settingsEnhanceScrollY;
       }
     }
 
@@ -6635,6 +6643,7 @@ void startRecognition() {
   dirs.enhance = g->enhance;
   dirs.pdf = g->pdfOpts;
   dirs.cleanup = g->imageCleanup;
+  dirs.watermarkTextFilter = g->watermarkTextFilter;
   if (g->pdfPageCount > 0 && dirs.cleanup.isActive()) {
     dirs.cleanup.targetPdfPage = g->pdfCurrentPage;
   }
@@ -6898,6 +6907,10 @@ void startRecognition() {
           if (g->cachedDirs.cleanup != dirs.cleanup) {
             g->cachedRec->setImageCleanup(dirs.cleanup);
             g->cachedDirs.cleanup = dirs.cleanup;
+          }
+          if (g->cachedDirs.watermarkTextFilter != dirs.watermarkTextFilter) {
+            g->cachedRec->setWatermarkTextFilter(dirs.watermarkTextFilter);
+            g->cachedDirs.watermarkTextFilter = dirs.watermarkTextFilter;
           }
         }
         g->cachedRec->setProvision(provision);
@@ -10512,6 +10525,16 @@ void paintSettings() {
                         kEnhanceItems[i].subtitle, g->enhance.*(kEnhanceItems[i].field));
       }
     }
+    if (g->settingsWatermarkFilterRect.bottom >= vp.top &&
+        g->settingsWatermarkFilterRect.top <= vp.bottom) {
+      const bool hasWmFilter = !g->watermarkTextFilter.empty();
+      const std::wstring wmSub =
+          hasWmFilter
+              ? (L"当前规则：" + utf8ToWide(g->watermarkTextFilter) + L"（点击修改或清空）")
+              : L"识别后自动从单元格剔除指定水印词（逗号分隔，支持 /正则/，点击配置）";
+      paintToggleCard(g->settingsWatermarkFilterRect, kSetHitWatermarkTextFilter,
+                      L"自定义水印文字过滤", wmSub.c_str(), hasWmFilter);
+    }
     g->dc->PopAxisAlignedClip();
 
     if (g->settingsEnhanceMaxScrollY > 0.5f && vp.bottom > vp.top) {
@@ -11067,6 +11090,7 @@ int hitSettingsElement(float x, float y) {
       for (int i = 0; i < kEnhanceItemCount; ++i) {
         if (ptInRect(g->settingsEnhanceRects[i], x, y)) return kSetHitEnhanceBase + i;
       }
+      if (ptInRect(g->settingsWatermarkFilterRect, x, y)) return kSetHitWatermarkTextFilter;
     }
   } else if (g->settingsTab == kSettingsTabPdf) {
     if (ptInRect(g->settingsPdfTextLayerRect, x, y)) return kSetHitPdfTextLayer;
@@ -11615,6 +11639,7 @@ bool loadHotkeySettings(const std::wstring& configPath = L"") {
   }
   if (readInt("settingsTab", v) && v >= 0 && v < kSettingsTabCount) g->settingsTab = v;
   if (readInt("popupSelected", v) && v >= 0 && v < kExportOptionCount) g->popupSelected = v;
+  readString("watermarkTextFilter", g->watermarkTextFilter);
   readString("ocrSource", g->ocrSource);
   readString("structureModel", g->structureModel);
   readString("detModel", g->detModel);
@@ -11711,6 +11736,7 @@ void saveHotkeySettings() {
       {"enhanceSharpenBlurry", g->enhance.sharpenBlurry},
       {"enhanceRefineLowConf", g->enhance.refineLowConf},
       {"enhanceColorRules", g->enhance.colorRules},
+      {"watermarkTextFilter", g->watermarkTextFilter},
       {"preprocessMode", static_cast<int>(g->enhance.mode)},
       {"xlsxSmartTypes", g->xlsxSmartTypes},
       {"xlsxVisualStyle", g->xlsxVisualStyle},
@@ -11931,6 +11957,7 @@ void resetCurrentSettingsTab() {
     syncControlStates();
   } else if (g->settingsTab == kSettingsTabEnhance) {
     g->enhance = tr::EnhanceOptions{};
+    g->watermarkTextFilter.clear();
     saveHotkeySettings();
     syncControlStates();
   } else if (g->settingsTab == kSettingsTabPdf) {
@@ -16569,6 +16596,22 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
             resetCurrentSettingsTab();
           } else if (b >= kSetHitEnhanceBase && b < kSetHitEnhanceBase + kEnhanceItemCount) {
             toggleEnhanceOption(g->enhance.*(kEnhanceItems[b - kSetHitEnhanceBase].field));
+          } else if (b == kSetHitWatermarkTextFilter) {
+            std::wstring entered;
+            if (runInputModal(hwnd, IconKind::Document, L"自定义水印文字过滤",
+                              L"输入识别后自动从单元格剔除的水印词（逗号、分号分隔，支持 /正则/，留空清空）：",
+                              L"例如：内部资料, 机密, /\\bCONFIDENTIAL\\b/",
+                              utf8ToWide(g->watermarkTextFilter), L"", L"保存", L"取消",
+                              false, false, false, 0, 0, &entered)) {
+              g->watermarkTextFilter = wideToUtf8(trimWide(entered));
+              saveHotkeySettings();
+              if (g->watermarkTextFilter.empty()) {
+                setInfoBar(InfoSeverity::Info, L"已清空自定义水印文字过滤规则。");
+              } else {
+                setInfoBar(InfoSeverity::Success,
+                           L"已保存水印文字过滤规则，将在下次识别后自动剔除匹配文字。");
+              }
+            }
           } else if (b == kSetHitPdfTextLayer) {
             g->pdfOpts.textLayer = !g->pdfOpts.textLayer;
             saveHotkeySettings();
@@ -18635,6 +18678,8 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR lpCmdLine, int nCmdSho
   if (!imageArg.empty()) {
     g->autoExportPath = exportArg;
     g->autoCopyAndExit = copyExitArg;
+    const std::wstring wmFilterArg = argValue(lpCmdLine, L"--watermark-filter");
+    if (!wmFilterArg.empty()) g->watermarkTextFilter = wideToUtf8(wmFilterArg);
     const std::wstring pdfPwdArg = argValue(lpCmdLine, L"--pdf-password");
     if (!pdfPwdArg.empty()) g->pdfOpts.password = wideToUtf8(pdfPwdArg);
     const std::wstring pdfPagesArg = argValue(lpCmdLine, L"--pdf-pages");

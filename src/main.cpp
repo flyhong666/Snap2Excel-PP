@@ -47,6 +47,7 @@ struct Args {
   std::string tencent;  // v1 / v2 / v3; empty = not Tencent
   bool styled = false;          // smart numeric types + borders/header shading
   tr::EnhanceOptions enhance;   // granular capture enhancements (all off by default)
+  std::string watermarkFilter;  // post-OCR watermark text filter rules
   std::string preprocessMode;   // auto | clean | dark | scan | photo | watermark | color | manual
   std::string gridSensitivity;  // auto | standard | adaptive | high (default auto)
   std::string algorithm;        // self | mineru | standard | advanced (default mineru)
@@ -82,6 +83,7 @@ Args parseArgs(int argc, char** argv) {
     else if (s == "--enhance-deskew") a.enhance.deskew = true;
     else if (s == "--enhance-invert") a.enhance.invertDarkMode = true;
     else if (s == "--enhance-watermark") a.enhance.removeWatermark = true;
+    else if (s == "--watermark-filter" && i + 1 < argc) a.watermarkFilter = tr::fromActiveCodePage(argv[++i]);
     else if (s == "--enhance-red-stamp") a.enhance.removeRedStamp = true;
     else if (s == "--enhance-normalize") a.enhance.normalizeScan = true;
     else if (s == "--enhance-denoise") a.enhance.denoiseSpeckle = true;
@@ -243,7 +245,7 @@ int main(int argc, char** argv) {
                  "[--preprocess-mode auto|raw|scan|interference|dark|low_quality|manual] "
                  "[--enhance | --enhance-crop --enhance-invert --enhance-deskew "
                  "--enhance-refine --enhance-color-rules --enhance-watermark --enhance-low-quality] "
-                 "[--auto-orient | --no-auto-orient] "
+                 "[--auto-orient | --no-auto-orient] [--watermark-filter <rules>] "
                  "[--pdf-pages <spec>] [--pdf-password <pwd>] [--pdf-dpi <72..400>] "
                  "[--pdf-no-merge] [--pdf-keep-noise] [--pdf-force-ocr] [--no-auto-download]\n");
     return 2;
@@ -266,6 +268,7 @@ int main(int argc, char** argv) {
 
   tr::ModelDirs dirs;
   dirs.enhance = args.enhance;
+  dirs.watermarkTextFilter = args.watermarkFilter;
   if (!args.preprocessMode.empty()) {
     tr::PreprocessMode pm = tr::PreprocessMode::Manual;
     if (!tr::parsePreprocessMode(args.preprocessMode, pm)) {

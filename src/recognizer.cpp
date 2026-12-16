@@ -3,6 +3,7 @@
 #include <opencv2/imgcodecs.hpp>
 
 #include <algorithm>
+#include <regex>
 #include <cmath>
 #include <cstdio>
 #include <future>
@@ -1145,6 +1146,10 @@ void Recognizer::setImageCleanup(const ImageCleanupConfig& cleanup) {
   impl_->dirs.cleanup = cleanup;
 }
 
+void Recognizer::setWatermarkTextFilter(const std::string& filter) {
+  impl_->dirs.watermarkTextFilter = filter;
+}
+
 void Recognizer::setTableAlgorithm(TableAlgorithm algorithm) {
   impl_->dirs.tableAlgorithm = algorithm;
 }
@@ -1933,6 +1938,137 @@ inline bool stitchRowChunks(const std::vector<TableResult>& chunks, int outerRow
 
 }  // namespace
 
+namespace {
+void applyWatermarkTextFilter(std::vector<TableResult>& tables, const std::string& filterSpec) {
+  if (filterSpec.empty() || tables.empty()) return;
+  struct Rule {
+    bool isRegex = false;
+    std::string literal;
+    std::string literalLower;
+    std::regex re;
+  };
+  auto trimAscii = [](std::string s) {
+    size_t b = 0;
+    while (b < s.size() && std::isspace((unsigned char)s[b])) ++b;
+    size_t e = s.size();
+    while (e > b && std::isspace((unsigned char)s[e - 1])) --e;
+    return s.substr(b, e - b);
+  };
+  auto asciiLower = [](const std::string& s) {
+    std::string out = s;
+    for (char& c : out) {
+      if (c >= 'A' && c <= 'Z') c = (char)(c - 'A' + 'a');
+    }
+    return out;
+  };
+  std::string norm;
+  norm.reserve(filterSpec.size());
+  for (size_t i = 0; i < filterSpec.size();) {
+    if (i + 2 < filterSpec.size() && (unsigned char)filterSpec[i] == 0xEF &&
+        (unsigned char)filterSpec[i + 1] == 0xBC &&
+        ((unsigned char)filterSpec[i + 2] == 0x8C || (unsigned char)filterSpec[i + 2] == 0x9B)) {
+      norm.push_back(',');
+      i += 3;
+    } else {
+      norm.push_back(filterSpec[i++]);
+    }
+  }
+  std::vector<Rule> rules;
+  std::string curTok;
+  bool inRegex = false;
+  auto flushTok = [&]() {
+    std::string tok = trimAscii(curTok);
+    curTok.clear();
+    inRegex = false;
+    if (tok.empty()) return;
+    Rule r;
+    if (tok.size() >= 3 && tok.front() == '/' && tok.back() == '/') {
+      try {
+        r.re = std::regex(tok.substr(1, tok.size() - 2),
+                          std::regex_constants::ECMAScript | std::regex_constants::icase);
+        r.isRegex = true;
+      } catch (const std::regex_error&) {
+        r.literal = tok;
+        r.literalLower = asciiLower(tok);
+      }
+    } else {
+      r.literal = tok;
+      r.literalLower = asciiLower(tok);
+    }
+    rules.push_back(std::move(r));
+  };
+  for (size_t i = 0; i < norm.size(); ++i) {
+    char c = norm[i];
+    if (!inRegex && (c == ',' || c == ';' || c == '\r' || c == '\n')) {
+      flushTok();
+      continue;
+    }
+    if (c == '/' && trimAscii(curTok).empty()) {
+      inRegex = true;
+    } else if (inRegex && c == '/' && (curTok.empty() || curTok.back() != '\\')) {
+      inRegex = false;
+    }
+    curTok.push_back(c);
+  }
+  flushTok();
+  if (rules.empty()) return;
+  for (auto& tbl : tables) {
+    for (auto& row : tbl.grid) {
+      for (auto& cell : row) {
+        if (cell.empty()) continue;
+        std::string cur = cell;
+        bool changed = false;
+        for (const auto& r : rules) {
+          if (r.isRegex) {
+            std::string next = std::regex_replace(cur, r.re, "");
+            if (next != cur) {
+              cur = std::move(next);
+              changed = true;
+            }
+          } else if (!r.literalLower.empty()) {
+            std::string low = asciiLower(cur);
+            size_t found = low.find(r.literalLower);
+            if (found != std::string::npos) {
+              std::string out;
+              out.reserve(cur.size());
+              size_t start = 0;
+              while (found != std::string::npos) {
+                out.append(cur, start, found - start);
+                start = found + r.literalLower.size();
+                found = low.find(r.literalLower, start);
+              }
+              out.append(cur, start, std::string::npos);
+              cur = std::move(out);
+              changed = true;
+            }
+          }
+        }
+        if (changed) {
+          std::string cleaned;
+          cleaned.reserve(cur.size());
+          bool prevSpace = false;
+          for (char c : cur) {
+            if (c == ' ' || c == '\t') {
+              if (!prevSpace && !cleaned.empty() && cleaned.back() != '\n') {
+                cleaned.push_back(' ');
+              }
+              prevSpace = true;
+            } else {
+              if (c == '\n') {
+                while (!cleaned.empty() && cleaned.back() == ' ') cleaned.pop_back();
+              }
+              cleaned.push_back(c);
+              prevSpace = false;
+            }
+          }
+          cell = trimAscii(std::move(cleaned));
+        }
+      }
+    }
+  }
+}
+}  // namespace
+
 std::vector<TableResult> Recognizer::run(const std::string& imagePath,
                                          const ProgressFn& progress,
                                          const std::atomic<bool>* cancel) const {
@@ -2198,6 +2334,7 @@ std::vector<TableResult> Recognizer::run(const std::string& imagePath,
       r.preprocessDetail = firstPreprocessDetail;
       out.push_back(std::move(r));
     }
+    applyWatermarkTextFilter(out, impl_->dirs.watermarkTextFilter);
     report(100, L"识别完成");
     return out;
   }
@@ -2224,7 +2361,9 @@ std::vector<TableResult> Recognizer::run(const std::string& imagePath,
     TR_LOG_INFO("recognizer", "applied interactive image cleanup -> %dx%d", bgr.cols, bgr.rows);
   }
   checkCancel(cancel);
-  return impl_->runImage(bgr, progress, cancel);
+  std::vector<TableResult> results = impl_->runImage(bgr, progress, cancel);
+  applyWatermarkTextFilter(results, impl_->dirs.watermarkTextFilter);
+  return results;
 }
 
 
