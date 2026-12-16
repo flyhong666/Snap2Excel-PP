@@ -2808,8 +2808,15 @@ std::vector<TableResult> Recognizer::run(const std::string& imagePath,
       }
 
       std::vector<TableResult> pageResults;
-      if (pageLayout.hasTextLayer && !pageLayout.tableBoxes.empty() &&
-          (pageLayout.tableBoxes.size() > 1 || pageLayout.nonTableTextLines >= 2)) {
+      double electronicTblHeightFrac = 0.0;
+      for (const auto& tb : pageLayout.tableBoxes) {
+        electronicTblHeightFrac += std::max(0.0, tb.y1 - tb.y0);
+      }
+      const bool needElectronicCrop =
+          pageLayout.hasTextLayer && !pageLayout.tableBoxes.empty() &&
+          (pageLayout.tableBoxes.size() > 1 ||
+           (pageLayout.nonTableTextLines >= 4 && electronicTblHeightFrac < 0.65));
+      if (needElectronicCrop) {
         const cv::Mat& srcPage = prepared.rawBgr.empty() ? prepared.bgr : prepared.rawBgr;
         const int imgW = srcPage.cols;
         const int imgH = srcPage.rows;
@@ -2829,7 +2836,80 @@ std::vector<TableResult> Recognizer::run(const std::string& imagePath,
           for (auto& sr : sub) pageResults.push_back(std::move(sr));
         }
       } else {
-        pageResults = impl_->runImage(prepared.bgr, pageProgress, cancel, /*isPdfPage=*/true);
+        // Scanned PDF (no text layer): detect wired table grids via morphology so mixed
+        // scanned prose+table pages crop out each table cleanly without touching full-page
+        // or borderless scanned tables.
+        std::vector<cv::Rect> scannedBoxes;
+        if (!pageLayout.hasTextLayer && !impl_->dirs.cleanup.isActive() && !prepared.rawBgr.empty()) {
+          const cv::Mat& srcPage = prepared.rawBgr;
+          const int imgW = srcPage.cols;
+          const int imgH = srcPage.rows;
+          if (imgW >= 400 && imgH >= 400) {
+            cv::Mat gray, bin;
+            cv::cvtColor(srcPage, gray, cv::COLOR_BGR2GRAY);
+            cv::adaptiveThreshold(gray, bin, 255, cv::ADAPTIVE_THRESH_MEAN_C,
+                                  cv::THRESH_BINARY_INV, 15, 10);
+            cv::Mat hMask, vMask, gridMask;
+            const int hk = std::max(28, imgW / 28);
+            const int vk = std::max(24, imgH / 36);
+            cv::morphologyEx(bin, hMask, cv::MORPH_OPEN,
+                             cv::getStructuringElement(cv::MORPH_RECT, cv::Size(hk, 1)));
+            cv::morphologyEx(bin, vMask, cv::MORPH_OPEN,
+                             cv::getStructuringElement(cv::MORPH_RECT, cv::Size(1, vk)));
+            cv::bitwise_or(hMask, vMask, gridMask);
+            cv::dilate(gridMask, gridMask,
+                       cv::getStructuringElement(cv::MORPH_RECT, cv::Size(5, 5)));
+            cv::Mat labels, stats, centroids;
+            const int nComp = cv::connectedComponentsWithStats(gridMask, labels, stats, centroids);
+            double unionArea = 0.0;
+            cv::Mat coveredMask = cv::Mat::zeros(imgH, imgW, CV_8UC1);
+            for (int ci = 1; ci < nComp; ++ci) {
+              const int x = stats.at<int>(ci, cv::CC_STAT_LEFT);
+              const int y = stats.at<int>(ci, cv::CC_STAT_TOP);
+              const int w = stats.at<int>(ci, cv::CC_STAT_WIDTH);
+              const int h = stats.at<int>(ci, cv::CC_STAT_HEIGHT);
+              if (w < imgW * 0.20 || h < 48) continue;
+              cv::Rect r(x, y, w, h);
+              const int hPx = cv::countNonZero(hMask(r));
+              const int vPx = cv::countNonZero(vMask(r));
+              if (hPx < w * 1.4 || vPx < h * 1.4) continue;
+              scannedBoxes.push_back(r);
+              unionArea += (double)w * (double)h;
+              cv::rectangle(coveredMask, r, cv::Scalar(255), cv::FILLED);
+            }
+            if (!scannedBoxes.empty()) {
+              std::sort(scannedBoxes.begin(), scannedBoxes.end(), [](const cv::Rect& a, const cv::Rect& b) {
+                if (std::abs(a.y - b.y) > 20) return a.y < b.y;
+                return a.x < b.x;
+              });
+              cv::Mat outsideBin;
+              cv::bitwise_and(bin, ~coveredMask, outsideBin);
+              const int outsideInk = cv::countNonZero(outsideBin);
+              const bool hasProseOutside =
+                  (scannedBoxes.size() > 1) ||
+                  (outsideInk > (int)(unionArea * 0.04) && unionArea < (double)imgW * (double)imgH * 0.72);
+              if (!hasProseOutside) scannedBoxes.clear();
+            }
+          }
+        }
+        if (!scannedBoxes.empty()) {
+          const cv::Mat& srcPage = prepared.rawBgr;
+          const int pad = 16;
+          TR_LOG_INFO("pdf", "scanned-crop page=%d tables=%zu", pageNum, scannedBoxes.size());
+          for (const auto& r : scannedBoxes) {
+            checkCancel(cancel);
+            const int x0 = std::max(0, r.x - pad);
+            const int y0 = std::max(0, r.y - pad);
+            const int x1 = std::min(srcPage.cols, r.x + r.width + pad);
+            const int y1 = std::min(srcPage.rows, r.y + r.height + pad);
+            cv::Mat tblCrop = srcPage(cv::Rect(x0, y0, x1 - x0, y1 - y0)).clone();
+            std::vector<TableResult> sub =
+                impl_->runImage(tblCrop, pageProgress, cancel, /*isPdfPage=*/true);
+            for (auto& sr : sub) pageResults.push_back(std::move(sr));
+          }
+        } else {
+          pageResults = impl_->runImage(prepared.bgr, pageProgress, cancel, /*isPdfPage=*/true);
+        }
       }
       for (auto& trRes : pageResults) {
         if (firstPreprocessMode.empty() && !trRes.preprocessMode.empty()) {

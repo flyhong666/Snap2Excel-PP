@@ -17,6 +17,7 @@
 #include <cstdint>
 #include <cstdlib>
 #include <cwctype>
+#include <map>
 #include <set>
 #include <string>
 #include <utility>
@@ -1118,10 +1119,11 @@ inline std::vector<PdfPageTable> mergePdfPageTables(std::vector<PdfPageTable> pa
     const int accCols = acc.grid.empty() ? 0 : (int)acc.grid[0].size();
     int candCols = pt.grid.empty() ? 0 : (int)pt.grid[0].size();
 
-    // Never merge two separate tables extracted from the same PDF page.
-    const bool samePage = (acc.pageEnd > 0 && pt.pageStart > 0 && acc.pageEnd == pt.pageStart);
-    bool compatible = !samePage && (accCols >= 2 && candCols == accCols);
-    if (!samePage && !compatible && accCols >= 3 && std::abs(accCols - candCols) == 1) {
+    // Only merge tables from consecutive pages (never same-page tables or tables separated
+    // by prose-only pages).
+    const bool nonConsecutive = (acc.pageEnd > 0 && pt.pageStart > 0 && pt.pageStart != acc.pageEnd + 1);
+    bool compatible = !nonConsecutive && (accCols >= 2 && candCols == accCols);
+    if (!nonConsecutive && !compatible && accCols >= 3 && std::abs(accCols - candCols) == 1) {
       if (alignMinorColumnDrift(acc.grid, &pt)) {
         candCols = (int)pt.grid[0].size();
         compatible = (candCols == accCols);
@@ -1134,6 +1136,38 @@ inline std::vector<PdfPageTable> mergePdfPageTables(std::vector<PdfPageTable> pa
     }
 
     const int startRow = findRepeatedHeaderEnd(acc.grid, pt.grid, stripPageNoise);
+    if (startRow == 0 && !acc.grid.empty() && !pt.grid.empty()) {
+      // If the next page starts with a brand-new text header unrelated to the previous
+      // table's header, treat it as a separate table rather than a continuation.
+      auto looksLikeTextHeader = [](const std::vector<std::string>& row) {
+        int filled = 0, withDigits = 0;
+        for (const auto& cell : row) {
+          const std::string n = normalizeCellText(cell);
+          if (n.empty()) continue;
+          ++filled;
+          for (char c : n) {
+            if (c >= '0' && c <= '9') {
+              ++withDigits;
+              break;
+            }
+          }
+        }
+        return filled >= 2 && withDigits * 4 <= filled;
+      };
+      if (looksLikeTextHeader(acc.grid[0]) && looksLikeTextHeader(pt.grid[0])) {
+        const int nCols = std::min((int)acc.grid[0].size(), (int)pt.grid[0].size());
+        int matched = 0;
+        for (int c = 0; c < nCols; ++c) {
+          const std::string a = normalizeCellText(acc.grid[0][(size_t)c]);
+          const std::string b = normalizeCellText(pt.grid[0][(size_t)c]);
+          if (!a.empty() && a == b) ++matched;
+        }
+        if (nCols > 0 && matched * 4 < nCols) {
+          out.push_back(std::move(pt));
+          continue;
+        }
+      }
+    }
     const int endRow = (int)pt.grid.size();
     if (startRow < endRow) {
       appendRowsToTable(&acc, pt, startRow, endRow);
@@ -1147,12 +1181,21 @@ inline std::vector<PdfPageTable> mergePdfPageTables(std::vector<PdfPageTable> pa
   if (out.size() == 1) {
     out[0].sheetName = "Sheet1";
   } else {
+    std::map<int, int> singlePageTotals;
+    for (const auto& t : out) {
+      if (t.pageStart > 0 && t.pageStart == t.pageEnd) ++singlePageTotals[t.pageStart];
+    }
+    std::map<int, int> singlePageSeen;
     for (size_t i = 0; i < out.size(); ++i) {
       if (out[i].pageStart > 0 && out[i].pageEnd > out[i].pageStart) {
         out[i].sheetName = "第" + std::to_string(out[i].pageStart) + "-" +
                            std::to_string(out[i].pageEnd) + "页";
       } else if (out[i].pageStart > 0) {
-        out[i].sheetName = "第" + std::to_string(out[i].pageStart) + "页";
+        const int p = out[i].pageStart;
+        const int idx = ++singlePageSeen[p];
+        out[i].sheetName = (singlePageTotals[p] > 1)
+                               ? ("第" + std::to_string(p) + "页-表" + std::to_string(idx))
+                               : ("第" + std::to_string(p) + "页");
       } else {
         out[i].sheetName = "Sheet" + std::to_string(i + 1);
       }

@@ -94,23 +94,74 @@ bool startsField(const std::string& s) {
   return false;
 }
 
-std::vector<Glyph> loadPageGlyphs(FPDF_TEXTPAGE tp, double H) {
+struct Affine2D {
+  double a = 1, b = 0, c = 0, d = 1, e = 0, f = 0;
+  Affine2D compose(const Affine2D& inner) const {
+    // Applies `inner` first, then `this`.
+    return {
+        a * inner.a + c * inner.b,
+        b * inner.a + d * inner.b,
+        a * inner.c + c * inner.d,
+        b * inner.c + d * inner.d,
+        a * inner.e + c * inner.f + e,
+        b * inner.e + d * inner.f + f,
+    };
+  }
+  void apply(double x, double y, double* ox, double* oy) const {
+    *ox = a * x + c * y + e;
+    *oy = b * x + d * y + f;
+  }
+};
+
+// Builds the exact affine transform from PDF page user-space to displayed top-down
+// page points [0..pageW] x [0..pageH], automatically handling /Rotate (0/90/180/270)
+// and non-zero /CropBox origins.
+Affine2D buildPageToDisplay(FPDF_PAGE page, double pageW, double pageH) {
+  const double scale = 16.0;
+  const int devW = std::max(16, (int)std::lround(pageW * scale));
+  const int devH = std::max(16, (int)std::lround(pageH * scale));
+  int x0 = 0, y0 = 0, x1 = 0, y1 = 0, x2 = 0, y2 = 0;
+  if (FPDF_PageToDevice(page, 0, 0, devW, devH, 0, 0.0, 0.0, &x0, &y0) &&
+      FPDF_PageToDevice(page, 0, 0, devW, devH, 0, 100.0, 0.0, &x1, &y1) &&
+      FPDF_PageToDevice(page, 0, 0, devW, devH, 0, 0.0, 100.0, &x2, &y2)) {
+    const double invS = 1.0 / scale;
+    const double ox = x0 * invS;
+    const double oy = y0 * invS;
+    return {(x1 - x0) * invS / 100.0, (y1 - y0) * invS / 100.0,
+            (x2 - x0) * invS / 100.0, (y2 - y0) * invS / 100.0, ox, oy};
+  }
+  return {1.0, 0.0, 0.0, -1.0, 0.0, pageH};
+}
+
+std::vector<Glyph> loadPageGlyphs(FPDF_PAGE page, FPDF_TEXTPAGE tp, const Affine2D& ptd) {
   std::vector<Glyph> out;
   const int n = FPDFText_CountChars(tp);
   out.reserve((size_t)std::max(0, n));
+  const int rot = FPDFPage_GetRotation(page) & 3;
+  constexpr double kHalfPi = 1.5707963267948966;
   for (int i = 0; i < n; ++i) {
     const double fs = FPDFText_GetFontSize(tp, i);
     const float ang = FPDFText_GetCharAngle(tp, i);
-    if (fs > 18.0 || (ang > -0.5f && std::fabs((double)ang) > 0.1)) continue;  // watermark
+    if (fs > 18.0) continue;  // large watermark / banner
+    if (ang > -0.5f) {
+      // Allow orthogonal text aligned with page /Rotate; still reject diagonal watermarks.
+      const double normAng = std::fmod(std::fabs((double)ang), kHalfPi);
+      const double distOrtho = std::min(normAng, kHalfPi - normAng);
+      if (rot == 0 && std::fabs((double)ang) > 0.1) continue;
+      if (rot != 0 && distOrtho > 0.12) continue;
+    }
     const unsigned int u = FPDFText_GetUnicode(tp, i);
     if (u == 0 || u == 0xFFFE || u == 0xFFFF || u == '\r' || u == '\n' || u == '\t') continue;
     double l = 0, r = 0, b = 0, t = 0;
     if (!FPDFText_GetCharBox(tp, i, &l, &r, &b, &t)) continue;
+    double dx0 = 0, dy0 = 0, dx1 = 0, dy1 = 0;
+    ptd.apply(l, b, &dx0, &dy0);
+    ptd.apply(r, t, &dx1, &dy1);
     Glyph g;
-    g.y0 = H - b;  // baseline (bottom) — punctuation/star glyphs share the text baseline
-    g.yc = H - 0.5 * (b + t);
-    g.x0 = l;
-    g.x1 = r;
+    g.x0 = std::min(dx0, dx1);
+    g.x1 = std::max(dx0, dx1);
+    g.y0 = std::max(dy0, dy1);  // displayed bottom baseline
+    g.yc = 0.5 * (dy0 + dy1);
     g.fs = fs > 0.0 ? fs : 10.0;
     g.s = cpToUtf8(u);
     out.push_back(std::move(g));
@@ -298,27 +349,9 @@ struct VecSeg {
   double b;      // end along perpendicular axis
 };
 
-struct Affine2D {
-  double a = 1, b = 0, c = 0, d = 1, e = 0, f = 0;
-  Affine2D compose(const Affine2D& inner) const {
-    // Applies `inner` first, then `this`.
-    return {
-        a * inner.a + c * inner.b,
-        b * inner.a + d * inner.b,
-        a * inner.c + c * inner.d,
-        b * inner.c + d * inner.d,
-        a * inner.e + c * inner.f + e,
-        b * inner.e + d * inner.f + f,
-    };
-  }
-  void apply(double x, double y, double* ox, double* oy) const {
-    *ox = a * x + c * y + e;
-    *oy = b * x + d * y + f;
-  }
-};
-
-void collectObjectSegments(FPDF_PAGEOBJECT obj, const Affine2D& parentCtm, double pageH,
-                           std::vector<VecSeg>* hSegs, std::vector<VecSeg>* vSegs, int depth) {
+void collectObjectSegments(FPDF_PAGEOBJECT obj, const Affine2D& parentCtm, const Affine2D& ptd,
+                           std::vector<VecSeg>* hSegs, std::vector<VecSeg>* vSegs,
+                           std::vector<VecSeg>* bandHSegs, int depth) {
   if (!obj || depth > 8) return;
   const int type = FPDFPageObj_GetType(obj);
   FS_MATRIX fm{1, 0, 0, 1, 0, 0};
@@ -331,8 +364,8 @@ void collectObjectSegments(FPDF_PAGEOBJECT obj, const Affine2D& parentCtm, doubl
   if (type == FPDF_PAGEOBJ_FORM) {
     const int cnt = FPDFFormObj_CountObjects(obj);
     for (int i = 0; i < cnt; ++i) {
-      collectObjectSegments(FPDFFormObj_GetObject(obj, (unsigned long)i), ctm, pageH, hSegs, vSegs,
-                            depth + 1);
+      collectObjectSegments(FPDFFormObj_GetObject(obj, (unsigned long)i), ctm, ptd, hSegs, vSegs,
+                            bandHSegs, depth + 1);
     }
     return;
   }
@@ -368,25 +401,26 @@ void collectObjectSegments(FPDF_PAGEOBJECT obj, const Affine2D& parentCtm, doubl
     if (!FPDFPathSegment_GetPoint(seg, &fx, &fy)) continue;
     double tx = 0, ty = 0;
     ctm.apply((double)fx, (double)fy, &tx, &ty);
-    const double py = pageH - ty;
-    minX = std::min(minX, tx);
-    maxX = std::max(maxX, tx);
+    double px = 0, py = 0;
+    ptd.apply(tx, ty, &px, &py);
+    minX = std::min(minX, px);
+    maxX = std::max(maxX, px);
     minY = std::min(minY, py);
     maxY = std::max(maxY, py);
     havePt = true;
 
     const int segType = FPDFPathSegment_GetType(seg);
     if (segType == FPDF_SEGMENT_MOVETO) {
-      curX = startX = tx;
+      curX = startX = px;
       curY = startY = py;
       haveCur = true;
     } else if (segType == FPDF_SEGMENT_LINETO) {
-      if (haveCur && stroke) addSegment(curX, curY, tx, py);
-      curX = tx;
+      if (haveCur && stroke) addSegment(curX, curY, px, py);
+      curX = px;
       curY = py;
       haveCur = true;
     } else {
-      curX = tx;
+      curX = px;
       curY = py;
       haveCur = true;
     }
@@ -405,6 +439,14 @@ void collectObjectSegments(FPDF_PAGEOBJECT obj, const Affine2D& parentCtm, doubl
       hSegs->push_back({0.5 * (minY + maxY), minX, maxX});
     } else if (bw <= 3.5 && bh >= 10.0) {
       vSegs->push_back({0.5 * (minX + maxX), minY, maxY});
+    } else if (bandHSegs && bw >= 80.0 && bh >= 10.0 && bh <= 48.0) {
+      // Shaded row / header background band (zebra-striped or modern borderless tables).
+      unsigned int fr = 255, fg = 255, fb = 255, fa = 0;
+      if (FPDFPageObj_GetFillColor(obj, &fr, &fg, &fb, &fa) && fa > 30 &&
+          !(fr > 246 && fg > 246 && fb > 246)) {
+        bandHSegs->push_back({minY, minX, maxX});
+        bandHSegs->push_back({maxY, minX, maxX});
+      }
     }
   }
 }
@@ -679,15 +721,20 @@ bool extractVectorGridComponent(const std::vector<VecSeg>& hSegs, const std::vec
 // header/footer rules, underlines, and chart axes, and preventing prose between two
 // tables from being swallowed into a single merged bounding box).
 void extractVectorGridTables(FPDF_PAGE page, double pageW, double pageH,
+                             const Affine2D& ptd,
                              const std::vector<Glyph>& glyphs, int pageNum1Based,
                              std::vector<PdfTextTable>* outTables,
-                             std::vector<PdfNormRect>* outBoxes) {
-  std::vector<VecSeg> hSegs, vSegs;
+                             std::vector<PdfNormRect>* outBoxes,
+                             std::vector<VecSeg>* outAllHSegs = nullptr,
+                             std::vector<VecSeg>* outBandHSegs = nullptr) {
+  std::vector<VecSeg> hSegs, vSegs, bandHSegs;
   const int objCount = FPDFPage_CountObjects(page);
   const Affine2D ident;
   for (int i = 0; i < objCount; ++i) {
-    collectObjectSegments(FPDFPage_GetObject(page, i), ident, pageH, &hSegs, &vSegs, 0);
+    collectObjectSegments(FPDFPage_GetObject(page, i), ident, ptd, &hSegs, &vSegs, &bandHSegs, 0);
   }
+  if (outAllHSegs) *outAllHSegs = hSegs;
+  if (outBandHSegs) *outBandHSegs = bandHSegs;
   if (hSegs.size() < 3 || vSegs.size() < 3) return;
 
   auto crosses = [](const VecSeg& h, const VecSeg& v) {
@@ -836,6 +883,180 @@ bool isProseOrBulletLine(const std::vector<Seg>& segs) {
   }
   if (sentencePunct >= 2) return true;
   return false;
+}
+
+// Extracts three-line tables (top/header/bottom horizontal rules, no vertical lines) and
+// shaded/zebra-striped borderless tables using aligned horizontal rules / row bands.
+void extractHorizontalRuleTables(const std::vector<VecSeg>& rawHSegs,
+                                 const std::vector<VecSeg>& bandHSegs, double pageW, double pageH,
+                                 const std::vector<Glyph>& glyphs, int pageNum1Based,
+                                 const std::vector<PdfNormRect>& excludeBoxes,
+                                 std::vector<PdfTextTable>* outTables,
+                                 std::vector<PdfNormRect>* outBoxes) {
+  std::vector<VecSeg> cand;
+  auto addIfOutside = [&](const std::vector<VecSeg>& src) {
+    for (const auto& s : src) {
+      if (s.b - s.a < 80.0) continue;
+      const double nx = 0.5 * (s.a + s.b) / std::max(1.0, pageW);
+      const double ny = s.coord / std::max(1.0, pageH);
+      // Skip page header / footer rules near the extreme top/bottom edges.
+      if (ny < 0.06 || ny > 0.94) continue;
+      bool covered = false;
+      for (const auto& eb : excludeBoxes) {
+        if (nx >= eb.x0 - 0.01 && nx <= eb.x1 + 0.01 &&
+            ny >= eb.y0 - 0.01 && ny <= eb.y1 + 0.01) {
+          covered = true;
+          break;
+        }
+      }
+      if (!covered) cand.push_back(s);
+    }
+  };
+  addIfOutside(rawHSegs);
+  addIfOutside(bandHSegs);
+  if (cand.size() < 3) return;
+
+  // Merge collinear / overlapping horizontal rules at the same Y.
+  std::sort(cand.begin(), cand.end(), [](const VecSeg& a, const VecSeg& b) {
+    if (std::fabs(a.coord - b.coord) > 2.5) return a.coord < b.coord;
+    return a.a < b.a;
+  });
+  std::vector<VecSeg> merged;
+  for (const auto& s : cand) {
+    if (!merged.empty() && std::fabs(merged.back().coord - s.coord) <= 2.5 &&
+        s.a <= merged.back().b + 10.0) {
+      merged.back().a = std::min(merged.back().a, s.a);
+      merged.back().b = std::max(merged.back().b, s.b);
+      merged.back().coord = 0.5 * (merged.back().coord + s.coord);
+    } else {
+      merged.push_back(s);
+    }
+  }
+
+  // Group vertically stacked horizontal rules that share matching [a, b] extents.
+  std::vector<char> used(merged.size(), 0);
+  for (size_t i = 0; i < merged.size(); ++i) {
+    if (used[i]) continue;
+    std::vector<VecSeg> grp;
+    grp.push_back(merged[i]);
+    used[i] = 1;
+    double refA = merged[i].a;
+    double refB = merged[i].b;
+    double lastY = merged[i].coord;
+    for (size_t j = i + 1; j < merged.size(); ++j) {
+      if (used[j]) continue;
+      if (merged[j].coord - lastY > 240.0) break;
+      if (std::fabs(merged[j].a - refA) <= 18.0 && std::fabs(merged[j].b - refB) <= 18.0) {
+        grp.push_back(merged[j]);
+        used[j] = 1;
+        refA = std::min(refA, merged[j].a);
+        refB = std::max(refB, merged[j].b);
+        lastY = merged[j].coord;
+      }
+    }
+    if (grp.size() < 3) continue;
+    const double topY = grp.front().coord;
+    const double botY = grp.back().coord;
+    if (botY - topY < 30.0) continue;
+
+    // Collect glyphs strictly inside the horizontal-rule table envelope.
+    std::vector<Glyph> boxGlyphs;
+    for (const auto& g : glyphs) {
+      const double cx = 0.5 * (g.x0 + g.x1);
+      if (cx >= refA - 4.0 && cx <= refB + 4.0 && g.yc >= topY - 2.0 && g.yc <= botY + 2.0) {
+        boxGlyphs.push_back(g);
+      }
+    }
+    if (boxGlyphs.size() < 8) continue;
+
+    std::vector<Line> lines = clusterLines(boxGlyphs, 3.0);
+    if (lines.size() < 2) continue;
+
+    // Column X-projection within the rule envelope.
+    const double lo = refA - 2.0;
+    const double hi = refB + 2.0;
+    const int N = (int)std::ceil(hi - lo) + 1;
+    if (N <= 20 || N > 200000) continue;
+    std::vector<char> occ((size_t)N, 0);
+    for (const auto& g : boxGlyphs) {
+      int a = std::clamp((int)(g.x0 - lo), 0, N - 1);
+      int b = std::clamp((int)(g.x1 - lo), 0, N - 1);
+      for (int k = a; k <= b; ++k) occ[(size_t)k] = 1;
+    }
+    std::vector<double> bounds;
+    bounds.push_back(lo - 1.0);
+    int k = 0;
+    while (k < N) {
+      if (!occ[(size_t)k]) {
+        int j = k;
+        while (j < N && !occ[(size_t)j]) ++j;
+        if (j - k >= 8 && k > 0 && j < N) bounds.push_back(lo + (k + j) / 2.0);
+        k = j;
+      } else {
+        ++k;
+      }
+    }
+    bounds.push_back(hi + 1.0);
+    const int ncols = (int)bounds.size() - 1;
+    if (ncols < 2 || ncols > 25) continue;
+
+    // Build rows: if rules separate individual rows (>= lines.size()), bucket glyphs by rule
+    // bands (preserves multi-line cells); otherwise (classic 3-line table) use text lines.
+    PdfTextTable tbl;
+    tbl.colPx.assign((size_t)ncols, 60.0);
+    for (int c = 0; c < ncols; ++c) {
+      const double w = bounds[(size_t)(c + 1)] - bounds[(size_t)c];
+      if (w > 1.0 && w < 2000.0) tbl.colPx[(size_t)c] = w;
+    }
+    int totalFilled = 0;
+    if (grp.size() >= lines.size() && grp.size() >= 4) {
+      for (size_t ri = 0; ri + 1 < grp.size(); ++ri) {
+        const double y0 = grp[ri].coord;
+        const double y1 = grp[ri + 1].coord;
+        if (y1 - y0 < 6.0) continue;
+        std::vector<std::vector<const Glyph*>> colGlyphs((size_t)ncols);
+        for (const auto& g : boxGlyphs) {
+          if (g.yc >= y0 - 1.0 && g.yc <= y1 + 1.0) {
+            const int c = columnOf(0.5 * (g.x0 + g.x1), bounds);
+            colGlyphs[(size_t)c].push_back(&g);
+          }
+        }
+        std::vector<std::string> row((size_t)ncols);
+        int nonEmpty = 0;
+        for (int c = 0; c < ncols; ++c) {
+          row[(size_t)c] = assembleCellGlyphs(colGlyphs[(size_t)c]);
+          if (!row[(size_t)c].empty()) ++nonEmpty;
+        }
+        if (nonEmpty > 0) {
+          totalFilled += nonEmpty;
+          tbl.grid.push_back(std::move(row));
+        }
+      }
+    } else {
+      for (const auto& ln : lines) {
+        std::vector<std::string> row = assignLine(ln, bounds);
+        int nonEmpty = 0;
+        for (const auto& cell : row)
+          if (!cell.empty()) ++nonEmpty;
+        if (nonEmpty >= 2) {
+          totalFilled += nonEmpty;
+          tbl.grid.push_back(std::move(row));
+        }
+      }
+    }
+    if (tbl.grid.size() < 2) continue;
+    const double fillRatio = (double)totalFilled / (double)(tbl.grid.size() * (size_t)ncols);
+    if (fillRatio < 0.45) continue;
+    tbl.pageStart = pageNum1Based;
+    tbl.pageEnd = pageNum1Based;
+    if (outTables) outTables->push_back(std::move(tbl));
+    if (outBoxes && pageW > 0.0 && pageH > 0.0) {
+      outBoxes->push_back({std::clamp(refA / pageW, 0.0, 1.0),
+                           std::clamp(topY / pageH, 0.0, 1.0),
+                           std::clamp(refB / pageW, 0.0, 1.0),
+                           std::clamp(botY / pageH, 0.0, 1.0)});
+    }
+  }
 }
 
 bool extractWirelessTextTable(const std::vector<Glyph>& glyphs, double pageW, double pageH,
@@ -1064,7 +1285,8 @@ bool extractPdfTextTables(const std::string& utf8Path, const std::string& passwo
     if (!tp) continue;
     const double W = std::max(1.0, (double)FPDF_GetPageWidthF(page));
     const double H = (double)FPDF_GetPageHeightF(page);
-    std::vector<Glyph> glyphs = loadPageGlyphs(tp, H);
+    const Affine2D ptd = buildPageToDisplay(page, W, H);
+    std::vector<Glyph> glyphs = loadPageGlyphs(page, tp, ptd);
     FPDFText_ClosePage(tp);
     if (glyphs.empty()) continue;
 
@@ -1083,7 +1305,11 @@ bool extractPdfTextTables(const std::string& utf8Path, const std::string& passwo
       // general wireless column-gutter projection.
       std::vector<PdfTextTable> pageTables;
       std::vector<PdfNormRect> wiredBoxes;
-      extractVectorGridTables(page, W, H, glyphs, p + 1, &pageTables, &wiredBoxes);
+      std::vector<VecSeg> allHSegs, bandHSegs;
+      extractVectorGridTables(page, W, H, ptd, glyphs, p + 1, &pageTables, &wiredBoxes, &allHSegs,
+                              &bandHSegs);
+      extractHorizontalRuleTables(allHSegs, bandHSegs, W, H, glyphs, p + 1, wiredBoxes,
+                                  &pageTables, &wiredBoxes);
       if (pageTables.empty()) {
         PdfTextTable wirelessTbl;
         PdfNormRect wBox;
@@ -1100,12 +1326,39 @@ bool extractPdfTextTables(const std::string& utf8Path, const std::string& passwo
               prev.grid[0].size() == genTbl.grid[0].size() && prev.spans.empty() &&
               genTbl.spans.empty()) {
             const bool sameHeader = (prev.grid[0] == genTbl.grid[0]);
-            const size_t startRow = sameHeader ? 1 : 0;
-            for (size_t r = startRow; r < genTbl.grid.size(); ++r) {
-              prev.grid.push_back(std::move(genTbl.grid[r]));
+            auto looksLikeTextHeader = [](const std::vector<std::string>& row) -> bool {
+              int nonEmpty = 0, textLike = 0;
+              for (const auto& s : row) {
+                if (s.empty()) continue;
+                ++nonEmpty;
+                bool hasDigit = false;
+                for (unsigned char ch : s) {
+                  if (std::isdigit(ch)) {
+                    hasDigit = true;
+                    break;
+                  }
+                }
+                if (!hasDigit && s.size() <= 48) ++textLike;
+              }
+              return nonEmpty >= 2 && textLike * 2 >= nonEmpty;
+            };
+            bool distinctNewHeader = false;
+            if (!sameHeader && looksLikeTextHeader(prev.grid[0]) &&
+                looksLikeTextHeader(genTbl.grid[0])) {
+              size_t matches = 0;
+              for (size_t c = 0; c < prev.grid[0].size(); ++c) {
+                if (!prev.grid[0][c].empty() && prev.grid[0][c] == genTbl.grid[0][c]) ++matches;
+              }
+              if (matches * 4 < prev.grid[0].size()) distinctNewHeader = true;
             }
-            prev.pageEnd = genTbl.pageEnd;
-            stitched = true;
+            if (!distinctNewHeader) {
+              const size_t startRow = sameHeader ? 1 : 0;
+              for (size_t r = startRow; r < genTbl.grid.size(); ++r) {
+                prev.grid.push_back(std::move(genTbl.grid[r]));
+              }
+              prev.pageEnd = genTbl.pageEnd;
+              stitched = true;
+            }
           }
         }
         if (!stitched) generalTables.push_back(std::move(genTbl));
@@ -1256,7 +1509,8 @@ std::vector<PdfPageLayoutInfo> inspectPdfPagesLayout(const std::string& utf8Path
     if (!tp) continue;
     const double W = std::max(1.0, (double)FPDF_GetPageWidthF(page));
     const double H = std::max(1.0, (double)FPDF_GetPageHeightF(page));
-    std::vector<Glyph> glyphs = loadPageGlyphs(tp, H);
+    const Affine2D ptd = buildPageToDisplay(page, W, H);
+    std::vector<Glyph> glyphs = loadPageGlyphs(page, tp, ptd);
     FPDFText_ClosePage(tp);
     if (glyphs.size() < 20) continue;
 
@@ -1279,7 +1533,11 @@ std::vector<PdfPageLayoutInfo> inspectPdfPagesLayout(const std::string& utf8Path
       continue;
     }
 
-    extractVectorGridTables(page, W, H, glyphs, pages0Based[pi] + 1, nullptr, &info.tableBoxes);
+    std::vector<VecSeg> allHSegs, bandHSegs;
+    extractVectorGridTables(page, W, H, ptd, glyphs, pages0Based[pi] + 1, nullptr,
+                            &info.tableBoxes, &allHSegs, &bandHSegs);
+    extractHorizontalRuleTables(allHSegs, bandHSegs, W, H, glyphs, pages0Based[pi] + 1,
+                                info.tableBoxes, nullptr, &info.tableBoxes);
     PdfNormRect wirelessBox;
     if (extractWirelessTextTable(glyphs, W, H, pages0Based[pi] + 1, info.tableBoxes, nullptr,
                                  &wirelessBox)) {
