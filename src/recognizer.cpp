@@ -3679,12 +3679,14 @@ std::vector<TableResult> Recognizer::Impl::runImage(const cv::Mat& bgrIn,
       for (const auto& r : recRes) texts.push_back(r.first);
       return texts;
     };
-    // Extreme-aspect wired screenshots: SLANet collapses on the full image, and generic
-    // wired_grid / column-strip paths lack blank-cell re-OCR (which recovers lone '/' and
-    // tiny single-char cells missed by tiled DBNet). Try full-res self_wired recovery FIRST
-    // so clean-rule extreme-tall screenshots short-circuit before Layer 2a/2b; if the image
-    // is wireless (no grid rules), `improved` stays false and later layers handle it normally.
-    if (!improved && OcrPipeline::isExtremeTall(bgr.rows, bgr.cols)) {
+    // Extreme-aspect wired screenshots and large-format wired PDFs (e.g. A3): SLANet (488px)
+    // and RT-DETR (640px, 300-cell cap) lose fine merges or shift columns on dense high-res
+    // grids, whereas full-resolution CV line recovery (self_wired) preserves exact cell
+    // geometry, merges, and blank-cell re-OCR.
+    const bool largeFormatWiredPdf =
+        isPdfPage && dirs.enhance.mode != PreprocessMode::RawModel &&
+        result.tableCls == "wired_table" && std::max(bgr.rows, bgr.cols) >= 3400;
+    if (!improved && (OcrPipeline::isExtremeTall(bgr.rows, bgr.cols) || largeFormatWiredPdf)) {
       const std::vector<mineru::OcrItem> ocrItems =
           mineru::buildOcrItems(ocrBoxes, bgr.rows, bgr.cols);
       mineru::BlankCellRecFn blankRecFn;
@@ -3736,7 +3738,11 @@ std::vector<TableResult> Recognizer::Impl::runImage(const cv::Mat& bgrIn,
         const bool keepsText =
             wired_detail::textCharCount(recovered.grid) >=
             (int)(baselineChars * 0.90);
-        if (recoveredCols >= 2 && (groupedRows || selfUnderSegmented) && keepsText) {
+        const bool acceptLargeWired =
+            largeFormatWiredPdf && recoveredRows >= 2 && recoveredCols >= 2 &&
+            recoveredRows >= (int)(ocrRows * 0.80);
+        if (recoveredCols >= 2 && (groupedRows || selfUnderSegmented || acceptLargeWired) &&
+            keepsText) {
           result = std::move(recovered);
           improved = true;
         }

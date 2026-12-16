@@ -920,6 +920,7 @@ inline void cleanOcrPageTable(PdfPageTable* t) {
   if (!t || t->grid.empty()) return;
   ensureRectangular(t);
   std::vector<std::vector<std::string>>& g = t->grid;
+  bool structureChanged = false;
 
   int limit = (int)g.size() < 12 ? (int)g.size() : 12;
   int hdr = -1, best = 0;
@@ -928,7 +929,10 @@ inline void cleanOcrPageTable(PdfPageTable* t) {
     if (sc > best) { best = sc; hdr = i; }
   }
   if (best >= 3) {
-    if (hdr > 0) g.erase(g.begin(), g.begin() + hdr);
+    if (hdr > 0) {
+      g.erase(g.begin(), g.begin() + hdr);
+      structureChanged = true;
+    }
   } else {
     int firstData = -1;
     for (int i = 0; i < (int)g.size(); ++i) {
@@ -938,7 +942,10 @@ inline void cleanOcrPageTable(PdfPageTable* t) {
       }
       if (hasDate) { firstData = i; break; }
     }
-    if (firstData > 0) g.erase(g.begin(), g.begin() + firstData);
+    if (firstData > 0) {
+      g.erase(g.begin(), g.begin() + firstData);
+      structureChanged = true;
+    }
   }
   if (g.empty()) return;
 
@@ -963,6 +970,7 @@ inline void cleanOcrPageTable(PdfPageTable* t) {
         ng.push_back(std::move(nr));
       }
       g.swap(ng);
+      structureChanged = true;
     }
   }
 
@@ -979,6 +987,7 @@ inline void cleanOcrPageTable(PdfPageTable* t) {
       std::vector<std::string> hrow((size_t)K);
       for (int c = 0; c < K; ++c) hrow[(size_t)c] = toks[(size_t)c];
       g[0] = std::move(hrow);
+      structureChanged = true;
     }
   }
 
@@ -988,10 +997,13 @@ inline void cleanOcrPageTable(PdfPageTable* t) {
     for (auto& r : g) {
       if (ocrNonEmptyCount(r) > 0) ng.push_back(std::move(r));
     }
+    if (ng.size() != g.size()) structureChanged = true;
     g.swap(ng);
   }
 
+  const size_t rowsBeforeNoise = g.size();
   stripTrailingNoiseRows(t);
+  if (g.size() != rowsBeforeNoise) structureChanged = true;
 
   for (auto& r : g) {
     for (auto& c : r) c = ocrNormalizeCell(c);
@@ -1003,6 +1015,7 @@ inline void cleanOcrPageTable(PdfPageTable* t) {
     if (r.size() > 1 && ocrNonEmptyCount({r[0]}) == 0 && ocrIsDateCell(r[1])) {
       r.erase(r.begin());
       r.push_back(std::string());
+      structureChanged = true;
     }
   }
 
@@ -1070,11 +1083,15 @@ inline void cleanOcrPageTable(PdfPageTable* t) {
           folded.push_back(std::move(row));
         }
       }
+      if (folded.size() != g.size()) structureChanged = true;
       g.swap(folded);
     }
   }
 
-  t->spans.clear();
+  if (structureChanged || t->spans.size() != g.size() ||
+      (!g.empty() && !t->spans.empty() && t->spans[0].size() != g[0].size())) {
+    t->spans.clear();
+  }
   if (!g.empty() && (int)t->colPx.size() != (int)g[0].size()) t->colPx.clear();
   if (t->rowPx.size() > g.size()) t->rowPx.resize(g.size());
 }
