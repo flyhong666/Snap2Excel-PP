@@ -117,9 +117,25 @@ struct HttpRequest {
 
 enum class TimeoutMode { Bulk, Quick, Probe };
 
-HINTERNET openSession(TimeoutMode mode) {
-  HINTERNET session = WinHttpOpen(L"Snap2Excel-PP/1.0", WINHTTP_ACCESS_TYPE_DEFAULT_PROXY,
-                                  WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
+bool isProxyFallbackError(DWORD err) {
+  return err == ERROR_WINHTTP_CANNOT_CONNECT || err == ERROR_WINHTTP_NAME_NOT_RESOLVED ||
+         err == ERROR_WINHTTP_TIMEOUT || err == ERROR_WINHTTP_AUTO_PROXY_SERVICE_ERROR ||
+         err == ERROR_WINHTTP_AUTODETECTION_FAILED ||
+         err == ERROR_WINHTTP_UNABLE_TO_DOWNLOAD_SCRIPT ||
+         err == ERROR_WINHTTP_BAD_AUTO_PROXY_SCRIPT || err == ERROR_WINHTTP_CONNECTION_ERROR;
+}
+
+HINTERNET openSession(TimeoutMode mode, bool directOnly = false) {
+  // Prefer AUTOMATIC_PROXY so WinHTTP honours the Windows system/VPN proxy (WinINet/IE
+  // settings and PAC scripts) instead of the usually-empty netsh winhttp table.
+  HINTERNET session = WinHttpOpen(
+      L"Snap2Excel-PP/1.0",
+      directOnly ? WINHTTP_ACCESS_TYPE_NO_PROXY : WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
+      WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
+  if (!session && !directOnly) {
+    session = WinHttpOpen(L"Snap2Excel-PP/1.0", WINHTTP_ACCESS_TYPE_DEFAULT_PROXY,
+                          WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
+  }
   if (!session) return nullptr;
   // Small manifests use short timeouts so a blocked host fails over to a mirror quickly;
   // the probe is shorter still, because a mirror that cannot deliver 256 KiB in a few
@@ -140,7 +156,7 @@ HINTERNET openSession(TimeoutMode mode) {
 }
 
 bool openRequest(HttpRequest& handles, const std::wstring& url, TimeoutMode mode,
-                 std::wstring& error) {
+                 std::wstring& error, bool directOnly = false) {
   URL_COMPONENTS components{};
   components.dwStructSize = sizeof(components);
   components.dwSchemeLength = components.dwHostNameLength = components.dwUrlPathLength =
@@ -153,7 +169,7 @@ bool openRequest(HttpRequest& handles, const std::wstring& url, TimeoutMode mode
   std::wstring path(components.lpszUrlPath, components.dwUrlPathLength);
   if (components.dwExtraInfoLength) path.append(components.lpszExtraInfo, components.dwExtraInfoLength);
 
-  handles.session = openSession(mode);
+  handles.session = openSession(mode, directOnly);
   if (!handles.session) {
     error = L"网络初始化失败";
     return false;
@@ -259,9 +275,10 @@ bool sendGetFollowRedirects(HttpRequest& handles, const std::wstring& initialUrl
                             DWORD& outStatus, std::wstring& error) {
   std::wstring currentUrl = initialUrl;
   outStatus = 0;
+  bool directOnly = false;
   for (int hop = 0; hop < 6; ++hop) {
     HttpRequest attempt;
-    if (!openRequest(attempt, currentUrl, mode, error)) return false;
+    if (!openRequest(attempt, currentUrl, mode, error, directOnly)) return false;
     if (!extraHeaders.empty()) {
       WinHttpAddRequestHeaders(attempt.request, extraHeaders.c_str(), (DWORD)-1L,
                                WINHTTP_ADDREQ_FLAG_ADD | WINHTTP_ADDREQ_FLAG_REPLACE);
@@ -269,7 +286,13 @@ bool sendGetFollowRedirects(HttpRequest& handles, const std::wstring& initialUrl
     if (!WinHttpSendRequest(attempt.request, WINHTTP_NO_ADDITIONAL_HEADERS, 0,
                             WINHTTP_NO_REQUEST_DATA, 0, 0, 0) ||
         !WinHttpReceiveResponse(attempt.request, nullptr)) {
-      error = L"下载请求失败（网络错误）";
+      const DWORD err = GetLastError();
+      if (!directOnly && isProxyFallbackError(err)) {
+        directOnly = true;
+        --hop;
+        continue;
+      }
+      error = L"下载请求失败（网络错误，WinHTTP " + std::to_wstring(err) + L"）";
       return false;
     }
     const DWORD status = queryStatus(attempt.request);
@@ -368,8 +391,11 @@ bool httpDownloadDirect(const std::wstring& url, const std::wstring& destPath,
     return true;
   }
   if (!sent || (status != 200 && !partial)) {
-    error = sent ? L"下载失败（HTTP " + std::to_wstring(status) + L"）"
-                 : L"下载请求失败（网络错误）";
+    if (sent) {
+      error = L"下载失败（HTTP " + std::to_wstring(status) + L"）";
+    } else if (error.empty()) {
+      error = L"下载请求失败（网络错误）";
+    }
     return false;
   }
   if (looksLikeHtml(handles.request)) {
@@ -455,18 +481,17 @@ bool httpFetchToMemory(const std::wstring& url, const std::atomic<bool>* cancel,
                        std::string& out, std::wstring& error, size_t maxBytes = 8u << 20) {
   out.clear();
   HttpRequest handles;
-  if (!openRequest(handles, url, TimeoutMode::Quick, error)) return false;
+  DWORD status = 0;
+  if (!sendGetFollowRedirects(handles, url, TimeoutMode::Quick, L"", status, error)) {
+    if (cancel && cancel->load()) error = L"已取消";
+    return false;
+  }
   if (cancel && cancel->load()) {
     error = L"已取消";
     return false;
   }
-  const bool sent = WinHttpSendRequest(handles.request, WINHTTP_NO_ADDITIONAL_HEADERS, 0,
-                                       WINHTTP_NO_REQUEST_DATA, 0, 0, 0) &&
-                    WinHttpReceiveResponse(handles.request, nullptr);
-  const DWORD status = sent ? queryStatus(handles.request) : 0;
-  if (!sent || status != 200) {
-    error = sent ? L"下载失败（HTTP " + std::to_wstring(status) + L"）"
-                 : L"下载请求失败（网络错误）";
+  if (status != 200) {
+    error = L"下载失败（HTTP " + std::to_wstring(status) + L"）";
     return false;
   }
   if (looksLikeHtml(handles.request)) {

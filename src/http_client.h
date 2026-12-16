@@ -67,8 +67,12 @@ inline HttpResponse httpRequest(const Url& url, const std::wstring& method,
                                 const std::wstring& headers, const std::string& body,
                                 const std::atomic<bool>* cancel) {
   WinHttpHandle session, connect, request;
-  session.h = WinHttpOpen(L"table_rec/1.0", WINHTTP_ACCESS_TYPE_DEFAULT_PROXY,
+  session.h = WinHttpOpen(L"table_rec/1.0", WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
                           WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
+  if (!session.h) {
+    session.h = WinHttpOpen(L"table_rec/1.0", WINHTTP_ACCESS_TYPE_DEFAULT_PROXY,
+                            WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
+  }
   if (!session.h) throw std::runtime_error("WinHTTP 初始化失败");
   WinHttpSetTimeouts(session.h, 30000, 30000, 60000, 60000);
 

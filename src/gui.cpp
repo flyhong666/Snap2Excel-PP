@@ -1462,6 +1462,7 @@ struct AppState {
   bool wpsReturnToTray = false;
   std::wstring modelsDir;
   std::wstring autoExportPath;
+  bool persistSettings = true;
 
   // Persistent recognizer so repeat runs skip the 1.4-2.2 s model load. Guarded by
   // recMutex; rebuilt when the selected models or backend change, released after a
@@ -11150,6 +11151,13 @@ bool loadHotkeySettings(const std::wstring& configPath = L"") {
   bool loadedOk = true;
   if (!configPath.empty()) {
     j = readJsonObjectFile(configPath, &loadedOk);
+    if (!loadedOk) {
+      const bool isRelative = configPath.find(L':') == std::wstring::npos &&
+                              configPath[0] != L'\\' && configPath[0] != L'/';
+      if (isRelative) {
+        j = readJsonObjectFile(tr::exeDir() + L"\\" + configPath, &loadedOk);
+      }
+    }
     if (!loadedOk) return false;
   } else {
     std::lock_guard<std::mutex> lock(settingsFileMutex());
@@ -11351,6 +11359,7 @@ bool captureWindowPlacement() {
 }
 
 void saveHotkeySettings() {
+  if (!g || !g->persistSettings) return;
   std::lock_guard<std::mutex> lock(settingsFileMutex());
   nlohmann::json j = readSettingsJsonLocked();
   j["version"] = 1;
@@ -17701,6 +17710,14 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR lpCmdLine, int nCmdSho
     }
   }
   const std::wstring configArg = argValue(lpCmdLine, L"--config");
+  const std::wstring exportArg = argValue(lpCmdLine, L"--export");
+  const bool hasCliSettingsOverride =
+      !configArg.empty() || !exportArg.empty() || hasFlag(lpCmdLine, L"--styled") ||
+      hasFlag(lpCmdLine, L"--no-styled") || !argValue(lpCmdLine, L"--cloud").empty() ||
+      !argValue(lpCmdLine, L"--algorithm").empty() || !argValue(lpCmdLine, L"--pdf-dpi").empty() ||
+      argValue(lpCmdLine, L"--pdf-no-merge") == L"1";
+  // Never overwrite the GUI's settings.json during --config, --export, or CLI-override runs.
+  g->persistSettings = !hasCliSettingsOverride;
   const bool customConfigLoaded = loadHotkeySettings(configArg);  // settings.json or --config
   if (hasFlag(lpCmdLine, L"--styled")) {
     g->xlsxSmartTypes = true;
@@ -17803,7 +17820,7 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR lpCmdLine, int nCmdSho
 
   // Optional CLI automation: preload image/PDF, optionally run and export, then exit.
   if (!imageArg.empty()) {
-    g->autoExportPath = argValue(lpCmdLine, L"--export");
+    g->autoExportPath = exportArg;
     const std::wstring pdfPwdArg = argValue(lpCmdLine, L"--pdf-password");
     if (!pdfPwdArg.empty()) g->pdfOpts.password = wideToUtf8(pdfPwdArg);
     const std::wstring pdfPagesArg = argValue(lpCmdLine, L"--pdf-pages");

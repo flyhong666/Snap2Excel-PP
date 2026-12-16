@@ -3,7 +3,7 @@
 The model tarballs are uncompressed tar archives; size and sha256 come from resources/models.json.
 
 Usage:
-    python tools/fetch_models.py [--dest models] [--only SLANet_plus ...]
+    python tools/fetch_models.py [--dest models] [--default-models | --only SLANet_plus ...]
 """
 import argparse
 import hashlib
@@ -68,12 +68,22 @@ def fetch(spec, dest_root):
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--dest", default=os.path.join(HERE, "models"))
-    ap.add_argument("--only", nargs="*")
+    sel = ap.add_mutually_exclusive_group()
+    sel.add_argument("--only", nargs="*")
+    sel.add_argument(
+        "--default-models",
+        "--default",
+        action="store_true",
+        dest="default_models",
+        help="only download the recommended default models",
+    )
     args = ap.parse_args()
 
     cfg = json.load(open(os.path.join(HERE, "resources", "models.json"), encoding="utf-8"))
     os.makedirs(args.dest, exist_ok=True)
     for spec in cfg["models"]:
+        if args.default_models and not spec.get("default"):
+            continue
         if args.only and spec["id"] not in args.only:
             continue
         if not spec.get("files") and not spec.get("size"):
