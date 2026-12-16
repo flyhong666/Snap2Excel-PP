@@ -211,6 +211,11 @@ enum ModelCachePolicy {
   kModelCacheKeepResident = 2,
 };
 
+enum PreviewWheelMode {
+  kPreviewWheelDocument = 0,
+  kPreviewWheelCanvas = 1,
+};
+
 // Hit-test target IDs inside the Settings (设置) modal.
 constexpr int kSetHitNone = 0;
 constexpr int kSetHitClose = 1;
@@ -278,6 +283,7 @@ constexpr int kSetHitCloseActionBase = 60;  // 60..62: 3-way segmented control
 constexpr int kSetHitThemeModeBase = 70;    // 70..72: 3-way segmented control
 constexpr int kSetHitCachePolicyBase = 80;  // 80..82: 3-way segmented control
 constexpr int kSetHitPdfDpiBase = 90;       // 90..92: 3-way segmented control (150/200/300 DPI)
+constexpr int kSetHitPreviewWheelBase = 95; // 95..96: 2-way segmented control (文档模式 / 画布模式)
 constexpr int kSetHitEnhanceBase = 300;     // 300..313: granular enhance toggle cards
 constexpr int kSetHitWatermarkTextFilter = 330;
 
@@ -1146,8 +1152,11 @@ struct AppState {
   UINT imgPixelW = 0, imgPixelH = 0;
   float previewZoom = 1.0f;
   bool previewFitMode = true;
+  bool previewZoomExpanded = false;
+  bool tableZoomExpanded = false;
   float previewPanX = 0.0f, previewPanY = 0.0f;
   bool panningPreview = false;
+  bool middlePanDragged = false;
   POINT panStartPt{};
   float panStartX = 0.0f, panStartY = 0.0f;
   D2D1_RECT_F previewVThumbRect{};
@@ -1391,11 +1400,18 @@ struct AppState {
   // Tab 3: 快捷键
   D2D1_RECT_F settingsFieldRects[kShortcutCount]{};
   D2D1_RECT_F settingsClearRects[kShortcutCount]{};
-  // Tab 3: 常规
+  // Tab 4: 常规
+  int previewWheelMode = kPreviewWheelDocument;
+  D2D1_RECT_F settingsGeneralViewport{};
+  D2D1_RECT_F settingsGeneralSecRects[3]{};
+  float settingsGeneralScrollY = 0.0f;
+  float settingsGeneralMaxScrollY = 0.0f;
   D2D1_RECT_F settingsCloseCardRect{};
   D2D1_RECT_F settingsCloseSegRects[3]{};
   D2D1_RECT_F settingsThemeCardRect{};
   D2D1_RECT_F settingsThemeSegRects[3]{};
+  D2D1_RECT_F settingsPreviewWheelCardRect{};
+  D2D1_RECT_F settingsPreviewWheelSegRects[2]{};
   D2D1_RECT_F settingsCacheCardRect{};
   D2D1_RECT_F settingsCacheSegRects[3]{};
   D2D1_RECT_F settingsAutoUpdateRect{};
@@ -3350,10 +3366,10 @@ void syncControlStates() {
     const std::wstring modeSuffix = modeName.empty() ? L"" : (L"（当前：" + modeName + L"）");
     sb->tooltip = (showSidebar ? L"收起左侧设置栏" : L"展开左侧设置栏") + modeSuffix;
   }
-  setState(kCtrlZoomOut, hasImg, hasImg);
-  setState(kCtrlZoomFit, hasImg, hasImg);
+  setState(kCtrlZoomOut, hasImg && g->previewZoomExpanded, hasImg && g->previewZoomExpanded);
+  setState(kCtrlZoomFit, hasImg && g->previewZoomExpanded, hasImg && g->previewZoomExpanded);
   setState(kCtrlZoom100, hasImg, hasImg);
-  setState(kCtrlZoomIn, hasImg, hasImg);
+  setState(kCtrlZoomIn, hasImg && g->previewZoomExpanded, hasImg && g->previewZoomExpanded);
   const bool hasPdf = hasImg && g->pdfPageCount > 0;
   const bool multiPdf = hasImg && g->pdfPageCount > 1;
   setState(kCtrlPdfPrev, multiPdf && g->pdfCurrentPage > 0, multiPdf);
@@ -3431,10 +3447,10 @@ void syncControlStates() {
   setState(kCtrlEditPdfAll, !g->busy && showEditBar && multiPdf, showEditBar && multiPdf);
   if (Ctrl* c = findCtrl(kCtrlEditPdfAll)) c->checked = g->imageCleanup.applyToAllPdfPages;
   const bool showTableToolbar = !g->busy && hasGrid && !fullStageEdit;
-  setState(kCtrlTableZoomOut, showTableToolbar, showTableToolbar);
-  setState(kCtrlTableZoomFit, showTableToolbar, showTableToolbar);
+  setState(kCtrlTableZoomOut, showTableToolbar && g->tableZoomExpanded, showTableToolbar && g->tableZoomExpanded);
+  setState(kCtrlTableZoomFit, showTableToolbar && g->tableZoomExpanded, showTableToolbar && g->tableZoomExpanded);
   setState(kCtrlTableZoom100, showTableToolbar, showTableToolbar);
-  setState(kCtrlTableZoomIn, showTableToolbar, showTableToolbar);
+  setState(kCtrlTableZoomIn, showTableToolbar && g->tableZoomExpanded, showTableToolbar && g->tableZoomExpanded);
   setState(kCtrlTableUndo, showTableToolbar && !g->tableUndoStack.empty(), showTableToolbar);
   setState(kCtrlTableRedo, showTableToolbar && !g->tableRedoStack.empty(), showTableToolbar);
   setState(kCtrlTableReset, showTableToolbar && canResetActiveTable(), showTableToolbar);
@@ -4084,69 +4100,74 @@ void layoutUI() {
       }
     }
 
-    // Floating bottom-center zoom capsule (+ PDF page capsule when multi-page) inside previewCanvas.
+    // Minimalist bottom-right zoom pill (single % badge at rest, expands left on hover)
+    // + optional bottom-center PDF page capsule when multi-page.
     const D2D1_RECT_F& cv = g->layout.previewCanvas;
-    const float dockW = 164.0f;
-    const float dockH = 34.0f;
-    const float dockCx = (cv.left + cv.right) * 0.5f;
-    const float dockB = cv.bottom - 12.0f;
-    const float dockT = dockB - dockH;
-    float dockL = dockCx - dockW * 0.5f;
+    const float dockH = 28.0f;
+    const float dockW = g->previewZoomExpanded ? 146.0f : 52.0f;
+    const float dockR = cv.right - 14.0f;
+    const float dockB = cv.bottom - 10.0f;
+    const float dockL = std::max(cv.left + 8.0f, dockR - dockW);
+    const float dockT = std::max(cv.top + 8.0f, dockB - dockH);
     if (g->pdfPageCount > 1) {
       const std::wstring pageLbl =
           std::to_wstring(g->pdfCurrentPage + 1) + L" / " + std::to_wstring(g->pdfPageCount);
-      const float lblW = std::max(44.0f, textWidth(pageLbl, g->fmtBodyCenter) + 16.0f);
-      const float pageDockW = 8.0f + 26.0f + 2.0f + lblW + 2.0f + 26.0f + 8.0f;
-      const float dockGap = 8.0f;
-      const float canvasW = std::max(0.0f, cv.right - cv.left);
-      float pageDockL = 0.0f;
-      float pageDockT = 0.0f;
-      if (canvasW >= pageDockW + dockGap + dockW + 16.0f) {
-        const float totalW = pageDockW + dockGap + dockW;
-        pageDockL = dockCx - totalW * 0.5f;
-        pageDockT = dockT;
-        dockL = pageDockL + pageDockW + dockGap;
-      } else {
-        pageDockL = dockCx - pageDockW * 0.5f;
-        pageDockT = dockT - dockH - 6.0f;
-        dockL = dockCx - dockW * 0.5f;
+      const float lblW = std::max(44.0f, textWidth(pageLbl, g->fmtBodyCenter) + 14.0f);
+      const float pageDockW = 6.0f + 24.0f + 2.0f + lblW + 2.0f + 24.0f + 6.0f;
+      const float dockCx = (cv.left + cv.right) * 0.5f;
+      float pageDockL = dockCx - pageDockW * 0.5f;
+      float pageDockT = dockT;
+      if (pageDockL + pageDockW + 8.0f > dockL) {
+        pageDockL = std::max(cv.left + 10.0f, dockL - pageDockW - 8.0f);
+        if (pageDockL + pageDockW + 8.0f > dockL) {
+          pageDockL = dockCx - pageDockW * 0.5f;
+          pageDockT = dockT - dockH - 6.0f;
+        }
       }
       g->layout.previewPageDock =
           D2D1::RectF(pageDockL, pageDockT, pageDockL + pageDockW, pageDockT + dockH);
-      float px = pageDockL + 8.0f;
-      const float py1 = pageDockT + 4.0f, py2 = pageDockT + dockH - 4.0f;
+      float px = pageDockL + 6.0f;
+      const float py1 = pageDockT + 2.0f, py2 = pageDockT + dockH - 2.0f;
       if (Ctrl* c = findCtrl(kCtrlPdfPrev)) {
-        c->rect = D2D1::RectF(px, py1, px + 26.0f, py2);
-        px += 28.0f;
+        c->rect = D2D1::RectF(px, py1, px + 24.0f, py2);
+        px += 26.0f;
       }
       if (Ctrl* c = findCtrl(kCtrlPdfPageJump)) {
         c->rect = D2D1::RectF(px, py1, px + lblW, py2);
         px += lblW + 2.0f;
       }
       if (Ctrl* c = findCtrl(kCtrlPdfNext)) {
-        c->rect = D2D1::RectF(px, py1, px + 26.0f, py2);
+        c->rect = D2D1::RectF(px, py1, px + 24.0f, py2);
       }
     } else {
       g->layout.previewPageDock = D2D1::RectF(0, 0, 0, 0);
     }
-    const float dockR = dockL + dockW;
-    g->layout.previewZoomDock = D2D1::RectF(dockL, dockT, dockR, dockB);
-    float zx = dockL + 8.0f;
-    const float zy1 = dockT + 4.0f, zy2 = dockB - 4.0f;
-    if (Ctrl* c = findCtrl(kCtrlZoomOut)) {
-      c->rect = D2D1::RectF(zx, zy1, zx + 28.0f, zy2);
-      zx += 32.0f;
-    }
-    if (Ctrl* c = findCtrl(kCtrlZoomFit)) {
-      c->rect = D2D1::RectF(zx, zy1, zx + 44.0f, zy2);
-      zx += 48.0f;
-    }
-    if (Ctrl* c = findCtrl(kCtrlZoom100)) {
-      c->rect = D2D1::RectF(zx, zy1, zx + 36.0f, zy2);
-      zx += 40.0f;
-    }
-    if (Ctrl* c = findCtrl(kCtrlZoomIn)) {
-      c->rect = D2D1::RectF(zx, zy1, zx + 28.0f, zy2);
+    g->layout.previewZoomDock = D2D1::RectF(dockL, dockT, dockL + dockW, dockT + dockH);
+    const float zy1 = dockT + 2.0f, zy2 = dockT + dockH - 2.0f;
+    if (g->previewZoomExpanded) {
+      float zx = dockL + 5.0f;
+      if (Ctrl* c = findCtrl(kCtrlZoomOut)) {
+        c->rect = D2D1::RectF(zx, zy1, zx + 24.0f, zy2);
+        zx += 26.0f;
+      }
+      if (Ctrl* c = findCtrl(kCtrlZoom100)) {
+        c->rect = D2D1::RectF(zx, zy1, zx + 44.0f, zy2);
+        zx += 46.0f;
+      }
+      if (Ctrl* c = findCtrl(kCtrlZoomIn)) {
+        c->rect = D2D1::RectF(zx, zy1, zx + 24.0f, zy2);
+        zx += 26.0f;
+      }
+      if (Ctrl* c = findCtrl(kCtrlZoomFit)) {
+        c->rect = D2D1::RectF(zx, zy1, zx + 38.0f, zy2);
+      }
+    } else {
+      if (Ctrl* c = findCtrl(kCtrlZoom100)) {
+        c->rect = D2D1::RectF(dockL + 3.0f, zy1, dockL + dockW - 3.0f, zy2);
+      }
+      for (int id : {kCtrlZoomOut, kCtrlZoomIn, kCtrlZoomFit}) {
+        if (Ctrl* c = findCtrl(id)) c->rect = D2D1::RectF(0, 0, 0, 0);
+      }
     }
   }
 
@@ -4255,31 +4276,40 @@ void layoutUI() {
     }
   }
   if (showResultFooter) {
-    // Floating bottom-center zoom capsule inside tableBody (symmetrical with previewZoomDock)
+    // Minimalist bottom-right zoom pill: compact single % badge at rest, expands left on hover.
     const D2D1_RECT_F& tb = g->layout.tableBody;
-    const float dockW = 172.0f;
-    const float dockH = 34.0f;
-    const float dockCx = (tb.left + tb.right) * 0.5f;
-    const float dockB = tb.bottom - 18.0f;
-    const float dockL = std::max(tb.left + 8.0f, dockCx - dockW * 0.5f);
+    const float dockH = 28.0f;
+    const float dockW = g->tableZoomExpanded ? 146.0f : 52.0f;
+    const float dockR = tb.right - 16.0f;
+    const float dockB = tb.bottom - 16.0f;
+    const float dockL = std::max(tb.left + 8.0f, dockR - dockW);
     const float dockT = std::max(tb.top + 8.0f, dockB - dockH);
     g->layout.tableZoomDock = D2D1::RectF(dockL, dockT, dockL + dockW, dockT + dockH);
-    float zx = dockL + 8.0f;
-    const float zy1 = dockT + 4.0f, zy2 = dockT + dockH - 4.0f;
-    if (Ctrl* c = findCtrl(kCtrlTableZoomOut)) {
-      c->rect = D2D1::RectF(zx, zy1, zx + 28.0f, zy2);
-      zx += 32.0f;
-    }
-    if (Ctrl* c = findCtrl(kCtrlTableZoomFit)) {
-      c->rect = D2D1::RectF(zx, zy1, zx + 44.0f, zy2);
-      zx += 48.0f;
-    }
-    if (Ctrl* c = findCtrl(kCtrlTableZoom100)) {
-      c->rect = D2D1::RectF(zx, zy1, zx + 44.0f, zy2);
-      zx += 48.0f;
-    }
-    if (Ctrl* c = findCtrl(kCtrlTableZoomIn)) {
-      c->rect = D2D1::RectF(zx, zy1, zx + 28.0f, zy2);
+    const float zy1 = dockT + 2.0f, zy2 = dockT + dockH - 2.0f;
+    if (g->tableZoomExpanded) {
+      float zx = dockL + 5.0f;
+      if (Ctrl* c = findCtrl(kCtrlTableZoomOut)) {
+        c->rect = D2D1::RectF(zx, zy1, zx + 24.0f, zy2);
+        zx += 26.0f;
+      }
+      if (Ctrl* c = findCtrl(kCtrlTableZoom100)) {
+        c->rect = D2D1::RectF(zx, zy1, zx + 44.0f, zy2);
+        zx += 46.0f;
+      }
+      if (Ctrl* c = findCtrl(kCtrlTableZoomIn)) {
+        c->rect = D2D1::RectF(zx, zy1, zx + 24.0f, zy2);
+        zx += 26.0f;
+      }
+      if (Ctrl* c = findCtrl(kCtrlTableZoomFit)) {
+        c->rect = D2D1::RectF(zx, zy1, zx + 38.0f, zy2);
+      }
+    } else {
+      if (Ctrl* c = findCtrl(kCtrlTableZoom100)) {
+        c->rect = D2D1::RectF(dockL + 3.0f, zy1, dockL + dockW - 3.0f, zy2);
+      }
+      for (int id : {kCtrlTableZoomOut, kCtrlTableZoomIn, kCtrlTableZoomFit}) {
+        if (Ctrl* c = findCtrl(id)) c->rect = D2D1::RectF(0, 0, 0, 0);
+      }
     }
   } else {
     g->layout.tableZoomDock = D2D1::RectF(0, 0, 0, 0);
@@ -4531,7 +4561,7 @@ void layoutModals() {
   // Settings dialog: WinUI 3 two-pane Fluent layout (left nav rail + right content pane).
   {
     const float setW = std::min(744.0f, W - 40.0f);
-    const float setH = std::min(568.0f, H - 40.0f);
+    const float setH = std::min(608.0f, H - 40.0f);
     const float scx = W * 0.5f, scy = H * 0.5f;
     D2D1_RECT_F& sr = g->settingsRect;
     sr = D2D1::RectF(scx - setW * 0.5f, scy - setH * 0.5f, scx + setW * 0.5f, scy + setH * 0.5f);
@@ -4632,31 +4662,86 @@ void layoutModals() {
           D2D1::RectF(fieldR - 28.0f, cy - 12.0f, fieldR - 4.0f, cy + 12.0f);
     }
 
-    // Tab 3: 常规 (segmented cards + update toggle + offline export)
-    auto layoutSegCard = [&](D2D1_RECT_F& card, D2D1_RECT_F segs[3], float top, float totalW,
-                             float cardH = 56.0f) {
-      card = D2D1::RectF(contentL, top, contentR, top + cardH);
+    // Tab 4: 常规 (scrollable segmented cards + update toggles + offline export)
+    auto layoutSegCard = [&](D2D1_RECT_F& card, D2D1_RECT_F* segs, int count, float leftX,
+                             float rightX, float top, float totalW, float cardH = 54.0f) {
+      card = D2D1::RectF(leftX, top, rightX, top + cardH);
       const float trackR = card.right - 14.0f;
       const float trackL = trackR - totalW;
       const float midY = (card.top + card.bottom) * 0.5f;
       const float segTop = midY - 15.0f;
       const float segBot = midY + 15.0f;
-      const float segW = (totalW - 6.0f) / 3.0f;
-      for (int k = 0; k < 3; ++k) {
+      const float segW = (totalW - 6.0f) / (float)count;
+      for (int k = 0; k < count; ++k) {
         float x0 = trackL + 3.0f + (float)k * segW;
         segs[k] = D2D1::RectF(x0, segTop + 2.0f, x0 + segW, segBot - 2.0f);
       }
     };
-    layoutSegCard(g->settingsPdfDpiCardRect, g->settingsPdfDpiSegRects, T + 318.0f, 228.0f, 62.0f);
-    layoutSegCard(g->settingsCloseCardRect, g->settingsCloseSegRects, T + 88.0f, 246.0f, 54.0f);
-    layoutSegCard(g->settingsThemeCardRect, g->settingsThemeSegRects, T + 148.0f, 216.0f, 54.0f);
-    layoutSegCard(g->settingsCacheCardRect, g->settingsCacheSegRects, T + 234.0f, 228.0f, 54.0f);
-    g->settingsAutoUpdateRect = D2D1::RectF(contentL, T + 294.0f, contentR, T + 346.0f);
-    g->settingsNotifyBgRect = D2D1::RectF(contentL, T + 352.0f, contentR, T + 404.0f);
-    g->settingsOfflineCardRect = D2D1::RectF(contentL, T + 436.0f, contentR, T + 492.0f);
-    const float offMidY = (g->settingsOfflineCardRect.top + g->settingsOfflineCardRect.bottom) * 0.5f;
-    g->settingsOfflineBtnRect = D2D1::RectF(contentR - 122.0f, offMidY - 16.0f, contentR - 14.0f,
-                                            offMidY + 16.0f);
+    layoutSegCard(g->settingsPdfDpiCardRect, g->settingsPdfDpiSegRects, 3, contentL, contentR,
+                  T + 318.0f, 228.0f, 62.0f);
+
+    {
+      const float vpTop = T + 64.0f;
+      const float vpBot = footerTop - 8.0f;
+      g->settingsGeneralViewport = D2D1::RectF(contentL - 2.0f, vpTop, contentR + 10.0f, vpBot);
+      const float cardR = contentR - 8.0f;
+      float gy = vpTop + 2.0f;
+      g->settingsGeneralSecRects[0] = D2D1::RectF(contentL, gy, cardR, gy + 18.0f);
+      gy += 22.0f;
+      layoutSegCard(g->settingsCloseCardRect, g->settingsCloseSegRects, 3, contentL, cardR, gy,
+                    246.0f, 52.0f);
+      gy += 58.0f;
+      layoutSegCard(g->settingsThemeCardRect, g->settingsThemeSegRects, 3, contentL, cardR, gy,
+                    216.0f, 52.0f);
+      gy += 58.0f;
+      layoutSegCard(g->settingsPreviewWheelCardRect, g->settingsPreviewWheelSegRects, 2, contentL,
+                    cardR, gy, 168.0f, 52.0f);
+      gy += 64.0f;
+
+      g->settingsGeneralSecRects[1] = D2D1::RectF(contentL, gy, cardR, gy + 18.0f);
+      gy += 22.0f;
+      layoutSegCard(g->settingsCacheCardRect, g->settingsCacheSegRects, 3, contentL, cardR, gy,
+                    228.0f, 52.0f);
+      gy += 58.0f;
+      g->settingsAutoUpdateRect = D2D1::RectF(contentL, gy, cardR, gy + 50.0f);
+      gy += 56.0f;
+      g->settingsNotifyBgRect = D2D1::RectF(contentL, gy, cardR, gy + 50.0f);
+      gy += 62.0f;
+
+      g->settingsGeneralSecRects[2] = D2D1::RectF(contentL, gy, cardR, gy + 18.0f);
+      gy += 22.0f;
+      g->settingsOfflineCardRect = D2D1::RectF(contentL, gy, cardR, gy + 54.0f);
+      gy += 54.0f;
+
+      const float totalH = gy - vpTop;
+      const float vpH = std::max(1.0f, vpBot - vpTop);
+      g->settingsGeneralMaxScrollY = std::max(0.0f, totalH - vpH + 4.0f);
+      g->settingsGeneralScrollY =
+          std::clamp(g->settingsGeneralScrollY, 0.0f, g->settingsGeneralMaxScrollY);
+      const float sy = g->settingsGeneralScrollY;
+      if (sy > 0.0f) {
+        auto shiftR = [sy](D2D1_RECT_F& r) {
+          r.top -= sy;
+          r.bottom -= sy;
+        };
+        for (int s = 0; s < 3; ++s) shiftR(g->settingsGeneralSecRects[s]);
+        shiftR(g->settingsCloseCardRect);
+        for (int k = 0; k < 3; ++k) shiftR(g->settingsCloseSegRects[k]);
+        shiftR(g->settingsThemeCardRect);
+        for (int k = 0; k < 3; ++k) shiftR(g->settingsThemeSegRects[k]);
+        shiftR(g->settingsPreviewWheelCardRect);
+        for (int k = 0; k < 2; ++k) shiftR(g->settingsPreviewWheelSegRects[k]);
+        shiftR(g->settingsCacheCardRect);
+        for (int k = 0; k < 3; ++k) shiftR(g->settingsCacheSegRects[k]);
+        shiftR(g->settingsAutoUpdateRect);
+        shiftR(g->settingsNotifyBgRect);
+        shiftR(g->settingsOfflineCardRect);
+      }
+      const float offMidY =
+          (g->settingsOfflineCardRect.top + g->settingsOfflineCardRect.bottom) * 0.5f;
+      g->settingsOfflineBtnRect =
+          D2D1::RectF(cardR - 122.0f, offMidY - 16.0f, cardR - 14.0f, offMidY + 16.0f);
+    }
   }
 
   // Unified in-app Fluent input modal (PDF password / page jump).
@@ -7595,7 +7680,10 @@ void paintPreviewCard() {
     fitBtn->checked = activeBmp && g->previewFitMode;
   }
   if (Ctrl* btn100 = findCtrl(kCtrlZoom100)) {
-    btn100->checked = activeBmp && !g->previewFitMode && std::fabs(effectiveScale - 1.0f) < 0.02f;
+    const int pvPct = std::max(1, (int)std::lround(effectiveScale * 100.0f));
+    btn100->label = std::to_wstring(pvPct) + L"%";
+    btn100->checked = activeBmp && g->previewZoomExpanded && !g->previewFitMode &&
+                      std::fabs(effectiveScale - 1.0f) < 0.02f;
   }
 
   g->dc->PushAxisAlignedClip(canvas, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
@@ -7968,18 +8056,21 @@ void paintPreviewCard() {
                                                               : g->theme.scrollThumb);
     }
 
-    // Floating translucent capsules anchored at the bottom-center of the preview stage.
-    auto paintFloatingDock = [&](const D2D1_RECT_F& dock) {
+    // Minimalist floating capsules (soft layered shadow + 8px radius matching the rest of the UI).
+    auto paintFloatingDock = [&](const D2D1_RECT_F& dock, bool emphasized) {
       if (dock.right <= dock.left || dock.bottom <= dock.top) return;
-      const float dockR = (dock.bottom - dock.top) * 0.5f;
-      fillRound(D2D1::RectF(dock.left - 1.0f, dock.top + 2.0f, dock.right + 1.0f, dock.bottom + 5.0f),
-                dockR, rgba(0, 0, 0, g->dark ? 0.34f : 0.10f));
+      const float dockR = 8.0f;
+      const float bgAlpha = emphasized ? (g->dark ? 0.94f : 0.96f) : (g->dark ? 0.78f : 0.84f);
+      fillRound(D2D1::RectF(dock.left - 1.5f, dock.top + 1.0f, dock.right + 1.5f, dock.bottom + 3.0f),
+                dockR + 1.5f, rgba(0, 0, 0, g->dark ? 0.16f : 0.035f));
+      fillRound(D2D1::RectF(dock.left - 0.5f, dock.top + 0.5f, dock.right + 0.5f, dock.bottom + 1.5f),
+                dockR + 0.5f, rgba(0, 0, 0, g->dark ? 0.22f : 0.045f));
       fillRound(dock, dockR,
-                g->dark ? rgba(30, 30, 34, 0.90f) : rgba(255, 255, 255, 0.94f));
+                g->dark ? rgba(32, 32, 36, bgAlpha) : rgba(255, 255, 255, bgAlpha));
       strokeRound(dock, dockR, 1.0f, g->theme.cardStroke);
     };
-    paintFloatingDock(g->layout.previewPageDock);
-    paintFloatingDock(g->layout.previewZoomDock);
+    paintFloatingDock(g->layout.previewPageDock, true);
+    paintFloatingDock(g->layout.previewZoomDock, g->previewZoomExpanded);
   } else {
     const D2D1_RECT_F& dz = g->layout.previewClickZone;
     const float t = g->previewClickAnim;
@@ -8621,7 +8712,7 @@ void paintTableCard() {
   }
   if (Ctrl* btn100 = findCtrl(kCtrlTableZoom100)) {
     btn100->label = std::to_wstring(zoomPct) + L"%";
-    btn100->checked = !g->tableFitMode && std::fabs(tm.zoom - 1.0f) < 0.02f;
+    btn100->checked = g->tableZoomExpanded && !g->tableFitMode && std::fabs(tm.zoom - 1.0f) < 0.02f;
   }
   ensureTableZoomFormats(tm.zoom);
 
@@ -8983,15 +9074,18 @@ void paintTableCard() {
               (g->hThumbHot || g->hThumbDown) ? g->theme.scrollThumbHover : g->theme.scrollThumb);
   }
 
-  // 5.5) Floating translucent zoom capsule anchored at the bottom-right of the DataGrid
+  // 5.5) Minimalist floating zoom pill anchored at the bottom-right of the DataGrid
   if (g->layout.tableZoomDock.right > g->layout.tableZoomDock.left &&
       g->layout.tableZoomDock.bottom > g->layout.tableZoomDock.top) {
     const D2D1_RECT_F& dock = g->layout.tableZoomDock;
-    const float dockR = (dock.bottom - dock.top) * 0.5f;
-    fillRound(D2D1::RectF(dock.left - 1.0f, dock.top + 2.0f, dock.right + 1.0f, dock.bottom + 5.0f),
-              dockR, rgba(0, 0, 0, g->dark ? 0.34f : 0.10f));
+    const float dockR = 8.0f;
+    const float bgAlpha = g->tableZoomExpanded ? (g->dark ? 0.94f : 0.96f) : (g->dark ? 0.78f : 0.84f);
+    fillRound(D2D1::RectF(dock.left - 1.5f, dock.top + 1.0f, dock.right + 1.5f, dock.bottom + 3.0f),
+              dockR + 1.5f, rgba(0, 0, 0, g->dark ? 0.16f : 0.035f));
+    fillRound(D2D1::RectF(dock.left - 0.5f, dock.top + 0.5f, dock.right + 0.5f, dock.bottom + 1.5f),
+              dockR + 0.5f, rgba(0, 0, 0, g->dark ? 0.22f : 0.045f));
     fillRound(dock, dockR,
-              g->dark ? rgba(30, 30, 34, 0.90f) : rgba(255, 255, 255, 0.94f));
+              g->dark ? rgba(32, 32, 36, bgAlpha) : rgba(255, 255, 255, bgAlpha));
     strokeRound(dock, dockR, 1.0f, g->theme.cardStroke);
   }
 
@@ -10529,29 +10623,29 @@ void paintSettings() {
     }
   };
 
-  // Reusable SettingsCard with 3-way segmented control matching the main page's chip motif.
-  auto paintSegmentedCard = [&](const D2D1_RECT_F& card, const D2D1_RECT_F segs[3], int hitBase,
+  // Reusable SettingsCard with N-way segmented control matching the main page's chip motif.
+  auto paintSegmentedCard = [&](const D2D1_RECT_F& card, const D2D1_RECT_F* segs, int hitBase,
                                 const wchar_t* title, const wchar_t* subtitle,
-                                const wchar_t* labels[3], int selectedIdx) {
+                                const wchar_t* const* labels, int selectedIdx, int count = 3) {
     fillRound(card, kRadiusInfoBar, g->theme.modalCardFill);
     strokeRound(card, kRadiusInfoBar, 1.0f, g->theme.cardStroke);
 
     const float trackL = segs[0].left - 3.0f;
-    const float trackR = segs[2].right + 3.0f;
+    const float trackR = segs[count - 1].right + 3.0f;
     const D2D1_RECT_F track =
         D2D1::RectF(trackL, segs[0].top - 2.0f, trackR, segs[0].bottom + 2.0f);
 
     drawText(title, g->fmtBodyStrong,
-             D2D1::RectF(card.left + 14.0f, card.top + 10.0f, trackL - 12.0f, card.top + 30.0f),
+             D2D1::RectF(card.left + 14.0f, card.top + 8.0f, trackL - 12.0f, card.top + 28.0f),
              g->theme.textPrimary);
     drawText(subtitle, g->fmtCaption,
-             D2D1::RectF(card.left + 14.0f, card.top + 32.0f, trackL - 12.0f, card.bottom - 8.0f),
+             D2D1::RectF(card.left + 14.0f, card.top + 29.0f, trackL - 12.0f, card.bottom - 6.0f),
              g->theme.textTertiary);
 
     fillRound(track, kRadiusCtrl, g->theme.segTrackFill);
     strokeRound(track, kRadiusCtrl, 1.0f, g->theme.cardStroke);
 
-    for (int k = 0; k < 3; ++k) {
+    for (int k = 0; k < count; ++k) {
       const bool sel = (selectedIdx == k);
       const bool hot = (g->settingsHot == hitBase + k);
       const bool down = hot && (g->settingsDown == hitBase + k);
@@ -10572,7 +10666,6 @@ void paintSettings() {
       }
     }
   };
-
   if (g->settingsTab == kSettingsTabRecognition) {
     drawText(L"识别与导出", g->fmtDialogTitle,
              D2D1::RectF(contentL, T + 14.0f, R - 48.0f, T + 42.0f), g->theme.textPrimary);
@@ -10811,34 +10904,42 @@ void paintSettings() {
   } else {
     drawText(L"常规", g->fmtDialogTitle, D2D1::RectF(contentL, T + 12.0f, R - 48.0f, T + 38.0f),
              g->theme.textPrimary);
-    drawText(L"管理窗口行为、主题、模型缓存、更新检查与离线便携版打包。", g->fmtCaption,
+    drawText(L"管理窗口行为、主题、图片交互、模型缓存、更新检查与离线便携版打包。", g->fmtCaption,
              D2D1::RectF(contentL, T + 40.0f, contentR, T + 58.0f), g->theme.textTertiary);
 
-    drawText(L"窗口与外观", g->fmtSection,
-             D2D1::RectF(contentL, T + 66.0f, contentR, T + 84.0f), g->theme.textPrimary);
+    const D2D1_RECT_F& vp = g->settingsGeneralViewport;
+    g->dc->PushAxisAlignedClip(vp, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+
+    drawText(L"窗口与交互", g->fmtSection, g->settingsGeneralSecRects[0], g->theme.textPrimary);
     const wchar_t* closeLabels[3] = {L"每次询问", L"最小化托盘", L"直接退出"};
     paintSegmentedCard(g->settingsCloseCardRect, g->settingsCloseSegRects, kSetHitCloseActionBase,
                        L"点击关闭按钮时", L"控制关闭主窗口时的默认行为", closeLabels,
-                       g->closeAction);
+                       g->closeAction, 3);
     const wchar_t* themeLabels[3] = {L"跟随系统", L"浅色", L"深色"};
     paintSegmentedCard(g->settingsThemeCardRect, g->settingsThemeSegRects, kSetHitThemeModeBase,
                        L"界面主题", L"立即生效，并同步标题栏与 Mica 背景", themeLabels,
-                       g->themeMode);
+                       g->themeMode, 3);
+    const wchar_t* wheelLabels[2] = {L"文档模式", L"画布模式"};
+    const wchar_t* wheelSub =
+        (g->previewWheelMode == kPreviewWheelDocument)
+            ? L"滚轮上下滚动，Ctrl + 滚轮缩放（与表格一致）"
+            : L"滚轮直接光标缩放，Alt + 滚轮滚动，缩小时吸附适应";
+    paintSegmentedCard(g->settingsPreviewWheelCardRect, g->settingsPreviewWheelSegRects,
+                       kSetHitPreviewWheelBase, L"图片预览滚轮", wheelSub, wheelLabels,
+                       g->previewWheelMode, 2);
 
-    drawText(L"性能与更新", g->fmtSection,
-             D2D1::RectF(contentL, T + 212.0f, contentR, T + 230.0f), g->theme.textPrimary);
+    drawText(L"性能与更新", g->fmtSection, g->settingsGeneralSecRects[1], g->theme.textPrimary);
     const wchar_t* cacheLabels[3] = {L"立即释放", L"5 分钟", L"常驻内存"};
     paintSegmentedCard(g->settingsCacheCardRect, g->settingsCacheSegRects, kSetHitCachePolicyBase,
                        L"本地模型缓存策略", L"控制识别完成后本地模型在内存中的保留时长",
-                       cacheLabels, g->modelCachePolicy);
+                       cacheLabels, g->modelCachePolicy, 3);
     paintToggleCard(g->settingsAutoUpdateRect, kSetHitAutoCheckUpdate, L"启动时自动检查更新",
                     L"启动后检查新版本并弹窗提醒（不自动下载安装包）", g->autoCheckUpdate);
     paintToggleCard(g->settingsNotifyBgRect, kSetHitNotifyWhenBackground, L"后台任务系统通知",
                     L"窗口未在前台显示时，任务开始、完成或失败均发送系统通知",
                     g->notifyWhenBackground);
 
-    drawText(L"离线部署", g->fmtSection,
-             D2D1::RectF(contentL, T + 414.0f, contentR, T + 432.0f), g->theme.textPrimary);
+    drawText(L"离线部署", g->fmtSection, g->settingsGeneralSecRects[2], g->theme.textPrimary);
     {
       const D2D1_RECT_F& cr = g->settingsOfflineCardRect;
       const bool hot = (g->settingsHot == kSetHitOfflineExport);
@@ -10856,8 +10957,19 @@ void paintSettings() {
       paintModalButton(g->settingsOfflineBtnRect,
                        g->offlineRunning ? L"查看进度…" : L"制作离线版…", true, hot, down);
     }
-  }
 
+    g->dc->PopAxisAlignedClip();
+
+    if (g->settingsGeneralMaxScrollY > 0.5f && vp.bottom > vp.top) {
+      const float vpH = std::max(1.0f, vp.bottom - vp.top);
+      const float totalH = vpH + g->settingsGeneralMaxScrollY;
+      const float thumbH = std::max(28.0f, vpH * (vpH / totalH));
+      const float frac = g->settingsGeneralScrollY / g->settingsGeneralMaxScrollY;
+      const float thumbY = vp.top + frac * (vpH - thumbH);
+      D2D1_RECT_F thumbRect = D2D1::RectF(contentR - 1.5f, thumbY, contentR + 2.5f, thumbY + thumbH);
+      fillRound(thumbRect, 2.0f, g->theme.scrollThumb);
+    }
+  }
   const wchar_t* resetLabel =
       (g->settingsTab == kSettingsTabShortcuts) ? L"恢复默认快捷键" : L"恢复本页默认";
   paintModalButton(g->settingsResetBtn, resetLabel, false, g->settingsHot == kSetHitResetAll,
@@ -11217,14 +11329,19 @@ int hitSettingsElement(float x, float y) {
       }
     }
   } else if (g->settingsTab == kSettingsTabGeneral) {
-    for (int k = 0; k < 3; ++k) {
-      if (ptInRect(g->settingsCloseSegRects[k], x, y)) return kSetHitCloseActionBase + k;
-      if (ptInRect(g->settingsThemeSegRects[k], x, y)) return kSetHitThemeModeBase + k;
-      if (ptInRect(g->settingsCacheSegRects[k], x, y)) return kSetHitCachePolicyBase + k;
+    if (ptInRect(g->settingsGeneralViewport, x, y)) {
+      for (int k = 0; k < 3; ++k) {
+        if (ptInRect(g->settingsCloseSegRects[k], x, y)) return kSetHitCloseActionBase + k;
+        if (ptInRect(g->settingsThemeSegRects[k], x, y)) return kSetHitThemeModeBase + k;
+        if (ptInRect(g->settingsCacheSegRects[k], x, y)) return kSetHitCachePolicyBase + k;
+      }
+      for (int k = 0; k < 2; ++k) {
+        if (ptInRect(g->settingsPreviewWheelSegRects[k], x, y)) return kSetHitPreviewWheelBase + k;
+      }
+      if (ptInRect(g->settingsAutoUpdateRect, x, y)) return kSetHitAutoCheckUpdate;
+      if (ptInRect(g->settingsNotifyBgRect, x, y)) return kSetHitNotifyWhenBackground;
+      if (ptInRect(g->settingsOfflineCardRect, x, y)) return kSetHitOfflineExport;
     }
-    if (ptInRect(g->settingsAutoUpdateRect, x, y)) return kSetHitAutoCheckUpdate;
-    if (ptInRect(g->settingsNotifyBgRect, x, y)) return kSetHitNotifyWhenBackground;
-    if (ptInRect(g->settingsOfflineCardRect, x, y)) return kSetHitOfflineExport;
   }
   return kSetHitNone;
 }
@@ -11713,8 +11830,10 @@ bool loadHotkeySettings(const std::wstring& configPath = L"") {
     g->themeMode = v;
     g->manualThemeOverride = (g->themeMode != kThemeFollowSystem);
   }
+  if (readInt("previewWheelMode", v) && v >= kPreviewWheelDocument && v <= kPreviewWheelCanvas) {
+    g->previewWheelMode = v;
+  }
   if (readInt("modelCachePolicy", v) && v >= 0 && v <= kModelCacheKeepResident) {
-    g->modelCachePolicy = v;
   }
   readBool("autoCheckUpdate", g->autoCheckUpdate);
   readBool("notifyWhenBackground", g->notifyWhenBackground);
@@ -11849,8 +11968,8 @@ void saveHotkeySettings() {
       {"xlsxVisualStyle", g->xlsxVisualStyle},
       {"closeAction", g->closeAction},
       {"themeMode", g->themeMode},
+      {"previewWheelMode", g->previewWheelMode},
       {"modelCachePolicy", g->modelCachePolicy},
-      {"autoCheckUpdate", g->autoCheckUpdate},
       {"notifyWhenBackground", g->notifyWhenBackground},
       {"tableAlgorithm", static_cast<int>(g->tableAlgorithm)},
       {"vlmDevice", static_cast<int>(g->vlmDevice)},
@@ -12076,6 +12195,7 @@ void resetCurrentSettingsTab() {
     syncControlStates();
   } else if (g->settingsTab == kSettingsTabGeneral) {
     g->closeAction = kCloseAsk;
+    g->previewWheelMode = kPreviewWheelDocument;
     g->modelCachePolicy = kModelCacheIdle5Min;
     g->autoCheckUpdate = true;
     g->notifyWhenBackground = true;
@@ -14671,8 +14791,12 @@ void onCommand(int id) {
     }
     case kCtrlZoom100: {
       const D2D1_RECT_F& cv = g->layout.previewCanvas;
-      const D2D1_RECT_F st = previewStageRect(cv);
-      zoomPreviewAt(1.0f, (st.left + st.right) * 0.5f, (st.top + st.bottom) * 0.5f);
+      if (!g->previewFitMode && std::fabs(currentPreviewScale(cv) - 1.0f) < 0.02f) {
+        resetPreviewViewForCurrentImage();
+      } else {
+        const D2D1_RECT_F st = previewStageRect(cv);
+        zoomPreviewAt(1.0f, (st.left + st.right) * 0.5f, (st.top + st.bottom) * 0.5f);
+      }
       break;
     }
     case kCtrlZoomFit:
@@ -14740,9 +14864,13 @@ void onCommand(int id) {
     }
     case kCtrlTableZoom100: {
       const D2D1_RECT_F& body = g->layout.tableBody;
-      const float cx = (body.left + kGridGutterW + body.right - kGridSbSize) * 0.5f;
-      const float cy = (body.top + kGridColHeaderH + body.bottom - kGridSbSize) * 0.5f;
-      zoomTableAt(1.0f, cx, cy);
+      if (!g->tableFitMode && std::fabs(currentTableScale(body) - 1.0f) < 0.02f) {
+        onCommand(kCtrlTableZoomFit);
+      } else {
+        const float cx = (body.left + kGridGutterW + body.right - kGridSbSize) * 0.5f;
+        const float cy = (body.top + kGridColHeaderH + body.bottom - kGridSbSize) * 0.5f;
+        zoomTableAt(1.0f, cx, cy);
+      }
       break;
     }
     case kCtrlTableZoomFit:
@@ -15516,6 +15644,9 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
       }
 
       if (g->panningPreview) {
+        if (std::abs(pt.x - g->panStartPt.x) > 4 || std::abs(pt.y - g->panStartPt.y) > 4) {
+          g->middlePanDragged = true;
+        }
         float scale = g->dpi / 96.0f;
         g->previewPanX = g->panStartX + (pt.x - g->panStartPt.x) / scale;
         g->previewPanY = g->panStartY + (pt.y - g->panStartPt.y) / scale;
@@ -15881,6 +16012,21 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
         dirty = true;
       }
 
+      auto inDock = [&](const D2D1_RECT_F& r, bool expanded) -> bool {
+        if (r.right <= r.left || r.bottom <= r.top) return false;
+        const float pad = expanded ? 6.0f : 2.0f;
+        return dp.x >= r.left - pad && dp.x <= r.right + pad &&
+               dp.y >= r.top - pad && dp.y <= r.bottom + pad;
+      };
+      const bool nextPvExp = !g->busy && g->previewBmp && inDock(g->layout.previewZoomDock, g->previewZoomExpanded);
+      const bool nextTbExp = !g->busy && !g->grid.empty() && inDock(g->layout.tableZoomDock, g->tableZoomExpanded);
+      if (nextPvExp != g->previewZoomExpanded || nextTbExp != g->tableZoomExpanded) {
+        g->previewZoomExpanded = nextPvExp;
+        g->tableZoomExpanded = nextTbExp;
+        layoutUI();
+        dirty = true;
+      }
+
       int hRow = -1, hCol = -1;
       bool hitCell = hitTableCell(dp.x, dp.y, hRow, hCol);
       int newHoverRow = hitCell ? hRow : -1;
@@ -15913,6 +16059,12 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
           e.eyeHot = false;
           dirty = true;
         }
+      }
+      if (g->previewZoomExpanded || g->tableZoomExpanded) {
+        g->previewZoomExpanded = false;
+        g->tableZoomExpanded = false;
+        layoutUI();
+        dirty = true;
       }
       if (g->previewClickHot) {
         g->previewClickHot = false;
@@ -16543,6 +16695,7 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
       if (g->previewBmp && ptInRect(g->layout.previewCanvas, dp.x, dp.y)) {
         SetCapture(hwnd);
         g->panningPreview = true;
+        g->middlePanDragged = false;
         g->panStartPt = pt;
         g->panStartX = g->previewPanX;
         g->panStartY = g->previewPanY;
@@ -16553,8 +16706,13 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
 
     case WM_MBUTTONUP: {
       if (g->panningPreview) {
+        const bool wasQuickClick = !g->middlePanDragged;
         g->panningPreview = false;
+        g->middlePanDragged = false;
         ReleaseCapture();
+        if (wasQuickClick) {
+          onCommand(kCtrlZoomFit);
+        }
         InvalidateRect(hwnd, nullptr, FALSE);
       }
       return 0;
@@ -16761,12 +16919,12 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
             return 0;
           } else if (b >= kSetHitCloseActionBase && b < kSetHitCloseActionBase + 3) {
             g->closeAction = b - kSetHitCloseActionBase;
-            saveHotkeySettings();
           } else if (b >= kSetHitThemeModeBase && b < kSetHitThemeModeBase + 3) {
             applyThemeMode(b - kSetHitThemeModeBase, true);
-          } else if (b >= kSetHitCachePolicyBase && b < kSetHitCachePolicyBase + 3) {
-            g->modelCachePolicy = b - kSetHitCachePolicyBase;
+          } else if (b >= kSetHitPreviewWheelBase && b < kSetHitPreviewWheelBase + 2) {
+            g->previewWheelMode = b - kSetHitPreviewWheelBase;
             saveHotkeySettings();
+          } else if (b >= kSetHitCachePolicyBase && b < kSetHitCachePolicyBase + 3) {
             applyModelCachePolicyAfterRun();
           } else if (b >= kSetHitClearBase && b < kSetHitClearBase + kShortcutCount) {
             clearShortcut(b - kSetHitClearBase);
@@ -16969,6 +17127,22 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
               InvalidateRect(hwnd, nullptr, FALSE);
             }
           }
+        } else if (g->settingsTab == kSettingsTabGeneral && g->settingsGeneralMaxScrollY > 0.5f) {
+          POINT pt{GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)};
+          ScreenToClient(hwnd, &pt);
+          D2D1_POINT_2F dp = clientPxToDip(pt);
+          if (ptInRect(g->settingsGeneralViewport, dp.x, dp.y)) {
+            int delta = GET_WHEEL_DELTA_WPARAM(wParam);
+            float step = (delta > 0 ? -1.0f : 1.0f) * 56.0f;
+            float next =
+                std::clamp(g->settingsGeneralScrollY + step, 0.0f, g->settingsGeneralMaxScrollY);
+            if (next != g->settingsGeneralScrollY) {
+              g->settingsGeneralScrollY = next;
+              layoutModals();
+              g->settingsHot = hitSettingsElement(dp.x, dp.y);
+              InvalidateRect(hwnd, nullptr, FALSE);
+            }
+          }
         }
         return 0;
       }
@@ -17023,6 +17197,7 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
       if (g->previewBmp && ptInRect(g->layout.previewCanvas, dp.x, dp.y)) {
         const bool ctrlDown = (GetKeyState(VK_CONTROL) & 0x8000) != 0;
         const bool shiftDown = (GetKeyState(VK_SHIFT) & 0x8000) != 0;
+        const bool altDown = (GetKeyState(VK_MENU) & 0x8000) != 0;
         if (shiftDown && g->editBarOpen && isEditBrushTool()) {
           g->editBrushRadiusNorm =
               std::clamp(g->editBrushRadiusNorm + (delta > 0 ? 0.004f : -0.004f), 0.006f, 0.080f);
@@ -17033,9 +17208,7 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
         const D2D1_RECT_F stage = previewStageRect(g->layout.previewCanvas);
         const D2D1_RECT_F dst = previewImageDestRect();
         const float stageW = std::max(1.0f, stage.right - stage.left);
-        const float stageH = std::max(1.0f, stage.bottom - stage.top);
         const float dw = dst.right - dst.left;
-        const float dh = dst.bottom - dst.top;
         if (shiftDown) {
           if (dw > stageW + 4.0f) {
             g->previewPanX += (delta > 0 ? 1.0f : -1.0f) * 110.0f;
@@ -17048,16 +17221,39 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
             return 0;
           }
         }
-        // Natural scrolling for long/zoomed screenshots: plain wheel scrolls vertically, Ctrl+Wheel zooms.
-        if (!ctrlDown && dh > stageH + 4.0f) {
-          g->previewPanY += (delta > 0 ? 1.0f : -1.0f) * 110.0f;
-          clampPreviewPan();
+        auto applyWheelZoom = [&]() {
+          const float curScale = currentPreviewScale(g->layout.previewCanvas);
+          const float fitScale = computePreviewFitScale(g->layout.previewCanvas);
+          const float factor = (delta > 0) ? 1.15f : (1.0f / 1.15f);
+          const float targetScale = curScale * factor;
+          // Magnetic snap to Fit when zooming out across/near the fit threshold.
+          if (delta < 0 && !g->previewFitMode && curScale > fitScale * 1.005f &&
+              targetScale <= fitScale * 1.06f) {
+            onCommand(kCtrlZoomFit);
+          } else {
+            zoomPreviewAt(targetScale, dp.x, dp.y);
+          }
           InvalidateRect(hwnd, nullptr, FALSE);
-          return 0;
+        };
+        if (g->previewWheelMode == kPreviewWheelDocument) {
+          // Document model (default): Ctrl+Wheel always zooms; plain wheel always scrolls vertically.
+          if (ctrlDown) {
+            applyWheelZoom();
+          } else {
+            g->previewPanY += (delta > 0 ? 1.0f : -1.0f) * 110.0f;
+            clampPreviewPan();
+            InvalidateRect(hwnd, nullptr, FALSE);
+          }
+        } else {
+          // Canvas model: plain wheel (or Ctrl+Wheel) always zooms at cursor; Alt+Wheel scrolls vertically.
+          if (altDown) {
+            g->previewPanY += (delta > 0 ? 1.0f : -1.0f) * 110.0f;
+            clampPreviewPan();
+            InvalidateRect(hwnd, nullptr, FALSE);
+          } else {
+            applyWheelZoom();
+          }
         }
-        float factor = (delta > 0) ? 1.15f : (1.0f / 1.15f);
-        zoomPreviewAt(currentPreviewScale(g->layout.previewCanvas) * factor, dp.x, dp.y);
-        InvalidateRect(hwnd, nullptr, FALSE);
         return 0;
       }
 
