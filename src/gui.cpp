@@ -2945,12 +2945,12 @@ tr::OcrDevice currentOcrDevice() {
 
 const wchar_t* quickModeHintText(int sel) {
   switch (sel) {
-    case 0: return L"图片与 PDF 全能，电子 PDF 直提、逐格精准还原";
-    case 1: return L"MinerU v4.4.1，常规图片与扫描 PDF，速度较快";
-    case 2: return L"电子 PDF 直提 + 图片/扫描件用本地视觉模型识别";
-    case 3: return L"图片与 PDF 全部用本地视觉模型识别，适合复杂版式";
-    case 4: return L"上传至百度 AI Studio 识别，需填写云端 Token";
-    case 5: return L"上传至腾讯云表格识别 V3，需填写 SecretId / Key";
+    case 0: return L"图片与 PDF 全能，电子 PDF 优先直提";
+    case 1: return L"MinerU v4.4.1，常规图片与扫描件";
+    case 2: return L"电子 PDF 直提，图片用本地视觉模型";
+    case 3: return L"全本地视觉模型，适合复杂版式";
+    case 4: return L"百度 AI Studio 识别，需云端 Token";
+    case 5: return L"腾讯云表格识别 V3，需 SecretId/Key";
     default: return L"";
   }
 }
@@ -3492,9 +3492,10 @@ void syncControlStates() {
     } else {
       runBtn->enabled = hasImg && !fullStageEdit;
       runBtn->visible = hasImg && hasGrid && !fullStageEdit;
-      runBtn->variant = BtnVariant::Subtle;
-      runBtn->icon = IconKind::Play;
-      runBtn->label = L"重新识别";
+      runBtn->variant = BtnVariant::Standard;
+      runBtn->icon = IconKind::Reset;
+      const float btnW = runBtn->rect.right - runBtn->rect.left;
+      runBtn->label = (btnW > 1.0f && btnW < 92.0f) ? L"重识" : L"重新识别";
     }
   }
 }
@@ -3541,16 +3542,32 @@ void layoutUI() {
     }
   }
 
+  // Full-width Fluent InfoBar above all columns so all cards always stay top-aligned.
+  float workTop = titleH + 10.0f;
+  if (g->infoBar.visible()) {
+    const float ibR = std::max(pad + 120.0f, W - pad);
+    g->layout.infoBar = D2D1::RectF(pad, workTop, ibR, workTop + 40.0f);
+    if (Ctrl* c = findCtrl(kCtrlInfoClose)) {
+      c->rect = D2D1::RectF(ibR - 34.0f, workTop + 6.0f, ibR - 6.0f, workTop + 34.0f);
+    }
+    if (Ctrl* c = findCtrl(kCtrlInfoCopy)) {
+      c->rect = D2D1::RectF(ibR - 64.0f, workTop + 6.0f, ibR - 36.0f, workTop + 34.0f);
+    }
+    workTop += 40.0f + 12.0f;
+  } else {
+    g->layout.infoBar = D2D1::RectF(0, 0, 0, 0);
+  }
+
   // Column 1 (Left): Simplified Quick Controls + Collapsible Advanced Accordion
   for (Ctrl& c : g->controls) c.inSidebarScroll = false;
   g->layout.modelOptionsDividerY = 0.0f;
   g->layout.enhanceHeader = D2D1::RectF(0, 0, 0, 0);
   g->layout.quickModeHint = D2D1::RectF(0, 0, 0, 0);
   if (showSidebar) {
-    g->layout.sidebar = D2D1::RectF(0, titleH, sidebarW, H);
+    g->layout.sidebar = D2D1::RectF(0, workTop, sidebarW, H);
     const float sx = pad;
     const float sw = sidebarW - 2 * pad;
-    const float cardTop = titleH + 10.0f;
+    const float cardTop = workTop;
     const float innerX = sx + 12.0f;
     const float innerW = sw - 24.0f;
     float cy = cardTop + 44.0f;
@@ -3679,10 +3696,9 @@ void layoutUI() {
       cy += 28.0f + 8.0f;
     }
 
-    // Keep the settings card compactly sized to its content, scrolling only if it exceeds viewport.
-    const float maxCardBottom = std::max(cardTop + 96.0f, H - pad);
+    // Full-height sidebar card aligned top & bottom with the preview and result cards.
+    const float cardBottom = std::max(cardTop + 96.0f, H - pad);
     const float naturalCardBottom = cy;
-    const float cardBottom = std::min(naturalCardBottom, maxCardBottom);
     g->layout.modelCard = D2D1::RectF(sx, cardTop, sx + sw, cardBottom);
     g->layout.modelCardViewport = D2D1::RectF(
         sx + 1.0f, cardTop + 43.0f, sx + sw - 1.0f, std::max(cardTop + 43.0f, cardBottom - 2.0f));
@@ -3712,21 +3728,7 @@ void layoutUI() {
   // Columns 2 & 3 workspace (Middle: Image Preview | Right: Result DataGrid)
   const float rx = showSidebar ? (sidebarW + 4.0f) : pad;
   const float rw = std::max(320.0f, W - rx - pad);
-  float ry = titleH + 10.0f;
-
-  // Optional Fluent InfoBar spanning across middle + right columns
-  if (g->infoBar.visible()) {
-    g->layout.infoBar = D2D1::RectF(rx, ry, rx + rw, ry + 40.0f);
-    if (Ctrl* c = findCtrl(kCtrlInfoClose)) {
-      c->rect = D2D1::RectF(rx + rw - 34.0f, ry + 6.0f, rx + rw - 6.0f, ry + 34.0f);
-    }
-    if (Ctrl* c = findCtrl(kCtrlInfoCopy)) {
-      c->rect = D2D1::RectF(rx + rw - 64.0f, ry + 6.0f, rx + rw - 36.0f, ry + 34.0f);
-    }
-    ry += 40.0f + 12.0f;
-  } else {
-    g->layout.infoBar = D2D1::RectF(0, 0, 0, 0);
-  }
+  const float ry = workTop;
 
   const float botY = H - pad;
   const float splitterW = 12.0f;
@@ -4166,7 +4168,7 @@ void layoutUI() {
     const float rightL = midR + splitterW;
     const float rightR = rx + rw;
     const bool showResultFooter = !g->busy && !g->grid.empty();
-    const float footerH = showResultFooter ? 52.0f : 0.0f;
+    const float footerH = showResultFooter ? 44.0f : 0.0f;
     const float formulaH = showResultFooter ? kGridFormulaBarH : 0.0f;
     g->layout.tableCard = D2D1::RectF(rightL, ry, rightR, botY);
     g->layout.tableHeader = D2D1::RectF(rightL, ry, rightR, ry + cardHdrH);
@@ -4206,35 +4208,35 @@ void layoutUI() {
         D2D1::RectF(rightL + 1.0f, ry + cardHdrH + formulaH, rightR - 1.0f, botY - 1.0f - footerH);
   if (showResultFooter) {
     g->layout.tableFooter = D2D1::RectF(rightL + 1.0f, botY - 1.0f - footerH, rightR - 1.0f, botY - 1.0f);
-    const float fy1 = g->layout.tableFooter.top + 8.0f;
-    const float fy2 = g->layout.tableFooter.bottom - 8.0f;
+    const float fy1 = g->layout.tableFooter.top + 7.0f;
+    const float fy2 = g->layout.tableFooter.bottom - 7.0f;
     const float availW = std::max(120.0f, (rightR - rightL) - 24.0f);
-    const bool ultraCompact = (availW < 340.0f);
-    const bool compactFooter = (!ultraCompact && availW < 440.0f);
+    const bool fullFooter = (availW >= 440.0f);
+    const bool ultraCompact = (availW < 320.0f);
     const float fGap = ultraCompact ? 4.0f : 8.0f;
-    const float copyW = ultraCompact ? 58.0f : (compactFooter ? 86.0f : 108.0f);
-    const float exportW = ultraCompact ? 58.0f : (compactFooter ? 86.0f : 108.0f);
-    const float wpsW = ultraCompact ? 56.0f : (compactFooter ? 80.0f : 100.0f);
+    const float copyW = fullFooter ? 104.0f : (ultraCompact ? 62.0f : 74.0f);
+    const float exportW = fullFooter ? 112.0f : (ultraCompact ? 62.0f : 74.0f);
+    const float wpsW = fullFooter ? 102.0f : (ultraCompact ? 60.0f : 74.0f);
     float fx = rightR - 12.0f;
     if (Ctrl* c = findCtrl(kCtrlSendToWps)) {
-      c->label = ultraCompact ? L"WPS" : L"写入 WPS";
+      c->label = fullFooter ? L"写入 WPS" : L"WPS";
       c->rect = D2D1::RectF(fx - wpsW, fy1, fx, fy2);
       fx -= (wpsW + fGap);
     }
     if (Ctrl* c = findCtrl(kCtrlExportXlsx)) {
-      c->label = ultraCompact ? L"导出" : L"导出 Excel";
+      c->label = fullFooter ? L"导出 Excel" : L"导出";
       c->rect = D2D1::RectF(fx - exportW, fy1, fx, fy2);
       fx -= (exportW + fGap);
     }
     if (Ctrl* c = findCtrl(kCtrlCopyTable)) {
-      c->label = ultraCompact ? L"复制" : L"复制表格";
+      c->label = fullFooter ? L"复制表格" : L"复制";
       c->rect = D2D1::RectF(fx - copyW, fy1, fx, fy2);
       fx -= (copyW + fGap);
     }
     if (Ctrl* c = findCtrl(kCtrlRunOrCancel)) {
-      const float maxReW = std::max(52.0f, fx - (rightL + 12.0f));
-      const float reW = std::min(ultraCompact ? 56.0f : 96.0f, maxReW);
-      c->label = (reW < 78.0f) ? L"重识" : L"重新识别";
+      const float maxReW = std::max(56.0f, fx - (rightL + 12.0f));
+      const float reW = std::min(100.0f, maxReW);
+      c->label = (reW >= 92.0f) ? L"重新识别" : L"重识";
       c->rect = D2D1::RectF(rightL + 12.0f, fy1, rightL + 12.0f + reW, fy2);
     }
   } else {
@@ -4253,13 +4255,13 @@ void layoutUI() {
     }
   }
   if (showResultFooter) {
-    // Floating bottom-right zoom capsule inside tableBody (matches previewZoomDock)
+    // Floating bottom-center zoom capsule inside tableBody (symmetrical with previewZoomDock)
     const D2D1_RECT_F& tb = g->layout.tableBody;
     const float dockW = 172.0f;
     const float dockH = 34.0f;
-    const float dockR = tb.right - 18.0f;
+    const float dockCx = (tb.left + tb.right) * 0.5f;
     const float dockB = tb.bottom - 18.0f;
-    const float dockL = std::max(tb.left + 8.0f, dockR - dockW);
+    const float dockL = std::max(tb.left + 8.0f, dockCx - dockW * 0.5f);
     const float dockT = std::max(tb.top + 8.0f, dockB - dockH);
     g->layout.tableZoomDock = D2D1::RectF(dockL, dockT, dockL + dockW, dockT + dockH);
     float zx = dockL + 8.0f;
@@ -9263,7 +9265,7 @@ void paintControls() {
       fill = !c.enabled ? g->theme.ctrlDisabled
                         : (c.down ? g->theme.ctrlPressed
                                   : lerpColor(g->theme.ctrlFill, g->theme.ctrlHover, c.hoverAnim));
-      drawBottomBevel = c.enabled;
+      drawBottomBevel = false;
     }
 
     if (fill.a > 0.005f) fillRound(r, kRadiusCtrl, fill);
