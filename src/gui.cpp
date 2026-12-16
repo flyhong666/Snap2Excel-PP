@@ -113,6 +113,11 @@ constexpr int kTrayMenuExit = 9003;
 constexpr int kTrayMenuSettings = 9004;
 constexpr int kTrayMenuUpdate = 9005;
 constexpr int kTrayMenuAutoCopyTsv = 9006;
+constexpr int kTrayMenuBgPopup = 9007;
+constexpr int kTrayMenuBgWps = 9008;
+constexpr int kBgActionPopup = 0;
+constexpr int kBgActionCopyTsv = 1;
+constexpr int kBgActionSendToWps = 2;
 constexpr int kCellMenuEdit = 9101;
 constexpr int kCellMenuCopyCell = 9102;
 constexpr int kCellMenuCopyRow = 9103;
@@ -1260,7 +1265,8 @@ struct AppState {
   bool hotkeyRegistered = false;
   ShortcutBinding shortcuts[kShortcutCount]{};  // configurable, persisted to settings.json
   bool autoCopyTsv = false;               // copy TSV after an in-window recognition
-  bool autoCopyTsvBackground = false;     // copy TSV after a hotkey/tray (background) recognition
+  bool autoCopyTsvBackground = false;     // legacy mirror of backgroundAction == kBgActionCopyTsv
+  int backgroundAction = kBgActionPopup;  // 0 = popup, 1 = auto copy TSV, 2 = auto send to WPS
   bool autoRecognize = false;             // start recognition automatically after loading an image
   bool sidebarCollapsed = false;          // hide left config sidebar for full 2-pane view
   bool advancedExpanded = false;          // expand expert model/device/enhance controls in sidebar
@@ -1485,7 +1491,15 @@ struct AppState {
   bool wpsReturnToTray = false;
   std::wstring modelsDir;
   std::wstring autoExportPath;
+  bool autoCopyAndExit = false;           // CLI --copy / --copy-tsv: copy TSV and exit
   bool persistSettings = true;
+
+  // Lightweight non-activating floating HUD for background recognition progress/status
+  // (stays visible even when Windows Focus Assist suppresses system tray balloons).
+  HWND hudHwnd = nullptr;
+  std::wstring hudTitle;
+  std::wstring hudDetail;
+  bool hudError = false;
 
   // Persistent recognizer so repeat runs skip the 1.4-2.2 s model load. Guarded by
   // recMutex; rebuilt when the selected models or backend change, released after a
@@ -1677,6 +1691,9 @@ void executeExportDialogOption(int idx);
 void showTrayBalloon(const std::wstring& title, const std::wstring& msg,
                      DWORD infoFlags = NIIF_INFO,
                      BalloonClickAction clickAction = BalloonClickAction::ShowMain);
+void showStatusHud(const std::wstring& title, const std::wstring& detail, bool isError = false,
+                   int autoHideMs = 0);
+void hideStatusHud();
 bool isAppInForeground();
 void updateTaskbarAndTitleProgress();
 void clearTaskbarErrorState();
@@ -6743,9 +6760,13 @@ void startRecognition() {
   if (!isAppInForeground()) {
     std::wstring startMsg;
     if (g->showExportDialogAfterRun) {
-      startMsg = g->autoCopyTsvBackground
-                     ? L"正在识别剪贴板图片，完成后将自动复制到剪贴板。"
-                     : L"正在识别剪贴板图片，完成后会弹出导出选项。";
+      if (g->backgroundAction == kBgActionCopyTsv) {
+        startMsg = L"正在识别剪贴板图片，完成后将自动复制到剪贴板。";
+      } else if (g->backgroundAction == kBgActionSendToWps) {
+        startMsg = L"正在识别剪贴板图片，完成后将自动写入 WPS。";
+      } else {
+        startMsg = L"正在识别剪贴板图片，完成后会弹出导出选项。";
+      }
     } else {
       const size_t slash = g->imagePath.find_last_of(L"\\/");
       const std::wstring fileName =
@@ -6760,6 +6781,7 @@ void startRecognition() {
       }
     }
     showTrayBalloon(L"开始识别", startMsg);
+    showStatusHud(L"正在识别表格…", startMsg, false, 0);
   }
 
   if (g->worker.joinable()) g->worker.join();
@@ -10443,10 +10465,20 @@ void paintSettings() {
     paintToggleCard(g->settingsAutoCopyRect, kSetHitAutoCopyTsv, L"窗口内识别后自动复制 (TSV)",
                     L"在主窗口点开始识别、或导入文件后自动识别时，完成后把表格复制到剪贴板",
                     g->autoCopyTsv);
-    paintToggleCard(g->settingsAutoCopyBackgroundRect, kSetHitAutoCopyTsvBackground,
-                    L"后台识别后自动复制 (TSV)",
-                    L"全局快捷键或托盘发起识别时，完成后自动复制并弹出托盘通知；关闭则弹出导出窗口",
-                    g->autoCopyTsvBackground);
+    {
+      const wchar_t* bgTitle = L"后台快捷识别默认动作：弹出导出窗口";
+      const wchar_t* bgSub =
+          L"全局快捷键或托盘发起识别完成后弹出导出选择器（点击循环切换：弹窗 / 自动复制 / 自动写入 WPS）";
+      if (g->backgroundAction == kBgActionCopyTsv) {
+        bgTitle = L"后台快捷识别默认动作：自动复制 (TSV)";
+        bgSub = L"后台识别完成后静默复制到剪贴板并悬浮提示（点击切换为自动写入 WPS）";
+      } else if (g->backgroundAction == kBgActionSendToWps) {
+        bgTitle = L"后台快捷识别默认动作：自动写入 WPS";
+        bgSub = L"后台识别完成后直接写入当前打开的 WPS 表格（点击切换为弹出导出窗口）";
+      }
+      paintToggleCard(g->settingsAutoCopyBackgroundRect, kSetHitAutoCopyTsvBackground, bgTitle,
+                      bgSub, g->backgroundAction != kBgActionPopup);
+    }
     paintToggleCard(g->settingsAutoRecognizeRect, kSetHitAutoRecognize, L"导入文件后自动识别",
                     L"粘贴截图、拖入或打开图片或 PDF 后立即开始识别，无需再点开始识别",
                     g->autoRecognize);
@@ -11505,6 +11537,15 @@ bool loadHotkeySettings(const std::wstring& configPath = L"") {
   readBool("autoCopyTsv", g->autoCopyTsv);
   g->autoCopyTsvBackground = g->autoCopyTsv;
   readBool("autoCopyTsvBackground", g->autoCopyTsvBackground);
+  g->backgroundAction = g->autoCopyTsvBackground ? kBgActionCopyTsv : kBgActionPopup;
+  {
+    int bgAct = g->backgroundAction;
+    if (readInt("backgroundAction", bgAct) && bgAct >= kBgActionPopup &&
+        bgAct <= kBgActionSendToWps) {
+      g->backgroundAction = bgAct;
+      g->autoCopyTsvBackground = (bgAct == kBgActionCopyTsv);
+    }
+  }
   readBool("autoRecognize", g->autoRecognize);
   bool legacyDenoiseSharpen = false;
   readBool("enhanceDenoiseSharpen", legacyDenoiseSharpen);
@@ -11653,7 +11694,8 @@ void saveHotkeySettings() {
   j["shortcuts"] = std::move(sc);
   j["settings"] = {
       {"autoCopyTsv", g->autoCopyTsv},
-      {"autoCopyTsvBackground", g->autoCopyTsvBackground},
+      {"autoCopyTsvBackground", g->backgroundAction == kBgActionCopyTsv},
+      {"backgroundAction", g->backgroundAction},
       {"autoRecognize", g->autoRecognize},
       {"enhanceCropMargins", g->enhance.cropMargins},
       {"enhanceStripWindowChrome", g->enhance.stripWindowChrome},
@@ -11729,10 +11771,16 @@ void toggleAutoCopyTsv() {
   if (g->hwnd) InvalidateRect(g->hwnd, nullptr, FALSE);
 }
 
-void toggleAutoCopyTsvBackground() {
-  g->autoCopyTsvBackground = !g->autoCopyTsvBackground;
+void setBackgroundAction(int action) {
+  g->backgroundAction = std::clamp(action, kBgActionPopup, kBgActionSendToWps);
+  g->autoCopyTsvBackground = (g->backgroundAction == kBgActionCopyTsv);
   saveHotkeySettings();
+  syncControlStates();
   if (g->hwnd) InvalidateRect(g->hwnd, nullptr, FALSE);
+}
+
+void toggleAutoCopyTsvBackground() {
+  setBackgroundAction((g->backgroundAction + 1) % 3);
 }
 
 void toggleAutoRecognize() {
@@ -12295,6 +12343,134 @@ void showTrayBalloon(const std::wstring& title, const std::wstring& msg, DWORD i
   Shell_NotifyIconW(NIM_MODIFY, &nid);
 }
 
+constexpr wchar_t kHudClassName[] = L"Snap2ExcelStatusHudClass";
+constexpr UINT_PTR kHudHideTimerId = 1;
+
+LRESULT CALLBACK statusHudProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
+  switch (msg) {
+    case WM_TIMER:
+      if (wParam == kHudHideTimerId) {
+        KillTimer(hwnd, kHudHideTimerId);
+        ShowWindow(hwnd, SW_HIDE);
+      }
+      return 0;
+    case WM_LBUTTONUP:
+      KillTimer(hwnd, kHudHideTimerId);
+      ShowWindow(hwnd, SW_HIDE);
+      return 0;
+    case WM_PAINT: {
+      PAINTSTRUCT ps{};
+      HDC hdc = BeginPaint(hwnd, &ps);
+      RECT rc{};
+      GetClientRect(hwnd, &rc);
+      const bool dark = g ? g->dark : false;
+      const COLORREF bg = dark ? RGB(34, 38, 46) : RGB(250, 251, 253);
+      const COLORREF border =
+          (g && g->hudError) ? RGB(210, 68, 68) : (dark ? RGB(68, 128, 224) : RGB(0, 103, 192));
+      const COLORREF titleCol =
+          (g && g->hudError) ? RGB(224, 82, 82) : (dark ? RGB(242, 245, 250) : RGB(24, 28, 36));
+      const COLORREF subCol = dark ? RGB(180, 188, 200) : RGB(84, 92, 106);
+
+      HBRUSH br = CreateSolidBrush(bg);
+      HPEN pen = CreatePen(PS_SOLID, 2, border);
+      HGDIOBJ oldBr = SelectObject(hdc, br);
+      HGDIOBJ oldPen = SelectObject(hdc, pen);
+      RoundRect(hdc, rc.left + 1, rc.top + 1, rc.right - 1, rc.bottom - 1, 12, 12);
+      SelectObject(hdc, oldPen);
+      SelectObject(hdc, oldBr);
+      DeleteObject(pen);
+      DeleteObject(br);
+
+      SetBkMode(hdc, TRANSPARENT);
+      const int dpi = GetDpiForWindow(hwnd);
+      const int titleH = -MulDiv(10, dpi, 72);
+      const int subH = -MulDiv(9, dpi, 72);
+      HFONT fTitle = CreateFontW(titleH, 0, 0, 0, FW_SEMIBOLD, FALSE, FALSE, FALSE,
+                                 DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
+                                 CLEARTYPE_QUALITY, DEFAULT_PITCH, L"Microsoft YaHei UI");
+      HFONT fSub = CreateFontW(subH, 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE, DEFAULT_CHARSET,
+                               OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY,
+                               DEFAULT_PITCH, L"Microsoft YaHei UI");
+      const int padX = MulDiv(14, dpi, 96);
+      const int padY = MulDiv(10, dpi, 96);
+      RECT rTitle{padX, padY, rc.right - padX, padY + MulDiv(22, dpi, 96)};
+      RECT rSub{padX, rTitle.bottom + MulDiv(2, dpi, 96), rc.right - padX, rc.bottom - padY};
+
+      HGDIOBJ oldFont = SelectObject(hdc, fTitle);
+      SetTextColor(hdc, titleCol);
+      if (g) {
+        DrawTextW(hdc, g->hudTitle.c_str(), -1, &rTitle,
+                  DT_LEFT | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
+        SelectObject(hdc, fSub);
+        SetTextColor(hdc, subCol);
+        DrawTextW(hdc, g->hudDetail.c_str(), -1, &rSub,
+                  DT_LEFT | DT_WORDBREAK | DT_END_ELLIPSIS | DT_NOPREFIX);
+      }
+      SelectObject(hdc, oldFont);
+      DeleteObject(fTitle);
+      DeleteObject(fSub);
+      EndPaint(hwnd, &ps);
+      return 0;
+    }
+    default:
+      return DefWindowProcW(hwnd, msg, wParam, lParam);
+  }
+}
+
+void hideStatusHud() {
+  if (!g || !g->hudHwnd) return;
+  KillTimer(g->hudHwnd, kHudHideTimerId);
+  ShowWindow(g->hudHwnd, SW_HIDE);
+}
+
+void showStatusHud(const std::wstring& title, const std::wstring& detail, bool isError,
+                   int autoHideMs) {
+  if (!g || !g->notifyWhenBackground) return;
+  if (!g->autoExportPath.empty() || g->autoCopyAndExit) return;
+  g->hudTitle = title;
+  g->hudDetail = detail;
+  g->hudError = isError;
+
+  static bool registered = false;
+  if (!registered) {
+    WNDCLASSEXW wc{};
+    wc.cbSize = sizeof(wc);
+    wc.lpfnWndProc = statusHudProc;
+    wc.hInstance = GetModuleHandleW(nullptr);
+    wc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
+    wc.lpszClassName = kHudClassName;
+    RegisterClassExW(&wc);
+    registered = true;
+  }
+
+  RECT work{};
+  SystemParametersInfoW(SPI_GETWORKAREA, 0, &work, 0);
+  const int dpi = g->hwnd ? (int)GetDpiForWindow(g->hwnd) : 96;
+  const int w = MulDiv(340, dpi, 96);
+  const int h = MulDiv(72, dpi, 96);
+  const int margin = MulDiv(16, dpi, 96);
+  const int x = work.right - w - margin;
+  const int y = work.bottom - h - margin;
+
+  if (!g->hudHwnd) {
+    g->hudHwnd = CreateWindowExW(
+        WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_LAYERED, kHudClassName, L"",
+        WS_POPUP, x, y, w, h, nullptr, nullptr, GetModuleHandleW(nullptr), nullptr);
+    if (!g->hudHwnd) return;
+    SetLayeredWindowAttributes(g->hudHwnd, 0, 240, LWA_ALPHA);
+  } else {
+    SetWindowPos(g->hudHwnd, HWND_TOPMOST, x, y, w, h, SWP_NOACTIVATE);
+  }
+
+  KillTimer(g->hudHwnd, kHudHideTimerId);
+  ShowWindow(g->hudHwnd, SW_SHOWNOACTIVATE);
+  InvalidateRect(g->hudHwnd, nullptr, TRUE);
+  UpdateWindow(g->hudHwnd);
+  if (autoHideMs > 0) {
+    SetTimer(g->hudHwnd, kHudHideTimerId, (UINT)autoHideMs, nullptr);
+  }
+}
+
 void showTrayMenu() {
   applyWin32DarkMenuTheme(g->dark);
   HMENU menu = CreatePopupMenu();
@@ -12302,8 +12478,20 @@ void showTrayMenu() {
   AppendMenuW(menu, MF_STRING, kTrayMenuShow, L"显示主窗口");
   AppendMenuW(menu, MF_STRING, kTrayMenuSettings, L"设置…");
   AppendMenuW(menu, MF_STRING, kTrayMenuHotkey, L"识别剪贴板图片");
-  AppendMenuW(menu, MF_STRING | (g->autoCopyTsvBackground ? MF_CHECKED : MF_UNCHECKED),
-              kTrayMenuAutoCopyTsv, L"后台识别后自动复制表格 (TSV)");
+  HMENU bgMenu = CreatePopupMenu();
+  if (bgMenu) {
+    AppendMenuW(bgMenu,
+                MF_STRING | (g->backgroundAction == kBgActionPopup ? MF_CHECKED : MF_UNCHECKED),
+                kTrayMenuBgPopup, L"弹出快捷导出窗口");
+    AppendMenuW(bgMenu,
+                MF_STRING | (g->backgroundAction == kBgActionCopyTsv ? MF_CHECKED : MF_UNCHECKED),
+                kTrayMenuAutoCopyTsv, L"自动复制表格 (TSV)");
+    AppendMenuW(
+        bgMenu,
+        MF_STRING | (g->backgroundAction == kBgActionSendToWps ? MF_CHECKED : MF_UNCHECKED),
+        kTrayMenuBgWps, L"自动写入 WPS");
+    AppendMenuW(menu, MF_POPUP, (UINT_PTR)bgMenu, L"后台识别默认动作");
+  }
   AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
   // Update entry reflects current update state and opens the interactive update dialog.
   std::wstring updateLabel = L"检查更新…";
@@ -13197,9 +13385,13 @@ void triggerClipboardToTable() {
     g->showExportDialogAfterRun = false;
     g->hotkeyTriggeredFromTray = false;
   } else {
-    setInfoBar(InfoSeverity::Info,
-               g->autoCopyTsvBackground ? L"正在识别剪贴板图片，完成后将自动复制表格 (TSV)…"
-                              : L"正在识别剪贴板图片，完成后将弹出导出选项…");
+    const wchar_t* bgInfo = L"正在识别剪贴板图片，完成后将弹出导出选项…";
+    if (g->backgroundAction == kBgActionCopyTsv) {
+      bgInfo = L"正在识别剪贴板图片，完成后将自动复制表格 (TSV)…";
+    } else if (g->backgroundAction == kBgActionSendToWps) {
+      bgInfo = L"正在识别剪贴板图片，完成后将自动写入 WPS…";
+    }
+    setInfoBar(InfoSeverity::Info, bgInfo);
   }
 }
 
@@ -14862,8 +15054,14 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
         case kTrayMenuHotkey:
           triggerClipboardToTable();
           return 0;
+        case kTrayMenuBgPopup:
+          setBackgroundAction(kBgActionPopup);
+          return 0;
         case kTrayMenuAutoCopyTsv:
-          toggleAutoCopyTsvBackground();
+          setBackgroundAction(kBgActionCopyTsv);
+          return 0;
+        case kTrayMenuBgWps:
+          setBackgroundAction(kBgActionSendToWps);
           return 0;
         case kTrayMenuUpdate:
           showMainWindow();
@@ -17871,7 +18069,8 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
       // auto-copy switches; a run is "background" exactly when it will pop the export chooser.
       const bool backgroundRun = g->showExportDialogAfterRun;
       const bool autoCopyEnabled =
-          backgroundRun ? g->autoCopyTsvBackground : g->autoCopyTsv;
+          backgroundRun ? (g->backgroundAction == kBgActionCopyTsv) : g->autoCopyTsv;
+      const bool autoWpsEnabled = backgroundRun && (g->backgroundAction == kBgActionSendToWps);
       bool autoCopied = false;
       if (g->grid.empty()) {
         setInfoBar(InfoSeverity::Warning, L"识别完成，但未识别出表格内容。");
@@ -17880,7 +18079,7 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
         if (!g->tables.empty() && !g->tables[0].preprocessMode.empty()) {
           modeTag = L"（" + utf8ToWide(g->tables[0].preprocessMode) + L"）";
         }
-        if (autoCopyEnabled && g->autoExportPath.empty()) {
+        if ((autoCopyEnabled && g->autoExportPath.empty()) || g->autoCopyAndExit) {
           autoCopied = copyTableAsTsv();
           if (autoCopied) {
             std::wstring doneMsg = L"识别完成" + modeTag + L"，共 " +
@@ -17905,26 +18104,38 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
         } catch (const std::exception& e) {
           setInfoBar(InfoSeverity::Error, L"自动导出失败：" + utf8ToWide(e.what()));
         }
+      } else if (g->autoCopyAndExit) {
+        DestroyWindow(hwnd);
+        return 0;
       }
       // Global-hotkey flow: surface the export chooser as its own standalone window so it
-      // never brings the main window along with it; when auto-copy TSV is enabled, stay
-      // in the background and report via tray notification.
+      // never brings the main window along with it; when auto-copy TSV or auto-WPS is enabled,
+      // stay in the background and report via tray notification + floating HUD.
       if (g->showExportDialogAfterRun) {
         const bool fromTray = g->hotkeyTriggeredFromTray;
         g->showExportDialogAfterRun = false;
         g->hotkeyTriggeredFromTray = false;
         if (g->grid.empty()) {
           showTrayBalloon(L"未识别出表格", L"识别已完成，但未检测到有效表格内容。", NIIF_WARNING);
+          showStatusHud(L"未识别出表格", L"识别已完成，但未检测到有效表格内容。", true, 3000);
         } else if (autoCopyEnabled) {
           if (autoCopied) {
-            showTrayBalloon(L"表格已自动复制",
-                            L"识别完成（" + std::to_wstring(g->grid.size()) + L" 行 × " +
-                                std::to_wstring(g->colWidths.size()) +
-                                L" 列），可直接 Ctrl+V 粘贴到 Excel / WPS。");
+            const std::wstring hudMsg = L"识别完成（" + std::to_wstring(g->grid.size()) + L" 行 × " +
+                                        std::to_wstring(g->colWidths.size()) +
+                                        L" 列），可直接 Ctrl+V 粘贴到 Excel / WPS。";
+            showTrayBalloon(L"表格已自动复制", hudMsg);
+            showStatusHud(L"表格已自动复制", hudMsg, false, 2800);
           } else {
             showTrayBalloon(L"自动复制失败", L"识别完成，但无法访问剪贴板。", NIIF_ERROR);
+            showStatusHud(L"自动复制失败", L"识别完成，但无法访问剪贴板。", true, 3200);
           }
+        } else if (autoWpsEnabled) {
+          const std::wstring hudMsg = L"识别完成（" + std::to_wstring(g->grid.size()) + L" 行 × " +
+                                      std::to_wstring(g->colWidths.size()) + L" 列），正在写入 WPS…";
+          showStatusHud(L"正在写入 WPS", hudMsg, false, 2500);
+          beginSendTableToWps(fromTray);
         } else {
+          hideStatusHud();
           openResultPopup(fromTray);
         }
       } else if (g->autoExportPath.empty() && !isAppInForeground()) {
@@ -17932,6 +18143,7 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
         if (g->grid.empty()) {
           showTrayBalloon(L"未识别出表格", L"识别已完成，但未检测到有效表格内容，点击查看详情。",
                           NIIF_WARNING);
+          showStatusHud(L"未识别出表格", L"未检测到有效表格内容。", true, 3000);
         } else {
           std::wstring summary = L"共 " + std::to_wstring(g->tables.size()) + L" 张表（" +
                                  std::to_wstring(g->grid.size()) + L" 行 × " +
@@ -17939,14 +18151,18 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
           if (autoCopied) {
             showTrayBalloon(L"识别完成并已复制",
                             summary + L"，可直接 Ctrl+V 粘贴到 Excel / WPS。");
+            showStatusHud(L"识别完成并已复制", summary + L"，可直接粘贴。", false, 2800);
           } else {
             showTrayBalloon(L"识别完成", summary + L"，点击通知查看结果。");
+            showStatusHud(L"识别完成", summary, false, 2800);
           }
         }
         if (IsWindowVisible(hwnd)) {
           FLASHWINFO fwi{sizeof(fwi), hwnd, FLASHW_TRAY | FLASHW_TIMERNOFG, 3, 0};
           FlashWindowEx(&fwi);
         }
+      } else {
+        hideStatusHud();
       }
       return 0;
     }
@@ -18151,15 +18367,25 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
       setInfoBar(InfoSeverity::Error, L"识别失败：" + w);
       if (inBg) {
         showTrayBalloon(L"识别失败", w, NIIF_ERROR);
+        showStatusHud(L"识别失败", w, true, 3500);
         if (IsWindowVisible(hwnd)) {
           FLASHWINFO fwi{sizeof(fwi), hwnd, FLASHW_TRAY | FLASHW_TIMERNOFG, 3, 0};
           FlashWindowEx(&fwi);
         }
+      } else {
+        hideStatusHud();
+      }
+      if (!g->autoExportPath.empty() || g->autoCopyAndExit) {
+        DestroyWindow(hwnd);
       }
       return 0;
     }
 
     case WM_DESTROY:
+      if (g->hudHwnd) {
+        DestroyWindow(g->hudHwnd);
+        g->hudHwnd = nullptr;
+      }
       stopCleanupWorker();
       if (captureWindowPlacement()) saveHotkeySettings();
       if (g->taskbarList) {
@@ -18297,8 +18523,9 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR lpCmdLine, int nCmdSho
   }
   const std::wstring configArg = argValue(lpCmdLine, L"--config");
   const std::wstring exportArg = argValue(lpCmdLine, L"--export");
+  const bool copyExitArg = hasFlag(lpCmdLine, L"--copy") || hasFlag(lpCmdLine, L"--copy-tsv");
   const bool hasCliSettingsOverride =
-      !configArg.empty() || !exportArg.empty() || hasFlag(lpCmdLine, L"--styled") ||
+      !configArg.empty() || !exportArg.empty() || copyExitArg || hasFlag(lpCmdLine, L"--styled") ||
       hasFlag(lpCmdLine, L"--no-styled") || !argValue(lpCmdLine, L"--cloud").empty() ||
       !argValue(lpCmdLine, L"--algorithm").empty() || !argValue(lpCmdLine, L"--pdf-dpi").empty() ||
       argValue(lpCmdLine, L"--pdf-no-merge") == L"1";
@@ -18407,6 +18634,7 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR lpCmdLine, int nCmdSho
   // Optional CLI automation: preload image/PDF, optionally run and export, then exit.
   if (!imageArg.empty()) {
     g->autoExportPath = exportArg;
+    g->autoCopyAndExit = copyExitArg;
     const std::wstring pdfPwdArg = argValue(lpCmdLine, L"--pdf-password");
     if (!pdfPwdArg.empty()) g->pdfOpts.password = wideToUtf8(pdfPwdArg);
     const std::wstring pdfPagesArg = argValue(lpCmdLine, L"--pdf-pages");
