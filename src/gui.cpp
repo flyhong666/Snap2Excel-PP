@@ -132,6 +132,7 @@ constexpr int kCellMenuInsertColRight = 9116;
 constexpr int kCellMenuDeleteCols = 9117;
 constexpr int kCellMenuUndo = 9118;
 constexpr int kCellMenuRedo = 9119;
+constexpr int kCellMenuResetTable = 9120;
 
 #ifndef MAPVK_VSC_TO_VK_EX
 #define MAPVK_VSC_TO_VK_EX 3
@@ -429,6 +430,9 @@ constexpr int kCtrlEditCropCancel = 174;       // cancel crop edits
 constexpr int kCtrlEditUndo = 176;             // undo last cleanup edit (Ctrl+Z)
 constexpr int kCtrlEditReset = 177;            // reset all interactive edits
 constexpr int kCtrlEditPdfAll = 178;           // apply cleanup settings to all PDF pages
+constexpr int kCtrlTableUndo = 179;            // undo last table result edit (Ctrl+Z)
+constexpr int kCtrlTableRedo = 180;            // redo table result edit (Ctrl+Y / Ctrl+Shift+Z)
+constexpr int kCtrlTableReset = 181;           // restore table to initial recognition result
 
 // Unified Fluent UI design tokens
 constexpr float kGridGutterW = 42.0f;
@@ -919,6 +923,7 @@ enum class IconKind {
   Crop,
   RotateCw,
   Undo,
+  Redo,
   Stamp,
   Compare,
   Eyedropper,
@@ -1421,6 +1426,11 @@ struct AppState {
   D2D1_RECT_F fillHandleRect{};
 
   // Inline Excel-like cell editor + formula bar editing state
+  struct CellTextState {
+    std::wstring text;
+    int caret = 0;
+    int selAnchor = 0;
+  };
   bool cellEditing = false;
   bool cellEditInFormulaBar = false;
   int editRow = -1, editCol = -1;
@@ -1432,10 +1442,19 @@ struct AppState {
   bool editDraggingText = false;
   float formulaScrollX = 0.0f;
   D2D1_RECT_F activeCellEditorRect{};
+  std::vector<CellTextState> cellEditUndoStack;
+  std::vector<CellTextState> cellEditRedoStack;
 
   // Per-table Undo / Redo history for cell edits & structural changes
+  struct TableEditHistory {
+    tr::table_edit::TableSnapshot original;
+    bool hasOriginal = false;
+    std::vector<tr::table_edit::TableSnapshot> undoStack;
+    std::vector<tr::table_edit::TableSnapshot> redoStack;
+  };
   std::vector<tr::table_edit::TableSnapshot> tableUndoStack;
   std::vector<tr::table_edit::TableSnapshot> tableRedoStack;
+  std::vector<TableEditHistory> tableHistories;
   D2D1_RECT_F vThumbRect{}, hThumbRect{};
   bool vThumbHot = false, vThumbDown = false;
   bool hThumbHot = false, hThumbDown = false;
@@ -2681,6 +2700,35 @@ void drawIcon(IconKind kind, float cx, float cy, float size, const D2D1_COLOR_F&
       (void)xR;
       break;
     }
+    case IconKind::Redo: {
+      // Curved right-pointing redo arrow (mirror of Undo).
+      const float yT = cy - h * 0.28f;
+      const float yB = cy + h * 0.56f;
+      const float xR = cx + h * 0.72f;
+      g->dc->DrawLine(D2D1::Point2F(cx - h * 0.22f, yT), D2D1::Point2F(xR, yT), g->brush, sw, st);
+      g->dc->DrawLine(D2D1::Point2F(xR, yT), D2D1::Point2F(xR - h * 0.38f, yT - h * 0.36f),
+                      g->brush, sw, st);
+      g->dc->DrawLine(D2D1::Point2F(xR, yT), D2D1::Point2F(xR - h * 0.38f, yT + h * 0.36f),
+                      g->brush, sw, st);
+      ID2D1PathGeometry* geo = nullptr;
+      if (SUCCEEDED(g->d2dFactory->CreatePathGeometry(&geo))) {
+        ID2D1GeometrySink* sink = nullptr;
+        if (SUCCEEDED(geo->Open(&sink))) {
+          const float r = (yB - yT) * 0.5f;
+          sink->BeginFigure(D2D1::Point2F(cx - h * 0.22f, yT), D2D1_FIGURE_BEGIN_HOLLOW);
+          sink->AddArc(D2D1::ArcSegment(D2D1::Point2F(cx - h * 0.22f, yB), D2D1::SizeF(r, r), 0.0f,
+                                        D2D1_SWEEP_DIRECTION_COUNTER_CLOCKWISE,
+                                        D2D1_ARC_SIZE_SMALL));
+          sink->AddLine(D2D1::Point2F(cx + h * 0.32f, yB));
+          sink->EndFigure(D2D1_FIGURE_END_OPEN);
+          sink->Close();
+          g->dc->DrawGeometry(geo, g->brush, sw, st);
+          release(sink);
+        }
+        release(geo);
+      }
+      break;
+    }
     case IconKind::Stamp: {
       // Minimal circular seal with inner ring (red-stamp removal motif).
       g->dc->DrawEllipse(D2D1::Ellipse(D2D1::Point2F(cx, cy), h * 0.76f, h * 0.76f), g->brush, sw);
@@ -3091,6 +3139,12 @@ void initControls() {
   setTip(kCtrlTableZoomFit, L"适应面板宽度");
   setTip(kCtrlTableZoom100, L"重置缩放 (100% / Ctrl+0)");
   setTip(kCtrlTableZoomIn, L"放大结果 (Ctrl+滚轮 / Ctrl++)");
+  addBtn(kCtrlTableUndo, L"", BtnVariant::Subtle, IconKind::Undo);
+  addBtn(kCtrlTableRedo, L"", BtnVariant::Subtle, IconKind::Redo);
+  addBtn(kCtrlTableReset, L"", BtnVariant::Subtle, IconKind::Reset);
+  setTip(kCtrlTableUndo, L"撤销上一步表格修改 (Ctrl+Z)");
+  setTip(kCtrlTableRedo, L"重做表格修改 (Ctrl+Y / Ctrl+Shift+Z)");
+  setTip(kCtrlTableReset, L"还原为初始识别结果");
 
   // Interactive image cleanup & live preview controls
   addBtn(kCtrlEditToggle, L"清理", BtnVariant::Subtle, IconKind::Sparkles);
@@ -3124,6 +3178,8 @@ void initControls() {
   setTip(kCtrlEditReset, L"清空全部图像清理编辑，恢复原图");
   addChip(kCtrlEditPdfAll, L"全部页", L"将当前去章/去水印/旋转设置应用到所有待识别 PDF 页");
 }
+
+bool canResetActiveTable();
 
 void syncControlStates() {
   initControls();
@@ -3323,10 +3379,26 @@ void syncControlStates() {
            showEditBar);
   setState(kCtrlEditPdfAll, !g->busy && showEditBar && multiPdf, showEditBar && multiPdf);
   if (Ctrl* c = findCtrl(kCtrlEditPdfAll)) c->checked = g->imageCleanup.applyToAllPdfPages;
-  setState(kCtrlTableZoomOut, !g->busy && hasGrid && !fullStageEdit, !g->busy && hasGrid && !fullStageEdit);
-  setState(kCtrlTableZoomFit, !g->busy && hasGrid && !fullStageEdit, !g->busy && hasGrid && !fullStageEdit);
-  setState(kCtrlTableZoom100, !g->busy && hasGrid && !fullStageEdit, !g->busy && hasGrid && !fullStageEdit);
-  setState(kCtrlTableZoomIn, !g->busy && hasGrid && !fullStageEdit, !g->busy && hasGrid && !fullStageEdit);
+  const bool showTableToolbar = !g->busy && hasGrid && !fullStageEdit;
+  setState(kCtrlTableZoomOut, showTableToolbar, showTableToolbar);
+  setState(kCtrlTableZoomFit, showTableToolbar, showTableToolbar);
+  setState(kCtrlTableZoom100, showTableToolbar, showTableToolbar);
+  setState(kCtrlTableZoomIn, showTableToolbar, showTableToolbar);
+  setState(kCtrlTableUndo, showTableToolbar && !g->tableUndoStack.empty(), showTableToolbar);
+  setState(kCtrlTableRedo, showTableToolbar && !g->tableRedoStack.empty(), showTableToolbar);
+  setState(kCtrlTableReset, showTableToolbar && canResetActiveTable(), showTableToolbar);
+  if (Ctrl* u = findCtrl(kCtrlTableUndo)) {
+    u->tooltip = g->tableUndoStack.empty()
+                     ? L"撤销上一步表格修改 (Ctrl+Z)"
+                     : (L"撤销上一步表格修改 (Ctrl+Z) · 可撤销 " +
+                        std::to_wstring(g->tableUndoStack.size()) + L" 步");
+  }
+  if (Ctrl* r = findCtrl(kCtrlTableRedo)) {
+    r->tooltip = g->tableRedoStack.empty()
+                     ? L"重做表格修改 (Ctrl+Y / Ctrl+Shift+Z)"
+                     : (L"重做表格修改 (Ctrl+Y / Ctrl+Shift+Z) · 可重做 " +
+                        std::to_wstring(g->tableRedoStack.size()) + L" 步");
+  }
   setState(kCtrlInfoClose, true, g->infoBar.visible());
   setState(kCtrlInfoCopy, true,
            g->infoBar.visible() && g->infoBar.severity == InfoSeverity::Error);
@@ -4067,8 +4139,26 @@ void layoutUI() {
       const float nameW = std::min(84.0f, std::max(56.0f, (rightR - rightL) * 0.16f));
       g->layout.tableNameBox =
           D2D1::RectF(rightL + 6.0f, fbTop + 4.0f, rightL + 6.0f + nameW, fbBot - 4.0f);
+      const float fbBtnW = 26.0f;
+      const float fbBtnGap = 3.0f;
+      const float fbBtnTop = fbTop + 3.0f;
+      const float fbBtnBot = fbBot - 3.0f;
+      float fbx = rightR - 6.0f;
+      if (Ctrl* c = findCtrl(kCtrlTableReset)) {
+        c->rect = D2D1::RectF(fbx - fbBtnW, fbBtnTop, fbx, fbBtnBot);
+        fbx -= (fbBtnW + fbBtnGap);
+      }
+      if (Ctrl* c = findCtrl(kCtrlTableRedo)) {
+        c->rect = D2D1::RectF(fbx - fbBtnW, fbBtnTop, fbx, fbBtnBot);
+        fbx -= (fbBtnW + fbBtnGap);
+      }
+      if (Ctrl* c = findCtrl(kCtrlTableUndo)) {
+        c->rect = D2D1::RectF(fbx - fbBtnW, fbBtnTop, fbx, fbBtnBot);
+        fbx -= (fbBtnW + 6.0f);
+      }
+      const float inpLeft = g->layout.tableNameBox.right + 30.0f;
       g->layout.tableFormulaInput =
-          D2D1::RectF(g->layout.tableNameBox.right + 30.0f, fbTop + 4.0f, rightR - 6.0f, fbBot - 4.0f);
+          D2D1::RectF(inpLeft, fbTop + 4.0f, std::max(inpLeft + 40.0f, fbx), fbBot - 4.0f);
     } else {
       g->layout.tableFormulaBar = D2D1::RectF(0, 0, 0, 0);
       g->layout.tableNameBox = D2D1::RectF(0, 0, 0, 0);
@@ -6098,12 +6188,15 @@ void clearTableResult() {
   g->editText.clear();
   g->editOriginalText.clear();
   g->imeCompStr.clear();
+  g->cellEditUndoStack.clear();
+  g->cellEditRedoStack.clear();
   g->editCaret = g->editSelAnchor = 0;
   g->editDraggingText = false;
   g->formulaScrollX = 0.0f;
   g->activeCellEditorRect = D2D1::RectF(0, 0, 0, 0);
   g->tableUndoStack.clear();
   g->tableRedoStack.clear();
+  g->tableHistories.clear();
 }
 
 void loadImageFromPath(const std::wstring& path, bool keepPdfPageRange) {
@@ -6183,8 +6276,18 @@ void clearImage() {
 
 // Copies one of the detected tables into the existing working fields so all the drawing,
 // selection and clipboard/WPS code keeps operating on a single active grid.
+void commitCellEdit(bool pushUndo = true);
+
 void activateTable(int idx) {
   if (idx < 0 || idx >= (int)g->tables.size()) return;
+  if (g->cellEditing) {
+    commitCellEdit();
+  }
+  if (g->activeTable >= 0 && g->activeTable < (int)g->tableHistories.size() &&
+      g->activeTable != idx) {
+    g->tableHistories[(size_t)g->activeTable].undoStack = std::move(g->tableUndoStack);
+    g->tableHistories[(size_t)g->activeTable].redoStack = std::move(g->tableRedoStack);
+  }
   g->activeTable = idx;
   const tr::TableResult& t = g->tables[(size_t)idx];
   g->grid = t.grid;
@@ -6213,12 +6316,19 @@ void activateTable(int idx) {
   g->editText.clear();
   g->editOriginalText.clear();
   g->imeCompStr.clear();
+  g->cellEditUndoStack.clear();
+  g->cellEditRedoStack.clear();
   g->editCaret = g->editSelAnchor = 0;
   g->editDraggingText = false;
   g->formulaScrollX = 0.0f;
   g->activeCellEditorRect = D2D1::RectF(0, 0, 0, 0);
-  g->tableUndoStack.clear();
-  g->tableRedoStack.clear();
+  if (idx >= 0 && idx < (int)g->tableHistories.size()) {
+    g->tableUndoStack = std::move(g->tableHistories[(size_t)idx].undoStack);
+    g->tableRedoStack = std::move(g->tableHistories[(size_t)idx].redoStack);
+  } else {
+    g->tableUndoStack.clear();
+    g->tableRedoStack.clear();
+  }
   if (g->pdfPageCount > 1 && t.pageStart >= 1 && t.pageStart <= g->pdfPageCount &&
       (t.pageStart - 1) != g->pdfCurrentPage) {
     navigatePdfPage(t.pageStart - 1);
@@ -8245,7 +8355,7 @@ void paintTableCard() {
     }
 
     if (toolbarLeft - (nextX + 4.0f) > 100.0f) {
-      drawText(L"直接输入/双击编辑 · 拖选多格 · 右键插删行列/合并", g->fmtCaption,
+      drawText(L"直接输入/双击编辑 · 拖选多格 · Ctrl+Z 撤销 · 右键插删/合并", g->fmtCaption,
                D2D1::RectF(nextX + 2.0f, hdr.top, toolbarLeft, hdr.bottom),
                g->theme.textTertiary);
     }
@@ -13111,9 +13221,13 @@ void syncActiveTableFromWorkingGrid() {
   recomputeColumnWidths();
 }
 
-void pushTableUndo() {
-  if (!g || g->grid.empty()) return;
+void ensureCellVisible(int r, int c);
+void cancelCellEdit();
+void updateImeWindowPosition();
+
+tr::table_edit::TableSnapshot captureTableSnapshot() {
   tr::table_edit::TableSnapshot snap;
+  if (!g) return snap;
   snap.grid = g->grid;
   snap.spans = g->spans;
   snap.rawColPx = g->rawColPx;
@@ -13122,11 +13236,51 @@ void pushTableUndo() {
   snap.selCol = g->selCol;
   snap.selEndRow = g->selEndRow;
   snap.selEndCol = g->selEndCol;
-  g->tableUndoStack.push_back(std::move(snap));
+  return snap;
+}
+
+bool tableContentMatchesSnapshot(const tr::table_edit::TableSnapshot& snap) {
+  if (!g) return true;
+  if (g->grid != snap.grid) return false;
+  if (g->spans.size() != snap.spans.size()) return false;
+  for (size_t r = 0; r < g->spans.size(); ++r) {
+    if (g->spans[r].size() != snap.spans[r].size()) return false;
+    for (size_t c = 0; c < g->spans[r].size(); ++c) {
+      const tr::CellSpan& a = g->spans[r][c];
+      const tr::CellSpan& b = snap.spans[r][c];
+      if (a.rowspan != b.rowspan || a.colspan != b.colspan ||
+          a.anchorRow != b.anchorRow || a.anchorCol != b.anchorCol) {
+        return false;
+      }
+    }
+  }
+  if (g->rawColPx.size() != snap.rawColPx.size()) return false;
+  for (size_t i = 0; i < g->rawColPx.size(); ++i) {
+    if (std::fabs(g->rawColPx[i] - snap.rawColPx[i]) > 0.5f) return false;
+  }
+  if (g->rawRowPx.size() != snap.rawRowPx.size()) return false;
+  for (size_t i = 0; i < g->rawRowPx.size(); ++i) {
+    if (std::fabs(g->rawRowPx[i] - snap.rawRowPx[i]) > 0.5f) return false;
+  }
+  return true;
+}
+
+bool canResetActiveTable() {
+  if (!g || g->grid.empty()) return false;
+  if (g->activeTable < 0 || g->activeTable >= (int)g->tableHistories.size()) return false;
+  const AppState::TableEditHistory& hist = g->tableHistories[(size_t)g->activeTable];
+  if (!hist.hasOriginal) return false;
+  return !tableContentMatchesSnapshot(hist.original);
+}
+
+void pushTableUndo() {
+  if (!g || g->grid.empty()) return;
+  g->tableUndoStack.push_back(captureTableSnapshot());
   if (g->tableUndoStack.size() > 80) {
     g->tableUndoStack.erase(g->tableUndoStack.begin());
   }
   g->tableRedoStack.clear();
+  syncControlStates();
 }
 
 void applyTableSnapshot(const tr::table_edit::TableSnapshot& snap) {
@@ -13139,47 +13293,114 @@ void applyTableSnapshot(const tr::table_edit::TableSnapshot& snap) {
   g->selEndRow = snap.selEndRow;
   g->selEndCol = snap.selEndCol;
   syncActiveTableFromWorkingGrid();
+  if (!g->grid.empty() && !g->colWidths.empty()) {
+    if (g->selRow >= 0 && g->selCol >= 0) {
+      g->selRow = std::clamp(g->selRow, 0, (int)g->grid.size() - 1);
+      g->selCol = std::clamp(g->selCol, 0, (int)g->colWidths.size() - 1);
+      g->selEndRow = std::clamp(g->selEndRow, 0, (int)g->grid.size() - 1);
+      g->selEndCol = std::clamp(g->selEndCol, 0, (int)g->colWidths.size() - 1);
+      ensureCellVisible(g->selRow, g->selCol);
+    }
+  }
+  syncControlStates();
   InvalidateRect(g->hwnd, nullptr, FALSE);
 }
-
-void cancelCellEdit();
 
 void undoTableEdit() {
   if (!g || g->busy || g->tableUndoStack.empty()) return;
   if (g->cellEditing) cancelCellEdit();
-  tr::table_edit::TableSnapshot cur;
-  cur.grid = g->grid;
-  cur.spans = g->spans;
-  cur.rawColPx = g->rawColPx;
-  cur.rawRowPx = g->rawRowPx;
-  cur.selRow = g->selRow;
-  cur.selCol = g->selCol;
-  cur.selEndRow = g->selEndRow;
-  cur.selEndCol = g->selEndCol;
-  g->tableRedoStack.push_back(std::move(cur));
+  g->tableRedoStack.push_back(captureTableSnapshot());
   tr::table_edit::TableSnapshot prev = std::move(g->tableUndoStack.back());
   g->tableUndoStack.pop_back();
   applyTableSnapshot(prev);
-  setInfoBar(InfoSeverity::Info, L"已撤销上一步表格修改。");
+  std::wstring msg = L"已撤销上一步表格修改";
+  if (!g->tableUndoStack.empty()) {
+    msg += L"（还可撤销 " + std::to_wstring(g->tableUndoStack.size()) + L" 步）";
+  }
+  msg += L"。";
+  setInfoBar(InfoSeverity::Info, msg);
 }
 
 void redoTableEdit() {
   if (!g || g->busy || g->tableRedoStack.empty()) return;
   if (g->cellEditing) cancelCellEdit();
-  tr::table_edit::TableSnapshot cur;
-  cur.grid = g->grid;
-  cur.spans = g->spans;
-  cur.rawColPx = g->rawColPx;
-  cur.rawRowPx = g->rawRowPx;
-  cur.selRow = g->selRow;
-  cur.selCol = g->selCol;
-  cur.selEndRow = g->selEndRow;
-  cur.selEndCol = g->selEndCol;
-  g->tableUndoStack.push_back(std::move(cur));
+  g->tableUndoStack.push_back(captureTableSnapshot());
   tr::table_edit::TableSnapshot next = std::move(g->tableRedoStack.back());
   g->tableRedoStack.pop_back();
   applyTableSnapshot(next);
-  setInfoBar(InfoSeverity::Info, L"已重做表格修改。");
+  std::wstring msg = L"已重做表格修改";
+  if (!g->tableRedoStack.empty()) {
+    msg += L"（还可重做 " + std::to_wstring(g->tableRedoStack.size()) + L" 步）";
+  }
+  msg += L"。";
+  setInfoBar(InfoSeverity::Info, msg);
+}
+
+void resetActiveTableEdits() {
+  if (!g || g->busy) return;
+  if (g->cellEditing) cancelCellEdit();
+  if (!canResetActiveTable()) return;
+  const tr::table_edit::TableSnapshot orig = g->tableHistories[(size_t)g->activeTable].original;
+  pushTableUndo();
+  applyTableSnapshot(orig);
+  setInfoBar(InfoSeverity::Info, L"已还原为初始识别结果（可按 Ctrl+Z 撤销）。");
+}
+
+void pushCellTextUndo() {
+  if (!g || !g->cellEditing) return;
+  if (!g->cellEditUndoStack.empty() && g->cellEditUndoStack.back().text == g->editText) {
+    return;
+  }
+  g->cellEditUndoStack.push_back(
+      AppState::CellTextState{g->editText, g->editCaret, g->editSelAnchor});
+  if (g->cellEditUndoStack.size() > 50) {
+    g->cellEditUndoStack.erase(g->cellEditUndoStack.begin());
+  }
+  g->cellEditRedoStack.clear();
+}
+
+void undoCellTextEdit() {
+  if (!g || !g->cellEditing) return;
+  if (!g->cellEditUndoStack.empty()) {
+    g->cellEditRedoStack.push_back(
+        AppState::CellTextState{g->editText, g->editCaret, g->editSelAnchor});
+    AppState::CellTextState prev = std::move(g->cellEditUndoStack.back());
+    g->cellEditUndoStack.pop_back();
+    g->editText = std::move(prev.text);
+    g->editCaret = std::clamp(prev.caret, 0, (int)g->editText.size());
+    g->editSelAnchor = std::clamp(prev.selAnchor, 0, (int)g->editText.size());
+    g->caretPhase = true;
+    updateImeWindowPosition();
+    InvalidateRect(g->hwnd, nullptr, FALSE);
+    return;
+  }
+  if (g->editText != g->editOriginalText) {
+    g->cellEditRedoStack.push_back(
+        AppState::CellTextState{g->editText, g->editCaret, g->editSelAnchor});
+    g->editText = g->editOriginalText;
+    g->editCaret = g->editSelAnchor = (int)g->editText.size();
+    g->caretPhase = true;
+    updateImeWindowPosition();
+    InvalidateRect(g->hwnd, nullptr, FALSE);
+    return;
+  }
+  // Nothing modified inside this cell yet: exit edit mode and undo the previous table change.
+  cancelCellEdit();
+  undoTableEdit();
+}
+
+void redoCellTextEdit() {
+  if (!g || !g->cellEditing || g->cellEditRedoStack.empty()) return;
+  g->cellEditUndoStack.push_back(
+      AppState::CellTextState{g->editText, g->editCaret, g->editSelAnchor});
+  AppState::CellTextState next = std::move(g->cellEditRedoStack.back());
+  g->cellEditRedoStack.pop_back();
+  g->editText = std::move(next.text);
+  g->editCaret = std::clamp(next.caret, 0, (int)g->editText.size());
+  g->editSelAnchor = std::clamp(next.selAnchor, 0, (int)g->editText.size());
+  g->caretPhase = true;
+  updateImeWindowPosition();
+  InvalidateRect(g->hwnd, nullptr, FALSE);
 }
 
 void ensureCellVisible(int r, int c) {
@@ -13316,6 +13537,8 @@ void beginCellEdit(int r, int c, bool clearFirst, bool inFormulaBar, int caretPo
   g->editOriginalText = utf8ToWide(g->grid[(size_t)r][(size_t)c]);
   g->editText = clearFirst ? L"" : g->editOriginalText;
   g->imeCompStr.clear();
+  g->cellEditUndoStack.clear();
+  g->cellEditRedoStack.clear();
   int pos = (caretPos >= 0) ? std::clamp(caretPos, 0, (int)g->editText.size())
                             : (int)g->editText.size();
   g->editCaret = pos;
@@ -13328,7 +13551,7 @@ void beginCellEdit(int r, int c, bool clearFirst, bool inFormulaBar, int caretPo
   InvalidateRect(g->hwnd, nullptr, FALSE);
 }
 
-void commitCellEdit(bool pushUndo = true) {
+void commitCellEdit(bool pushUndo) {
   if (!g || !g->cellEditing) return;
   const int r = g->editRow;
   const int c = g->editCol;
@@ -13338,6 +13561,8 @@ void commitCellEdit(bool pushUndo = true) {
   g->cellEditInFormulaBar = false;
   g->editRow = g->editCol = -1;
   g->imeCompStr.clear();
+  g->cellEditUndoStack.clear();
+  g->cellEditRedoStack.clear();
   g->editDraggingText = false;
   KillTimer(g->hwnd, kCaretTimerId);
 
@@ -13346,6 +13571,7 @@ void commitCellEdit(bool pushUndo = true) {
     if (pushUndo) pushTableUndo();
     g->grid[(size_t)r][(size_t)c] = wideToUtf8(finalText);
     syncActiveTableFromWorkingGrid();
+    syncControlStates();
   }
   InvalidateRect(g->hwnd, nullptr, FALSE);
 }
@@ -13358,6 +13584,8 @@ void cancelCellEdit() {
   g->editText.clear();
   g->editOriginalText.clear();
   g->imeCompStr.clear();
+  g->cellEditUndoStack.clear();
+  g->cellEditRedoStack.clear();
   g->editDraggingText = false;
   KillTimer(g->hwnd, kCaretTimerId);
   InvalidateRect(g->hwnd, nullptr, FALSE);
@@ -13851,6 +14079,8 @@ void showTableCellContextMenu(int r, int c, POINT screenPt) {
               L"撤销\tCtrl+Z");
   AppendMenuW(menu, MF_STRING | (!g->tableRedoStack.empty() ? 0 : MF_GRAYED), kCellMenuRedo,
               L"重做\tCtrl+Y");
+  AppendMenuW(menu, MF_STRING | (canResetActiveTable() ? 0 : MF_GRAYED), kCellMenuResetTable,
+              L"还原为初始识别结果");
   AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
   AppendMenuW(menu, MF_STRING, kCellMenuCopyRow,
               (L"复制第 " + std::to_wstring(r + 1) + L" 行").c_str());
@@ -14199,6 +14429,15 @@ void onCommand(int id) {
         g->scrollX = 0.0f;
         g->scrollY = std::clamp(g->scrollY, 0.0f, g->maxScrollY);
       }
+      break;
+    case kCtrlTableUndo:
+      undoTableEdit();
+      break;
+    case kCtrlTableRedo:
+      redoTableEdit();
+      break;
+    case kCtrlTableReset:
+      resetActiveTableEdits();
       break;
     case kCtrlEnhanceAuto:
       toggleAutoPreprocess();
@@ -14691,6 +14930,9 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
           return 0;
         case kCellMenuRedo:
           redoTableEdit();
+          return 0;
+        case kCellMenuResetTable:
+          resetActiveTableEdits();
           return 0;
         case kCellMenuCopyRow:
           if (g->selRow >= 0) copyTableRow(g->selRow);
@@ -16224,17 +16466,21 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
           int dc1 = std::min(sc1, g->fillEndCol);
           int dc2 = std::max(sc2, g->fillEndCol);
           if (dr1 != sr1 || dr2 != sr2 || dc1 != sc1 || dc2 != sc2) {
-            pushTableUndo();
+            tr::table_edit::TableSnapshot before = captureTableSnapshot();
             if (tr::table_edit::fillRangeFromSource(g->grid, g->spans, sr1, sc1, sr2, sc2,
                                                     dr1, dc1, dr2, dc2)) {
+              g->tableUndoStack.push_back(std::move(before));
+              if (g->tableUndoStack.size() > 80) {
+                g->tableUndoStack.erase(g->tableUndoStack.begin());
+              }
+              g->tableRedoStack.clear();
               g->selRow = dr1;
               g->selCol = dc1;
               g->selEndRow = dr2;
               g->selEndCol = dc2;
               syncActiveTableFromWorkingGrid();
+              syncControlStates();
               setInfoBar(InfoSeverity::Success, L"已自动填充区域 " + formatSelectionCoord() + L"。");
-            } else if (!g->tableUndoStack.empty()) {
-              g->tableUndoStack.pop_back();
             }
           }
         }
@@ -16508,6 +16754,7 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
         wchar_t ch = (wchar_t)wParam;
         if (ch >= 0x20 && ch != 0x7F) {
           g->imeCompStr.clear();
+          pushCellTextUndo();
           cellEditReplaceSelection(std::wstring(1, ch));
         }
         return 0;
@@ -16558,7 +16805,8 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
           !g->busy && !g->grid.empty() && g->selRow >= 0 && g->selCol >= 0) {
         if (!g->cellEditing) {
           beginCellEdit(g->selRow, g->selCol, /*clearFirst=*/true, /*inFormulaBar=*/false, 0);
-        } else {
+        } else if (cellEditHasSelection()) {
+          pushCellTextUndo();
           cellEditDeleteSelected();
         }
         updateImeWindowPosition();
@@ -16821,6 +17069,7 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
         if (evk == VK_RETURN) {
           if (altDown) {
             // Excel Alt+Enter: insert newline inside the cell
+            pushCellTextUndo();
             cellEditReplaceSelection(L"\n");
             return 0;
           }
@@ -16836,8 +17085,10 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
         if (msg == WM_SYSKEYDOWN) return 0;
         if (evk == VK_BACK) {
           if (cellEditHasSelection()) {
+            pushCellTextUndo();
             cellEditDeleteSelected();
           } else if (g->editCaret > 0) {
+            pushCellTextUndo();
             g->editText.erase((size_t)(g->editCaret - 1), 1);
             g->editCaret--;
             g->editSelAnchor = g->editCaret;
@@ -16849,8 +17100,10 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
         }
         if (evk == VK_DELETE) {
           if (cellEditHasSelection()) {
+            pushCellTextUndo();
             cellEditDeleteSelected();
           } else if (g->editCaret < (int)g->editText.size()) {
+            pushCellTextUndo();
             g->editText.erase((size_t)g->editCaret, 1);
           }
           g->caretPhase = true;
@@ -16891,6 +17144,14 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
           }
           return 0;
         }
+        if (ctrlDown && evk == 'Z' && !shiftDown) {
+          undoCellTextEdit();
+          return 0;
+        }
+        if (ctrlDown && ((evk == 'Y' && !shiftDown) || (evk == 'Z' && shiftDown))) {
+          redoCellTextEdit();
+          return 0;
+        }
         if (ctrlDown && evk == 'A') {
           g->editSelAnchor = 0;
           g->editCaret = (int)g->editText.size();
@@ -16906,6 +17167,9 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
         if (ctrlDown && evk == 'X') {
           std::wstring txt = cellEditHasSelection() ? cellEditSelectedText() : g->editText;
           if (!txt.empty()) copyTextToClipboard(txt);
+          if (cellEditHasSelection() || !g->editText.empty()) {
+            pushCellTextUndo();
+          }
           if (cellEditHasSelection()) {
             cellEditDeleteSelected();
           } else {
@@ -16924,6 +17188,7 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
             for (wchar_t ch : clip) {
               if (ch != L'\r') cleaned.push_back(ch);
             }
+            pushCellTextUndo();
             cellEditReplaceSelection(cleaned);
           }
           return 0;
@@ -17557,10 +17822,33 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
       auto* payload = reinterpret_cast<std::vector<tr::TableResult>*>(lParam);
       g->tables = std::move(*payload);
       delete payload;
-      g->activeTable = 0;
+      g->tableHistories.clear();
+      g->tableHistories.resize(g->tables.size());
+      for (size_t i = 0; i < g->tables.size(); ++i) {
+        const tr::TableResult& tbl = g->tables[i];
+        AppState::TableEditHistory& hist = g->tableHistories[i];
+        hist.original.grid = tbl.grid;
+        hist.original.spans = tbl.spans;
+        hist.original.rawColPx.reserve(tbl.colPx.size());
+        for (double v : tbl.colPx) hist.original.rawColPx.push_back((float)v);
+        hist.original.rawRowPx.reserve(tbl.rowPx.size());
+        for (double v : tbl.rowPx) hist.original.rawRowPx.push_back((float)v);
+        if (!tbl.grid.empty()) {
+          hist.original.selRow = 0;
+          hist.original.selEndRow = 0;
+          int cols = tr::table_edit::gridCols(tbl.grid);
+          hist.original.selCol = cols > 0 ? 0 : -1;
+          hist.original.selEndCol = hist.original.selCol;
+        }
+        hist.hasOriginal = true;
+      }
+      g->tableUndoStack.clear();
+      g->tableRedoStack.clear();
+      g->activeTable = -1;
       if (!g->tables.empty()) {
         activateTable(0);
       } else {
+        g->activeTable = 0;
         g->grid.clear();
         g->spans.clear();
         g->rawColPx.clear();
