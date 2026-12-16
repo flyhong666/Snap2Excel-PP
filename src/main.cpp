@@ -33,6 +33,7 @@
 #include "model_fetch.h"
 #include "recognizer.h"
 #include "win_path.h"
+#include "export_formats.h"
 #include "xlsx.h"
 
 namespace {
@@ -526,11 +527,7 @@ int main(int argc, char** argv) {
                 : (results.size() == 1 ? std::string("Sheet1") : "Sheet" + std::to_string(ti + 1));
         sheets.push_back(tr::SheetSpec{name, &results[ti].grid, &results[ti].spans, &layouts[ti]});
       }
-      if (sheets.size() == 1)
-        tr::writeXlsx(outPath, results[0].grid, sheets[0].name, &results[0].spans, &layouts[0],
-                      xlsxOpt);
-      else
-        tr::writeXlsxMultiSheet(outPath, sheets, xlsxOpt);
+      tr::writeTablesByExtension(outPath, sheets, xlsxOpt);
 
       const auto ms =
           std::chrono::duration_cast<std::chrono::milliseconds>(tEnd - t0).count();

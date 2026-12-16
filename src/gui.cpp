@@ -67,6 +67,7 @@
 #include "runtime_check.h"
 #include "table_editor.h"
 #include "win_path.h"
+#include "export_formats.h"
 #include "xlsx.h"
 
 #include "../resources/app_version.h"
@@ -6529,11 +6530,7 @@ bool writeAllTablesXlsx(const std::wstring& path, bool useDefaultOptions = false
     sheets.push_back(
         {name, &g->tables[i].grid, &g->tables[i].spans, &layouts[i]});
   }
-  if (sheets.size() == 1)
-    tr::writeXlsx(wideToUtf8(path), g->tables[0].grid, sheets[0].name, &g->tables[0].spans,
-                  &layouts[0], opt);
-  else
-    tr::writeXlsxMultiSheet(wideToUtf8(path), sheets, opt);
+  tr::writeTablesByExtension(wideToUtf8(path), sheets, opt);
   return true;
 }
 
@@ -6545,17 +6542,23 @@ bool exportXlsxDialog() {
     setInfoBar(InfoSeverity::Error, L"无法打开保存对话框。");
     return false;
   }
-  COMDLG_FILTERSPEC filters[] = {{L"Excel 工作簿 (*.xlsx)", L"*.xlsx"}};
+  COMDLG_FILTERSPEC filters[] = {
+      {L"Excel 工作簿 (*.xlsx)", L"*.xlsx"},
+      {L"Word 文档 (*.docx)", L"*.docx"},
+      {L"Markdown 表格 (*.md)", L"*.md"},
+      {L"纯文本 / TSV (*.txt)", L"*.txt"},
+  };
   dlg->SetTitle(L"导出识别结果");
   dlg->SetFileTypes(ARRAYSIZE(filters), filters);
+  dlg->SetFileTypeIndex(1);
   dlg->SetDefaultExtension(L"xlsx");
 
-  std::wstring defaultName = L"table.xlsx";
+  std::wstring defaultName = L"table";
   if (!g->imagePath.empty()) {
     std::wstring base = fileNameFromPath(g->imagePath);
     size_t dot = base.find_last_of(L'.');
     if (dot != std::wstring::npos) base = base.substr(0, dot);
-    if (!base.empty()) defaultName = base + L".xlsx";
+    if (!base.empty()) defaultName = base;
   }
   dlg->SetFileName(defaultName.c_str());
 
