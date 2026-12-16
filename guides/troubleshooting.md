@@ -6,7 +6,7 @@ Windows 10 1803+ / Windows 11 x64。发布包自带全部运行时 DLL，不需�
 
 - OCR / 表格推理：`onnxruntime.dll`、`onnxruntime_providers_shared.dll`、`DirectML.dll`，以及 OpenVINO 组件（`openvino_c.dll`、`openvino.dll`、`openvino_intel_cpu_plugin.dll`、`openvino_intel_gpu_plugin.dll`、`openvino_onnx_frontend.dll`、`cache.json`、`tbb12.dll`、`tbbbind_2_5.dll`、`tbbmalloc.dll`）；
 - PDF 与 VLM：`pdfium.dll`、`ggml.dll`、`ggml-base.dll`、`libomp.dll`、`llama.dll`、`mtmd.dll` 及 `llama\` 后端插件目录（CPU + Vulkan）；
-- MSVC 运行库：`MSVCP140.dll`、`VCRUNTIME140.dll`、`VCRUNTIME140_1.dll`。
+- MSVC 运行库：`MSVCP140.dll`、`MSVCP140_1.dll`、`VCRUNTIME140.dll`、`VCRUNTIME140_1.dll`。
 
 `pdfium.dll` 和 `ggml.dll` 是普通导入，缺少会打不开程序；`onnxruntime.dll`、`llama.dll`、`mtmd.dll` 为延迟加载。
 
@@ -49,7 +49,7 @@ Windows 10 1803+ / Windows 11 x64。发布包自带全部运行时 DLL，不需�
 | --- | --- | --- |
 | 未找到模型文件：`<目录>` | `models\` 缺模型或目录缺 `model.onnx` / `inference.yml` | GUI 点「开始识别」会自动下；CLI 先跑 `python tools\fetch_models.py` |
 | 未知模型：`<id>` | 选了不在 `resources/models.json` 里的模型 | 点「恢复推荐方案」或更新 `models.json` |
-| 模型下载失败（HTTP `xxx`） | 断网、代理问题或远端暂不可用 | 检查网络与代理后重试（支持断点续传） |
+| 模型下载失败（HTTP `xxx`） | 断网、代理问题或远端暂不可用 | 检查网络与系统代理设置（程序自动遵循 Windows 代理）后重试，支持断点续传 |
 | 模型 SHA-256 校验失败 / 模型大小校验失败 | 文件下坏了或被劫持 | 删掉残缺文件或对应模型目录重试 |
 | 请先在「云端 Token」中填写访问令牌 | 选了百度云端但没填 Token | 见 [云端识别配置](cloud-ocr.md)，或切回本地 |
 | 云端识别失败：`<errorMsg>` | AI Studio 返回失败（配额、文件过大、模型不匹配） | 按提示处理；单文件上限 50 MB |

@@ -14,11 +14,21 @@ GUI 不需要提前手动下模型。首次点击「开始识别」时，程序�
 rem 本地 OCR 与表格模型（自研算法和 MinerU v4.4.1 共用）
 python tools\fetch_models.py
 
+rem 仅下载默认推荐模型组合
+python tools\fetch_models.py --default-models
+
 rem llama.cpp 运行时与 MinerU2.5-Pro GGUF 权重（Standard / Advanced 需要）
 python tools\fetch_llama.py --backend vulkan --download-model
 ```
 
 CLI 默认也会自动下载缺失模型，离线环境可传 `--no-auto-download` 关闭。
+
+### 一键制作离线版
+
+在联网电脑上打开 **⚙ 设置 → 常规 → 离线部署 → 制作离线版…**，可以把当前程序、运行时 DLL 与所选本地模型打包成拷走即用的绿色离线包：
+
+- 支持按「推荐 OCR」、「含 VLM 完整包」、「当前侧栏配置」预设，或自由勾选任意单个模型（结构、检测、识别、辅助及 VLM）。
+- 自动下载并校验缺失模型，写入关闭自动检查更新、默认本地模型的 `settings.json`，输出为单个 `.zip`（支持 ZIP64）或即拷即用的便携目录，拷到内网/离线电脑解压即可运行。
 
 ### 软件更新
 
@@ -50,7 +60,15 @@ Snap2Excel-PP.exe --models models
    - VLM 推理设备（选 Standard / Advanced 时显示）：主包内置 Vulkan 和 CPU，装了 `Snap2Excel-PP-cuda-vlm.zip` 后 N 卡走 CUDA 12。
    - 文本来源与模型组合：默认离线本地模型，可随时点 **恢复推荐方案** 重置。
 3. 原图有红/蓝章、平铺水印、多余边框或倾斜时，点预览区顶部的 **清理** 处理后再识别。
-4. 右侧查看结果，点 **导出 XLSX**、**写入 WPS** 或 **复制表格 (TSV)**。
+4. 右侧查看并按需微调识别结果（支持类 Excel 直接编辑），点 **导出 XLSX**、**写入 WPS** 或 **复制表格 (TSV)**。
+
+### 识别结果内联编辑（类 Excel）
+
+识别完成后可直接在右侧结果表格里校对和修改，再导出或写入 WPS：
+
+- **编辑与选区**：选中单元格后直接键入或双击进入编辑，支持拖拽框选多格、拖动列边框调宽、粘贴 TSV 数据与序列填充。
+- **结构调整**：右键菜单支持合并/拆分单元格，以及在上方/下方插入行、在左侧/右侧插入列或删除行列。
+- **撤销与重做**：工具栏与右键菜单均提供撤销/重做按钮，支持单元格内撤销与按工作表独立的撤销/重做历史（`Ctrl+Z` / `Ctrl+Y` / `Ctrl+Shift+Z`），也可一键还原为初始识别结果。
 
 ### 图像清理编辑器
 
@@ -111,6 +129,7 @@ Snap2Excel-PP.exe --models models
 | `Esc` | 取消识别 / 关闭下拉框 / 取消选中单元格 |
 | `Ctrl+S` | 导出 XLSX |
 | `Ctrl+C` | 复制选中单元格；未选中时复制整表 (TSV) |
+| `Ctrl+Z` / `Ctrl+Y` | 撤销 / 重做表格内联修改（也支持 `Ctrl+Shift+Z`） |
 | `Ctrl+T` | 聚焦云端 Token 输入框 |
 | `Ctrl+Win+V` | 全局：后台识别剪贴板图片 |
 
@@ -118,7 +137,7 @@ Snap2Excel-PP.exe --models models
 
 ### GUI 脚本化调用
 
-指定 `--export` 后，程序识别完成写出 `.xlsx` 自动退出：
+指定 `--export` 后，程序识别完成写出 `.xlsx` 自动退出，不会覆写原有 `settings.json`：
 
 ```bat
 rem 继承程序目录的 settings.json
