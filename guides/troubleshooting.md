@@ -10,7 +10,7 @@ Windows 10 1803+ / Windows 11 x64。发布包自带全部运行时 DLL，不需�
 
 `pdfium.dll` 和 `ggml.dll` 是普通导入，缺少会打不开程序；`onnxruntime.dll`、`llama.dll`、`mtmd.dll` 为延迟加载。
 
-- **CPU**：本地推理需要支持 **AVX / AVX2**（2011 年后的 Intel / AMD 处理器基本都有）。虚拟机或云桌面需要宿主机开启 AVX 和 XSAVE 透传。仅用腾讯云识图时不依赖本地推理 DLL，但读 PDF 仍需要 `pdfium.dll`。
+- **CPU**：本地推理需要支持 **AVX / AVX2**（2011 年后的 Intel / AMD 处理器基本都有）。虚拟机或云桌面需要宿主机开启 AVX 和 XSAVE 透传。在不支持 AVX 的机器上程序会优雅回退并给出明确提示，不会直接崩溃；仅用腾讯云识图时不依赖本地推理 DLL，但读 PDF 仍需要 `pdfium.dll`。
 - **OCR 设备**：
   - `自动`：有 CUDA 12 EP 和 N 卡时优先 CUDA，否则用 OpenVINO FP32 + ONNX Runtime CPU；
   - `仅 GPU`：主包自带 DirectML（N/A/I 卡均可），N 卡需要 CUDA 12 时额外解压 `Snap2Excel-PP-cuda-ocr.zip` 或直接下完整 CUDA 包；
@@ -49,7 +49,7 @@ Windows 10 1803+ / Windows 11 x64。发布包自带全部运行时 DLL，不需�
 | --- | --- | --- |
 | 未找到模型文件：`<目录>` | `models\` 缺模型或目录缺 `model.onnx` / `inference.yml` | GUI 点「开始识别」会自动下；CLI 先跑 `python tools\fetch_models.py` |
 | 未知模型：`<id>` | 选了不在 `resources/models.json` 里的模型 | 点「恢复推荐方案」或更新 `models.json` |
-| 模型下载失败（HTTP `xxx`） | 断网、代理问题或远端暂不可用 | 检查网络与系统代理设置（程序自动遵循 Windows 代理）后重试，支持断点续传 |
+| 模型下载失败（HTTP `xxx` / 诊断信息） | 断网、代理问题、远端暂不可用或证书/超时错误 | 按界面给出的详细诊断信息检查网络与系统代理设置（程序自动遵循 Windows 代理）后重试，支持断点续传 |
 | 模型 SHA-256 校验失败 / 模型大小校验失败 | 文件下坏了或被劫持 | 删掉残缺文件或对应模型目录重试 |
 | 请先在「云端 Token」中填写访问令牌 | 选了百度云端但没填 Token | 见 [云端识别配置](cloud-ocr.md)，或切回本地 |
 | 云端识别失败：`<errorMsg>` | AI Studio 返回失败（配额、文件过大、模型不匹配） | 按提示处理；单文件上限 50 MB |

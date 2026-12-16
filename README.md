@@ -1,6 +1,6 @@
 # Snap2Excel-PP
 
-Windows x64 离线表格识别工具（C++17 / Win32 / Direct2D），把图片、剪贴板截图或多页 PDF 里的表格转成可编辑的 `.xlsx`，也可以直接写进 WPS 或复制为 TSV / HTML。
+Windows x64 离线表格识别工具（C++17 / Win32 / Direct2D），把图片、剪贴板截图或多页 PDF 里的表格转成可编辑的 `.xlsx`（也支持 `.md` / `.txt` / `.docx`），还可以直接写进 WPS 或复制为 TSV / HTML。
 
 运行时不依赖 Python，不需要装 VC++ 运行库，解压就能用。
 
@@ -20,10 +20,10 @@ Windows x64 离线表格识别工具（C++17 / Win32 / Direct2D），把图片�
   - `mineru`：MinerU v4.4.1 PP-OCR 表格流水线的 C++ 移植（`SLANet_plus` TableMatch + TableRecover）。
   - `mineru-standard` / `mineru-advanced`：内置 `MinerU2.5-Pro-1.2B` VLM（`llama.cpp`），Standard 对电子版 PDF 优先读文本层、扫描件和复杂图片走 VLM，Advanced 全部走 VLM。
   - 可选云端：百度 AI Studio（PP-OCRv6 / PP-OCRv5）和腾讯云表格识别（V3 / V2 / V1），密钥通过 Windows DPAPI 加密存在本地 `settings.json`。
-- **图像清理与预处理**：预览区内置清理编辑器，支持去红/蓝章（保留章下黑字、保护发票红框）、FFT 周期平铺去水印、智能消除、橡皮擦、保护笔、分屏对比、裁剪和旋转；另有 14 项可选预处理开关，默认关闭。
-- **PDF 支持**：内置 PDFium，支持加密 PDF（密码不落盘）、翻页预览、页码范围（如 `1-3,5`）、仅当前页。电子版 PDF 直接读原生文本层（3 页流水表约 0.1 秒）；支持跨页合并，自动去重表头并过滤页码、打印时间等页脚。
+- **图像清理与预处理**：预览区内置清理编辑器，支持去红/蓝章（保留章下黑字、保护发票红框）、FFT 周期平铺去水印、智能消除、橡皮擦、保护笔、分屏对比、裁剪和旋转；支持识别后自定义水印文字过滤，另有 14 项可选预处理开关（默认关闭）。
+- **PDF 与批量队列**：内置 PDFium，支持加密 PDF（密码不落盘）、翻页预览、页码范围（如 `1-3,5`）、仅当前页与高分辨率大幅面 PDF 渲染；电子版 PDF 直接读原生文本层（3 页流水表约 0.1 秒），支持跨页合并与自动去重表头；GUI 支持多文件与文件夹批量识别队列。
 - **结果编辑与离线打包**：右侧识别结果支持类 Excel 内联编辑（双击或直接键入编辑、合并/拆分单元格、插删行列、拖动列宽、按工作表独立撤销/重做与一键还原）；**设置 → 一键制作离线版** 支持自由勾选任意模型，自动下载校验并打包成内网拷走即用的绿色离线包（`.zip` 或文件夹）。
-- **桌面与导出**：全局快捷键 `Ctrl+Win+V` 后台识别剪贴板图片；支持亮暗色跟随系统、多显示器 DPI、任务栏进度、托盘通知；导出 `.xlsx` 自动计算列宽行高（支持 `--styled` 样式），支持后台 COM 写入 WPS、复制 TSV 或带合并信息的 HTML。
+- **桌面与多格式导出**：全局快捷键 `Ctrl+Win+V` 后台识别剪贴板图片，支持默认动作配置（TSV / WPS / 弹窗）与无焦点悬浮状态 HUD；支持亮暗色跟随系统、多显示器 DPI、可配置预览滚轮模式、任务栏进度与托盘通知；支持导出 `.xlsx`（自动计算列宽行高，支持 `--styled` 样式）、Markdown（`.md`）、纯文本（`.txt`）与 Word（`.docx`），以及后台 COM 写入 WPS、复制 TSV 或带合并信息的 HTML。
 
 ## 架构简图
 
@@ -88,7 +88,10 @@ Windows x64 离线表格识别工具（C++17 / Win32 / Direct2D），把图片�
 rem 使用当前 settings.json 配置识别并导出
 Snap2Excel-PP.exe --models models --image table.png --run 1 --export result.xlsx
 
-rem 显式开启样式导出，或指定独立配置文件
+rem 识别完成后直接复制 TSV 到剪贴板并退出
+Snap2Excel-PP.exe --models models --image table.png --run 1 --copy
+
+rem 显式开启样式导出，或指定独立配置文件（按后缀支持 .xlsx / .md / .txt / .docx）
 Snap2Excel-PP.exe --models models --image table.png --run 1 --styled --export result.xlsx
 Snap2Excel-PP.exe --models models --config profile.json --image table.png --run 1 --export result.xlsx
 ```

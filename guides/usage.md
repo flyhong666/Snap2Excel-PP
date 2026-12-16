@@ -53,14 +53,15 @@ Snap2Excel-PP.exe --models models
 
 ### 基本流程
 
-1. 点 **打开文件**、按 `Ctrl+V` 粘贴截图，或直接把图片 / PDF 拖进中间预览区。
+1. 点 **打开文件**、按 `Ctrl+V` 粘贴截图，或直接把单个/多个图片、PDF 或整个文件夹拖进中间预览区（多文件/文件夹自动加入批量识别队列）。
 2. 在左侧选择识别配置：
    - 识别算法：默认 `self`（自研算法），也可切换 `MinerU v4.4.1`、`MinerU2.5-Pro Standard` 或 `MinerU2.5-Pro Advanced`。
    - OCR 推理设备：`自动`（有 CUDA 12 EP 和 N 卡时优先 CUDA，否则走 OpenVINO FP32 + ONNX Runtime CPU）、`仅 GPU`（主包内置 DirectML，装了 `Snap2Excel-PP-cuda-ocr.zip` 后 N 卡走 CUDA 12）、`仅 CPU`（FP32 精度）。
    - VLM 推理设备（选 Standard / Advanced 时显示）：主包内置 Vulkan 和 CPU，装了 `Snap2Excel-PP-cuda-vlm.zip` 后 N 卡走 CUDA 12。
    - 文本来源与模型组合：默认离线本地模型，可随时点 **恢复推荐方案** 重置。
 3. 原图有红/蓝章、平铺水印、多余边框或倾斜时，点预览区顶部的 **清理** 处理后再识别。
-4. 右侧查看并按需微调识别结果（支持类 Excel 直接编辑），点 **导出 XLSX**、**写入 WPS** 或 **复制表格 (TSV)**。
+4. 右侧查看并按需微调识别结果（支持类 Excel 直接编辑与悬浮缩放控制），点 **导出**（支持 `.xlsx` / `.md` / `.txt` / `.docx`）、**写入 WPS** 或 **复制表格 (TSV)**。
+5. 预览区支持悬浮缩放胶囊，可在 **⚙ 设置** 中切换文档模式与画布模式的滚轮缩放/滚动行为；如需过滤识别出的固定水印文字，可在设置中配置自定义水印文字过滤规则。
 
 ### 识别结果内联编辑（类 Excel）
 
@@ -103,8 +104,8 @@ Snap2Excel-PP.exe --models models
 
 ### 后台识别、托盘与单实例
 
-- 全局快捷键 `Ctrl+Win+V` 可在任意程序中直接识别剪贴板最新图片。如果在设置里开了 **后台识别后自动复制 (TSV)**，识别完自动写进剪贴板并弹托盘通知；默认关闭，识别完弹出导出选项窗。窗口最小化到托盘时同样有效。
-- 左侧栏的 **识别后自动复制 TSV** 只管窗口内触发的识别，设置页的 **后台识别后自动复制 (TSV)** 只管全局快捷键和托盘触发的识别，互不影响。
+- 全局快捷键 `Ctrl+Win+V` 可在任意程序中直接识别剪贴板最新图片，识别期间显示轻量级无焦点悬浮状态 HUD。可在设置里配置后台识别完成后的默认动作（弹出导出选项 / 自动复制 TSV / 直接写入 WPS）。窗口最小化到托盘时同样有效。
+- 左侧栏的 **识别后自动复制 TSV** 只管窗口内触发的识别，设置页的后台默认动作只管全局快捷键和托盘触发的识别，互不影响。
 - 托盘气泡只在窗口隐藏到托盘时弹；窗口打开时只在窗口顶部信息条提示。
 - 点右上角关闭（或 `Alt+F4`）会询问最小化到托盘还是退出。单击托盘图标恢复窗口，右键菜单可恢复窗口、识别剪贴板、检查更新或退出。
 - GUI 保持单实例，重复打开会唤起已有窗口；带 `--image` 的脚本化调用不受限制。
@@ -137,11 +138,17 @@ Snap2Excel-PP.exe --models models
 
 ### GUI 脚本化调用
 
-指定 `--export` 后，程序识别完成写出 `.xlsx` 自动退出，不会覆写原有 `settings.json`：
+指定 `--export` 后，程序识别完成按后缀写出 `.xlsx` / `.md` / `.txt` / `.docx` 自动退出；指定 `--copy`（或 `--copy-tsv`）则识别后直接把表格 TSV 写入剪贴板并退出。命令行模式不会覆写原有 `settings.json`：
 
 ```bat
 rem 继承程序目录的 settings.json
 Snap2Excel-PP.exe --models models --image table.png --run 1 --export result.xlsx
+
+rem 识别后直接复制 TSV 到剪贴板并退出
+Snap2Excel-PP.exe --models models --image table.png --run 1 --copy
+
+rem 导出为 Markdown / 纯文本 / Word
+Snap2Excel-PP.exe --models models --image table.png --run 1 --export result.md
 
 rem 显式开启或关闭样式导出
 Snap2Excel-PP.exe --models models --image table.png --run 1 --styled --export result.xlsx
@@ -213,6 +220,7 @@ Snap2Excel-PP-cli.exe a.png b.png --models models
   - `--enhance-deskew`：霍夫直线倾斜校正（0.6°~15°）；
   - `--enhance-invert`：深色截图反色；
   - `--enhance-watermark`：半透明水印去除；
+  - `--watermark-filter <rules>`：识别后自定义水印文字过滤规则；
   - `--enhance-red-stamp`：红/蓝印章透明通道剥离；
   - `--enhance-low-quality`：一键开启以下 4 项扫描画质增强：
     - `--enhance-normalize`：光照不均背景归一化；
