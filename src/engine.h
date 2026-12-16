@@ -18,6 +18,7 @@
 #include "onnxruntime_cxx_api.h"
 #pragma warning(pop)
 
+#include "runtime_check.h"
 #include "win_path.h"
 
 namespace tr {
@@ -890,6 +891,9 @@ class Engine {
   }
 
   bool tryBuildOpenVino(int numThreads, bool useGpu = false, const char* precHint = "f32") {
+    if (!useGpu && !cpuHasAvx()) {
+      return false;
+    }
     auto& ov = detail::OpenVinoApi::instance();
     if (!ov.ready || !ov.core) return false;
     if (useGpu) {

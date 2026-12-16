@@ -1624,6 +1624,24 @@ bool modelDirReady(const std::wstring& modelsDir, const std::string& dir) {
   return true;
 }
 
+std::wstring extractUrlHost(const std::wstring& url) {
+  const size_t scheme = url.find(L"://");
+  const size_t start = (scheme == std::wstring::npos) ? 0 : scheme + 3;
+  const size_t slash = url.find(L'/', start);
+  return slash == std::wstring::npos ? url.substr(start) : url.substr(start, slash - start);
+}
+
+std::wstring formatModelDownloadError(const std::wstring& label, const std::wstring& url,
+                                      const std::wstring& rawErr) {
+  const std::wstring host = extractUrlHost(url);
+  std::wstring msg = L"模型下载失败（" + label + L"）";
+  if (!host.empty()) msg += L"，目标站点：" + host;
+  if (!rawErr.empty()) msg += L"，原因：" + rawErr;
+  msg += L"。提示：主包与 CUDA 扩展包均不含模型权重，首次识别需联网自动下载；若为内网/离线环境，"
+         L"请在联网电脑通过「设置 → 常规 → 制作离线版」打包模型后拷贝到程序 models 目录。";
+  return msg;
+}
+
 bool ensureModels(const ModelCatalog& cat, const std::wstring& modelsDir,
                   const std::vector<std::string>& ids, const FetchProgress& progress,
                   const std::atomic<bool>* cancel, std::wstring& error) {
@@ -1718,7 +1736,7 @@ bool ensureModels(const ModelCatalog& cat, const std::wstring& modelsDir,
               error = L"已取消";
               return false;
             }
-            error = dlError.empty() ? (L"下载失败：" + flabel) : dlError;
+            error = formatModelDownloadError(flabel, widen(f.url), dlError);
             return false;
           }
 
@@ -1975,7 +1993,7 @@ bool ensureVlmModels(const VlmCatalog& vlm, const std::wstring& modelsDir,
             error = L"已取消";
             return false;
           }
-          lastError = dlError.empty() ? (L"下载失败：" + label) : dlError;
+          lastError = formatModelDownloadError(label, candidateUrls.empty() ? L"" : candidateUrls[0], dlError);
           break;
         }
 
