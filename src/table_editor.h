@@ -16,6 +16,7 @@ namespace table_edit {
 struct TableSnapshot {
   std::vector<std::vector<std::string>> grid;
   std::vector<std::vector<CellSpan>> spans;
+  std::vector<std::vector<CellAlign>> aligns;
   std::vector<float> rawColPx;
   std::vector<float> rawRowPx;
   int selRow = -1;
@@ -23,6 +24,110 @@ struct TableSnapshot {
   int selEndRow = -1;
   int selEndCol = -1;
 };
+
+inline CellAlign alignAt(const std::vector<std::vector<CellAlign>>& aligns, int r, int c) {
+  if (r >= 0 && r < (int)aligns.size() && c >= 0 && c < (int)aligns[(size_t)r].size()) {
+    return aligns[(size_t)r][(size_t)c];
+  }
+  return CellAlign::Default;
+}
+
+inline void compactAligns(std::vector<std::vector<CellAlign>>& aligns) {
+  for (const auto& row : aligns) {
+    for (CellAlign a : row) {
+      if (a != CellAlign::Default) return;
+    }
+  }
+  aligns.clear();
+}
+
+inline void ensureAlignsAllocated(const std::vector<std::vector<std::string>>& grid,
+                                  std::vector<std::vector<CellAlign>>& aligns) {
+  const int rows = (int)grid.size();
+  int cols = 0;
+  for (const auto& row : grid) cols = std::max(cols, (int)row.size());
+  aligns.resize((size_t)rows);
+  for (auto& arow : aligns) {
+    if ((int)arow.size() < cols) arow.resize((size_t)cols, CellAlign::Default);
+  }
+}
+
+inline bool setAlignRange(const std::vector<std::vector<std::string>>& grid,
+                          const std::vector<std::vector<CellSpan>>& spans,
+                          std::vector<std::vector<CellAlign>>& aligns,
+                          int r1, int c1, int r2, int c2, CellAlign align) {
+  if (grid.empty()) return false;
+  int rows = (int)grid.size();
+  int cols = 0;
+  for (const auto& row : grid) cols = std::max(cols, (int)row.size());
+  if (cols <= 0) return false;
+  if (r1 > r2) std::swap(r1, r2);
+  if (c1 > c2) std::swap(c1, c2);
+  r1 = std::clamp(r1, 0, rows - 1);
+  r2 = std::clamp(r2, 0, rows - 1);
+  c1 = std::clamp(c1, 0, cols - 1);
+  c2 = std::clamp(c2, 0, cols - 1);
+  ensureAlignsAllocated(grid, aligns);
+  bool changed = false;
+  for (int r = r1; r <= r2; ++r) {
+    for (int c = c1; c <= c2; ++c) {
+      int ar = r, ac = c;
+      if (r < (int)spans.size() && c < (int)spans[(size_t)r].size() &&
+          spans[(size_t)r][(size_t)c].anchorRow >= 0) {
+        ar = spans[(size_t)r][(size_t)c].anchorRow;
+        ac = spans[(size_t)r][(size_t)c].anchorCol;
+      }
+      if (ar >= 0 && ar < rows && ac >= 0 && ac < cols && aligns[(size_t)ar][(size_t)ac] != align) {
+        aligns[(size_t)ar][(size_t)ac] = align;
+        changed = true;
+      }
+    }
+  }
+  compactAligns(aligns);
+  return changed;
+}
+
+inline void syncAlignsInsertRows(std::vector<std::vector<CellAlign>>& aligns, int rows, int cols,
+                                 int atRow, int count) {
+  if (aligns.empty() || count <= 0) return;
+  aligns.resize((size_t)rows);
+  for (auto& row : aligns) row.resize((size_t)cols, CellAlign::Default);
+  atRow = std::clamp(atRow, 0, rows);
+  aligns.insert(aligns.begin() + atRow, (size_t)count,
+                std::vector<CellAlign>((size_t)cols, CellAlign::Default));
+}
+
+inline void syncAlignsDeleteRows(std::vector<std::vector<CellAlign>>& aligns, int r1, int r2) {
+  if (aligns.empty()) return;
+  if (r1 > r2) std::swap(r1, r2);
+  r1 = std::clamp(r1, 0, (int)aligns.size() - 1);
+  r2 = std::clamp(r2, 0, (int)aligns.size() - 1);
+  aligns.erase(aligns.begin() + r1, aligns.begin() + r2 + 1);
+  compactAligns(aligns);
+}
+
+inline void syncAlignsInsertCols(std::vector<std::vector<CellAlign>>& aligns, int rows, int cols,
+                                 int atCol, int count) {
+  if (aligns.empty() || count <= 0) return;
+  aligns.resize((size_t)rows);
+  atCol = std::clamp(atCol, 0, cols);
+  for (auto& row : aligns) {
+    row.resize((size_t)cols, CellAlign::Default);
+    row.insert(row.begin() + atCol, (size_t)count, CellAlign::Default);
+  }
+}
+
+inline void syncAlignsDeleteCols(std::vector<std::vector<CellAlign>>& aligns, int c1, int c2) {
+  if (aligns.empty()) return;
+  if (c1 > c2) std::swap(c1, c2);
+  for (auto& row : aligns) {
+    if (row.empty()) continue;
+    int a = std::clamp(c1, 0, (int)row.size() - 1);
+    int b = std::clamp(c2, 0, (int)row.size() - 1);
+    row.erase(row.begin() + a, row.begin() + b + 1);
+  }
+  compactAligns(aligns);
+}
 
 inline CellSpan spanAt(const std::vector<std::vector<CellSpan>>& spans, int r, int c) {
   if (r >= 0 && r < (int)spans.size() && c >= 0 && c < (int)spans[(size_t)r].size()) {

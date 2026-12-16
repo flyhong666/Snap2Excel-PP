@@ -41,14 +41,15 @@ if exist "third_party\llama\include\llama.h" if exist "third_party\llama\include
 )
 cl /nologo /MP /std:c++17 /EHsc /MT /O2 /W4 /WX /D_CRT_SECURE_NO_WARNINGS /DNOMINMAX /utf-8 %LLAMA_CFLAGS% ^
   /I"src" /I"third_party" ^
+  /I"third_party\minidocx\src" /I"third_party\minidocx\3rdparty\pugixml-1.13" ^
   /I"third_party\onnxruntime\include" ^
   /I"third_party\opencv5_install\include" ^
   /I"third_party\pdfium\include" ^
   /Fo:build\ /Fd:build\vc.pdb ^
-  /c src\main.cpp src\model_fetch.cpp src\mirror_fetch.cpp src\recognizer.cpp src\mineru_table.cpp src\mineru_vlm.cpp src\cloud_ocr.cpp src\tencent_ocr.cpp src\pdf_render.cpp src\pdf_text.cpp
-cl /nologo /std:c++17 /EHsc /MT /O2 /W0 /D_CRT_SECURE_NO_WARNINGS /DNOMINMAX ^
-  /I"src" /I"third_party" ^
-  /Fo:build\clipper.obj /c third_party\clipper.cpp
+  /c src\main.cpp src\model_fetch.cpp src\mirror_fetch.cpp src\recognizer.cpp src\mineru_table.cpp src\mineru_vlm.cpp src\cloud_ocr.cpp src\tencent_ocr.cpp src\pdf_render.cpp src\pdf_text.cpp src\doc_docx.cpp src\doc_converter.cpp
+cl /nologo /std:c++17 /EHsc /MT /O2 /W0 /D_CRT_SECURE_NO_WARNINGS /DNOMINMAX /utf-8 ^
+  /I"src" /I"third_party" /I"third_party\minidocx\src" /I"third_party\minidocx\3rdparty\pugixml-1.13" ^
+  /Fo:build\ /c third_party\clipper.cpp third_party\minidocx\src\minidocx.cpp third_party\minidocx\3rdparty\pugixml-1.13\pugixml.cpp
 cl /nologo /MT /O2 /W0 /D_CRT_SECURE_NO_WARNINGS /DMINIZ_NO_ZLIB_APIS ^
   /I"third_party\miniz" /I"third_party\microtar" ^
   /Fo:build\ /c third_party\miniz\miniz.c third_party\microtar\microtar.c
@@ -59,7 +60,7 @@ rem vcomp140.dll, enterprise policy blocking the unsigned DLL) fails on the firs
 rem recognition with a readable message instead of killing the process in the loader
 rem (0xc0000142) before main() runs. See src/runtime_check.h.
 cl /nologo /MT /Fe:build\Snap2Excel-PP-cli.exe ^
-  build\main.obj build\model_fetch.obj build\mirror_fetch.obj build\recognizer.obj build\mineru_table.obj build\mineru_vlm.obj build\cloud_ocr.obj build\tencent_ocr.obj build\pdf_render.obj build\pdf_text.obj build\clipper.obj ^
+  build\main.obj build\model_fetch.obj build\mirror_fetch.obj build\recognizer.obj build\mineru_table.obj build\mineru_vlm.obj build\cloud_ocr.obj build\tencent_ocr.obj build\pdf_render.obj build\pdf_text.obj build\doc_docx.obj build\doc_converter.obj build\minidocx.obj build\pugixml.obj build\clipper.obj ^
   build\miniz.obj build\microtar.obj ^
   build\app.res ^
   /link /MANIFEST:NO /WX /DELAYLOAD:onnxruntime.dll %LLAMA_LFLAGS% delayimp.lib /LIBPATH:"third_party\onnxruntime\lib" ^

@@ -221,13 +221,25 @@ inline void writeDocxTables(const std::string& path, const std::vector<SheetSpec
         const int cs = std::max(1, sp.colspan);
         const int rs = std::max(1, sp.rowspan);
         const std::string val = (c < rows[r].size()) ? rows[r][c] : "";
+        CellAlign align = CellAlign::Default;
+        if (spec.aligns && r < spec.aligns->size() && c < (*spec.aligns)[r].size()) {
+          align = (*spec.aligns)[r][c];
+        }
         body += "<w:tc><w:tcPr>";
         body += "<w:tcW w:w=\"" + std::to_string(colTwips * cs) + "\" w:type=\"dxa\"/>";
         if (cs > 1) body += "<w:gridSpan w:val=\"" + std::to_string(cs) + "\"/>";
         if (rs > 1) body += "<w:vMerge w:val=\"restart\"/>";
         if (r == 0) body += "<w:shd w:val=\"clear\" w:color=\"auto\" w:fill=\"EDF2F7\"/>";
         body += "<w:vAlign w:val=\"center\"/></w:tcPr>";
-        body += "<w:p><w:pPr><w:spacing w:before=\"0\" w:after=\"0\"/></w:pPr>";
+        body += "<w:p><w:pPr><w:spacing w:before=\"0\" w:after=\"0\"/>";
+        if (align == CellAlign::Center || (align == CellAlign::Default && (cs > 1 || rs > 1))) {
+          body += "<w:jc w:val=\"center\"/>";
+        } else if (align == CellAlign::Right) {
+          body += "<w:jc w:val=\"right\"/>";
+        } else if (align == CellAlign::Left) {
+          body += "<w:jc w:val=\"left\"/>";
+        }
+        body += "</w:pPr>";
         if (!val.empty()) {
           body += "<w:r><w:rPr>";
           if (r == 0) body += "<w:b/>";
@@ -294,7 +306,8 @@ inline void writeTablesByExtension(const std::string& path,
     case ExportFormat::Xlsx:
     default:
       if (sheets.size() == 1 && sheets[0].rows) {
-        writeXlsx(path, *sheets[0].rows, sheets[0].name, sheets[0].spans, sheets[0].layout, opt);
+        writeXlsx(path, *sheets[0].rows, sheets[0].name, sheets[0].spans, sheets[0].layout, opt,
+                  sheets[0].aligns);
       } else {
         writeXlsxMultiSheet(path, sheets, opt);
       }

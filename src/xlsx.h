@@ -27,6 +27,14 @@ struct CellSpan {
   int anchorCol = -1;
 };
 
+// Optional per-cell horizontal alignment override for table editing & export.
+// Default (0) preserves existing behavior (Golden Test bit-compatible).
+enum class CellAlign : uint8_t {
+  Default = 0,
+  Left = 1,
+  Center = 2,
+  Right = 3,
+};
 namespace xlsx_detail {
 
 inline uint32_t crc32(const void* data, size_t len) {
@@ -384,13 +392,13 @@ struct XlsxOptions {
   bool smartTypes = false;   // write numbers/percentages/amounts as native numeric cells
   bool visualStyle = false;  // thin borders, shaded bold header row, alignment & wrapping
 };
-
 // One worksheet for the multi-sheet writer. Pointers must outlive the call.
 struct SheetSpec {
   std::string name;
   const std::vector<std::vector<std::string>>* rows = nullptr;
   const std::vector<std::vector<CellSpan>>* spans = nullptr;
   const SheetLayout* layout = nullptr;
+  const std::vector<std::vector<CellAlign>>* aligns = nullptr;
 };
 
 namespace xlsx_detail {
@@ -491,7 +499,7 @@ inline std::string buildStylesXml() {
          "<bottom style=\"thin\"><color rgb=\"FF000000\"/></bottom>"
          "<diagonal/></border>"
          "</borders>"
-         "<cellXfs count=\"10\">"
+         "<cellXfs count=\"21\">"
          "<xf numFmtId=\"0\" fontId=\"0\" fillId=\"0\" borderId=\"0\" xfId=\"0\"/>"
          "<xf numFmtId=\"0\" fontId=\"0\" fillId=\"0\" borderId=\"0\" xfId=\"0\" applyAlignment=\"1\">"
          "<alignment wrapText=\"1\" vertical=\"center\"/></xf>"
@@ -511,6 +519,32 @@ inline std::string buildStylesXml() {
          "<alignment horizontal=\"center\" vertical=\"center\"/></xf>"
          "<xf numFmtId=\"4\" fontId=\"1\" fillId=\"2\" borderId=\"1\" xfId=\"0\" applyNumberFormat=\"1\" applyFont=\"1\" applyFill=\"1\" applyBorder=\"1\" applyAlignment=\"1\">"
          "<alignment horizontal=\"center\" vertical=\"center\"/></xf>"
+         // 10..12: explicit text alignment (left / center / right) for data cells
+         "<xf numFmtId=\"0\" fontId=\"0\" fillId=\"0\" borderId=\"1\" xfId=\"0\" applyBorder=\"1\" applyAlignment=\"1\">"
+         "<alignment horizontal=\"left\" vertical=\"center\" wrapText=\"1\"/></xf>"
+         "<xf numFmtId=\"0\" fontId=\"0\" fillId=\"0\" borderId=\"1\" xfId=\"0\" applyBorder=\"1\" applyAlignment=\"1\">"
+         "<alignment horizontal=\"center\" vertical=\"center\" wrapText=\"1\"/></xf>"
+         "<xf numFmtId=\"0\" fontId=\"0\" fillId=\"0\" borderId=\"1\" xfId=\"0\" applyBorder=\"1\" applyAlignment=\"1\">"
+         "<alignment horizontal=\"right\" vertical=\"center\" wrapText=\"1\"/></xf>"
+         // 13..14: explicit text alignment (left / right) for styled header cells (center is 3)
+         "<xf numFmtId=\"0\" fontId=\"1\" fillId=\"2\" borderId=\"1\" xfId=\"0\" applyFont=\"1\" applyFill=\"1\" applyBorder=\"1\" applyAlignment=\"1\">"
+         "<alignment horizontal=\"left\" vertical=\"center\" wrapText=\"1\"/></xf>"
+         "<xf numFmtId=\"0\" fontId=\"1\" fillId=\"2\" borderId=\"1\" xfId=\"0\" applyFont=\"1\" applyFill=\"1\" applyBorder=\"1\" applyAlignment=\"1\">"
+         "<alignment horizontal=\"right\" vertical=\"center\" wrapText=\"1\"/></xf>"
+         // 15..17: numeric data cells centered (general / percent / comma)
+         "<xf numFmtId=\"0\" fontId=\"0\" fillId=\"0\" borderId=\"1\" xfId=\"0\" applyBorder=\"1\" applyAlignment=\"1\">"
+         "<alignment horizontal=\"center\" vertical=\"center\"/></xf>"
+         "<xf numFmtId=\"10\" fontId=\"0\" fillId=\"0\" borderId=\"1\" xfId=\"0\" applyNumberFormat=\"1\" applyBorder=\"1\" applyAlignment=\"1\">"
+         "<alignment horizontal=\"center\" vertical=\"center\"/></xf>"
+         "<xf numFmtId=\"4\" fontId=\"0\" fillId=\"0\" borderId=\"1\" xfId=\"0\" applyNumberFormat=\"1\" applyBorder=\"1\" applyAlignment=\"1\">"
+         "<alignment horizontal=\"center\" vertical=\"center\"/></xf>"
+         // 18..20: numeric data cells left-aligned (general / percent / comma)
+         "<xf numFmtId=\"0\" fontId=\"0\" fillId=\"0\" borderId=\"1\" xfId=\"0\" applyBorder=\"1\" applyAlignment=\"1\">"
+         "<alignment horizontal=\"left\" vertical=\"center\"/></xf>"
+         "<xf numFmtId=\"10\" fontId=\"0\" fillId=\"0\" borderId=\"1\" xfId=\"0\" applyNumberFormat=\"1\" applyBorder=\"1\" applyAlignment=\"1\">"
+         "<alignment horizontal=\"left\" vertical=\"center\"/></xf>"
+         "<xf numFmtId=\"4\" fontId=\"0\" fillId=\"0\" borderId=\"1\" xfId=\"0\" applyNumberFormat=\"1\" applyBorder=\"1\" applyAlignment=\"1\">"
+         "<alignment horizontal=\"left\" vertical=\"center\"/></xf>"
          "</cellXfs>"
          "</styleSheet>";
 }
@@ -519,9 +553,10 @@ inline std::string buildStylesXml() {
 inline std::string buildWorksheetXml(const std::vector<std::vector<std::string>>& rows,
                                      const std::vector<std::vector<CellSpan>>* spans,
                                      const SheetLayout* layout,
-                                     const XlsxOptions& opt = XlsxOptions{}) {
+                                     const XlsxOptions& opt = XlsxOptions{},
+                                     const std::vector<std::vector<CellAlign>>* aligns = nullptr) {
   int maxCols = 0;
-  for (const auto& r : rows) maxCols = std::max(maxCols, (int)r.size());
+  for (const auto& row : rows) maxCols = std::max(maxCols, (int)row.size());
 
   auto spanAt = [&](size_t r, size_t c) -> CellSpan {
     if (!spans || r >= spans->size() || c >= (*spans)[r].size()) return {};
@@ -558,7 +593,19 @@ inline std::string buildWorksheetXml(const std::vector<std::vector<std::string>>
     }
     sheet += ">";
     for (size_t c = 0; c < (size_t)maxCols; ++c) {
-      const int baseSt = (opt.visualStyle && r == 0) ? 3 : 2;
+      CellAlign align = CellAlign::Default;
+      if (aligns && r < aligns->size() && c < (*aligns)[r].size()) {
+        align = (*aligns)[r][c];
+      }
+      const bool isHeader = (opt.visualStyle && r == 0);
+      int baseSt = opt.visualStyle ? (isHeader ? 3 : 2) : 1;
+      if (align != CellAlign::Default) {
+        if (isHeader) {
+          baseSt = (align == CellAlign::Left) ? 13 : (align == CellAlign::Right ? 14 : 3);
+        } else {
+          baseSt = (align == CellAlign::Left) ? 10 : (align == CellAlign::Center ? 11 : 12);
+        }
+      }
       const std::string ref = colName((int)c) + std::to_string(r + 1);
       if (isCovered(r, c) || c >= rows[r].size() || rows[r][c].empty()) {
         sheet += "<c r=\"" + ref + "\" s=\"" + std::to_string(baseSt) + "\"/>";
@@ -567,7 +614,9 @@ inline std::string buildWorksheetXml(const std::vector<std::vector<std::string>>
       if (opt.smartTypes) {
         const ParsedNumber pn = tryParseExcelNumber(rows[r][c]);
         if (pn.ok) {
-          const int baseNumSt = (opt.visualStyle && r == 0) ? 7 : 4;
+          int baseNumSt = isHeader ? 7 : 4;
+          if (!isHeader && align == CellAlign::Center) baseNumSt = 15;
+          else if (!isHeader && align == CellAlign::Left) baseNumSt = 18;
           const int st = baseNumSt + (pn.isPercent ? 1 : (pn.hasCommaOrCurrency ? 2 : 0));
           char numBuf[64];
           std::snprintf(numBuf, sizeof(numBuf), "%.15g", pn.value);
@@ -606,9 +655,8 @@ inline std::string buildWorksheetXml(const std::vector<std::vector<std::string>>
   sheet += "</worksheet>";
   return sheet;
 }
-
-// Writes a complete ZIP package from the given entries.
-inline void writeZipFile(const std::string& path, std::vector<ZipEntry>& entries) {
+// Serializes a complete ZIP package into a byte string (store method, zero dependencies).
+inline std::string buildZipBytes(std::vector<ZipEntry>& entries) {
   std::string out;
   for (auto& e : entries) {
     e.crc = crc32(e.data.data(), e.data.size());
@@ -657,24 +705,30 @@ inline void writeZipFile(const std::string& path, std::vector<ZipEntry>& entries
   put32(out, centralSize);
   put32(out, centralStart);
   put16(out, 0);
+  return out;
+}
 
+// Writes a complete ZIP package from the given entries.
+inline void writeZipFile(const std::string& path, std::vector<ZipEntry>& entries) {
+  std::string out = buildZipBytes(entries);
   std::wstring why;
   if (!writeFileBytes(path, out.data(), out.size(), &why))
-    throw std::runtime_error("无法写入 xlsx：" + path + "（" +
+    throw std::runtime_error("无法写入文件：" + path + "（" +
                              narrowUtf8(why.empty() ? L"未知原因" : why) + "）");
 }
 
 }  // namespace xlsx_detail
 
-// rows[r][c] is the cell text. Missing/short rows are treated as empty. `spans`, when
-// given, is the same shape as `rows` and marks merged ranges (covered cells are skipped).
-inline void writeXlsx(const std::string& path, const std::vector<std::vector<std::string>>& rows,
-                      const std::string& sheetName = "Sheet1",
-                      const std::vector<std::vector<CellSpan>>* spans = nullptr,
-                      const SheetLayout* layout = nullptr,
-                      const XlsxOptions& opt = XlsxOptions{}) {
+// Builds a single-sheet XLSX workbook in memory (used both by writeXlsx and by DOCX
+// editable chart embedding).
+inline std::string buildXlsxBytes(const std::vector<std::vector<std::string>>& rows,
+                                  const std::string& sheetName = "Sheet1",
+                                  const std::vector<std::vector<CellSpan>>* spans = nullptr,
+                                  const SheetLayout* layout = nullptr,
+                                  const XlsxOptions& opt = XlsxOptions{},
+                                  const std::vector<std::vector<CellAlign>>* aligns = nullptr) {
   using namespace xlsx_detail;
-  std::string sheet = buildWorksheetXml(rows, spans, layout, opt);
+  std::string sheet = buildWorksheetXml(rows, spans, layout, opt, aligns);
 
   std::string contentTypes =
       "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n"
@@ -716,12 +770,25 @@ inline void writeXlsx(const std::string& path, const std::vector<std::vector<std
       {"xl/worksheets/sheet1.xml", sheet},
   };
 
-  xlsx_detail::writeZipFile(path, entries);
+  return xlsx_detail::buildZipBytes(entries);
 }
 
-// Writes one workbook with one worksheet per spec.
-inline void writeXlsxMultiSheet(const std::string& path,
-                                const std::vector<SheetSpec>& sheets,
+// rows[r][c] is the cell text. Missing/short rows are treated as empty. `spans`, when
+// given, is the same shape as `rows` and marks merged ranges (covered cells are skipped).
+inline void writeXlsx(const std::string& path, const std::vector<std::vector<std::string>>& rows,
+                      const std::string& sheetName = "Sheet1",
+                      const std::vector<std::vector<CellSpan>>* spans = nullptr,
+                      const SheetLayout* layout = nullptr,
+                      const XlsxOptions& opt = XlsxOptions{},
+                      const std::vector<std::vector<CellAlign>>* aligns = nullptr) {
+  std::string bytes = buildXlsxBytes(rows, sheetName, spans, layout, opt, aligns);
+  std::wstring why;
+  if (!writeFileBytes(path, bytes.data(), bytes.size(), &why))
+    throw std::runtime_error("无法写入 xlsx：" + path + "（" +
+                             narrowUtf8(why.empty() ? L"未知原因" : why) + "）");
+}
+
+inline void writeXlsxMultiSheet(const std::string& path, const std::vector<SheetSpec>& sheets,
                                 const XlsxOptions& opt = XlsxOptions{}) {
   using namespace xlsx_detail;
   if (sheets.empty()) throw std::runtime_error("没有可写入的工作表");
@@ -790,7 +857,8 @@ inline void writeXlsxMultiSheet(const std::string& path,
                     target + "\"/>";
     contentTypes += "<Override PartName=\"/xl/" + target +
                     "\" ContentType=\"application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml\"/>";
-    sheetEntries.push_back({"xl/" + target, buildWorksheetXml(*spec.rows, spec.spans, spec.layout, opt)});
+    sheetEntries.push_back(
+        {"xl/" + target, buildWorksheetXml(*spec.rows, spec.spans, spec.layout, opt, spec.aligns)});
   }
 
   workbook += "</sheets></workbook>";

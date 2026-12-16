@@ -430,6 +430,8 @@ struct TableResult {
   std::vector<std::vector<std::string>> grid;  // UTF-8 cell text
   // Same shape as `grid`: merged ranges from the structure model. Empty when no spans.
   std::vector<std::vector<CellSpan>> spans;
+  // Optional per-cell horizontal alignment overrides edited by the user in GUI.
+  std::vector<std::vector<CellAlign>> aligns;
   // Column widths / row heights in pixels, measured from the structure model's cell
   // boxes so the sheet keeps the proportions of the source image.
   std::vector<double> colPx;

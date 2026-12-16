@@ -34,6 +34,12 @@ rem sources (clipper, miniz, microtar) are built at /W0; /W4 /WX applies to our 
 if not exist build\clipper.obj cl /nologo /std:c++17 /EHsc /MT /O2 /W0 /D_CRT_SECURE_NO_WARNINGS /DNOMINMAX ^
   /I"src" /I"third_party" ^
   /Fo:build\clipper.obj /c third_party\clipper.cpp
+if not exist build\pugixml.obj cl /nologo /std:c++17 /EHsc /MT /O2 /W0 /D_CRT_SECURE_NO_WARNINGS /DNOMINMAX ^
+  /I"third_party\minidocx\3rdparty\pugixml-1.13" ^
+  /Fo:build\pugixml.obj /c third_party\minidocx\3rdparty\pugixml-1.13\pugixml.cpp
+cl /nologo /std:c++17 /EHsc /MT /O2 /W0 /D_CRT_SECURE_NO_WARNINGS /DNOMINMAX /utf-8 ^
+  /I"src" /I"third_party\minidocx\src" /I"third_party\minidocx\3rdparty\pugixml-1.13" ^
+  /Fo:build\minidocx.obj /c third_party\minidocx\src\minidocx.cpp
 rem Archive extraction (model tars + release zips) is done in-process with miniz/microtar,
 rem so the GUI never needs the system tar.exe.
 rem MINIZ_NO_ZLIB_APIS keeps miniz from exporting zlib-compatible names (crc32, inflate, ...)
@@ -53,17 +59,18 @@ if exist "third_party\llama\include\llama.h" if exist "third_party\llama\include
 )
 cl /nologo /MP /std:c++17 /EHsc /MT /O2 /W4 /WX /D_CRT_SECURE_NO_WARNINGS /DNOMINMAX /utf-8 /DUNICODE /D_UNICODE %LLAMA_CFLAGS% ^
   /I"src" /I"third_party" ^
+  /I"third_party\minidocx\src" /I"third_party\minidocx\3rdparty\pugixml-1.13" ^
   /I"third_party\onnxruntime\include" ^
   /I"third_party\opencv5_install\include" ^
   /I"third_party\pdfium\include" ^
   /Fo:build\ /Fd:build\vc_gui.pdb ^
-  /c src\gui.cpp src\model_fetch.cpp src\mirror_fetch.cpp src\offline_bundle.cpp src\recognizer.cpp src\mineru_table.cpp src\mineru_vlm.cpp src\cloud_ocr.cpp src\tencent_ocr.cpp src\pdf_render.cpp src\pdf_text.cpp
+  /c src\gui.cpp src\model_fetch.cpp src\mirror_fetch.cpp src\offline_bundle.cpp src\recognizer.cpp src\mineru_table.cpp src\mineru_vlm.cpp src\cloud_ocr.cpp src\tencent_ocr.cpp src\pdf_render.cpp src\pdf_text.cpp src\doc_docx.cpp src\doc_converter.cpp
 rem paddle_inference.dll is delay-loaded so a broken local runtime (no AVX, missing
 rem vcomp140.dll, enterprise policy blocking the unsigned DLL) fails on the first local
 rem recognition with a readable message instead of killing the process in the loader
 rem (0xc0000142) before wWinMain runs. See src/runtime_check.h.
 cl /nologo /MT /Fe:build\Snap2Excel-PP.exe ^
-  build\gui.obj build\model_fetch.obj build\mirror_fetch.obj build\offline_bundle.obj build\recognizer.obj build\mineru_table.obj build\mineru_vlm.obj build\cloud_ocr.obj build\tencent_ocr.obj build\pdf_render.obj build\pdf_text.obj build\clipper.obj ^
+  build\gui.obj build\model_fetch.obj build\mirror_fetch.obj build\offline_bundle.obj build\recognizer.obj build\mineru_table.obj build\mineru_vlm.obj build\cloud_ocr.obj build\tencent_ocr.obj build\pdf_render.obj build\pdf_text.obj build\doc_docx.obj build\doc_converter.obj build\minidocx.obj build\pugixml.obj build\clipper.obj ^
   build\miniz.obj build\microtar.obj ^
   build\app.res ^
   /link /SUBSYSTEM:WINDOWS /MANIFEST:NO /WX /DELAYLOAD:onnxruntime.dll %LLAMA_LFLAGS% delayimp.lib /LIBPATH:"third_party\onnxruntime\lib" ^

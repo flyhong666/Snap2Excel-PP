@@ -28,6 +28,7 @@
 #include <string>
 #include <vector>
 
+#include "doc_converter.h"
 #include "logger.h"
 #include "mineru_vlm.h"
 #include "model_fetch.h"
@@ -63,6 +64,8 @@ struct Args {
   std::string logLevel;         // trace | debug | info | warn | error | off
   std::string logFile;          // explicit log file path
   bool verbose = false;         // mirror logs to stderr
+  bool docMode = false;         // complex PDF/image -> rich Word (.docx)
+  bool editableCharts = true;   // attempt chart data -> native editable Word chart in --doc mode
 };
 
 Args parseArgs(int argc, char** argv) {
@@ -127,6 +130,8 @@ Args parseArgs(int argc, char** argv) {
     else if (s == "--log-level" && i + 1 < argc) a.logLevel = argv[++i];
     else if (s == "--log-file" && i + 1 < argc) a.logFile = tr::fromActiveCodePage(argv[++i]);
     else if (s == "--verbose" || s == "-v") a.verbose = true;
+    else if (s == "--doc" || s == "--to-docx") a.docMode = true;
+    else if (s == "--no-editable-charts") a.editableCharts = false;
     else if (!s.empty() && s[0] != '-') a.images.push_back(tr::fromActiveCodePage(argv[i]));
   }
   return a;
@@ -234,10 +239,18 @@ int main(int argc, char** argv) {
       args.autoDownload) {
     args.models = tr::narrowUtf8(tr::exeDir() + L"\\models");
   }
-  if (args.images.empty() || (args.models.empty() && args.tencent.empty() && !hasExplicitVlm)) {
+  if (args.docMode && args.models.empty()) {
+    const std::wstring defaultModels = tr::exeDir() + L"\\models";
+    const DWORD attr = GetFileAttributesW(defaultModels.c_str());
+    if (attr != INVALID_FILE_ATTRIBUTES && (attr & FILE_ATTRIBUTE_DIRECTORY) != 0) {
+      args.models = tr::narrowUtf8(defaultModels);
+    }
+  }
+  if (args.images.empty() ||
+      (!args.docMode && args.models.empty() && args.tencent.empty() && !hasExplicitVlm)) {
     std::fprintf(stderr,
                  "usage: Snap2Excel-PP-cli <image-or-pdf>... --models <dir> "
-                 "[--out out.xlsx | --out-dir <dir>] [--list <file>] "
+                 "[--out out.xlsx | --out-dir <dir>] [--list <file>] [--doc [--no-editable-charts]] "
                  "[--cloud PP-OCRv6|PP-OCRv5] [--tencent v1|v2|v3] "
                  "[--algorithm self|mineru|standard|advanced] [--styled] "
                  "[--ocr-device auto|gpu|cpu] [--ocr-gpu-id <n>] "
@@ -457,6 +470,58 @@ int main(int argc, char** argv) {
       }
       return true;
     };
+  }
+
+  // Complex document (PDF / image) -> rich Word (.docx) mode.
+  if (args.docMode) {
+    int rc = 0;
+    size_t ok = 0, failed = 0;
+    std::set<std::string> usedOut;
+    const auto batchStart = std::chrono::steady_clock::now();
+    tr::DocConvertOptions docOpt;
+    docOpt.pdf = dirs.pdf;
+    docOpt.tryEditableCharts = args.editableCharts;
+    if (dirs.pdf.dpi >= 72 && dirs.pdf.dpi <= 400) docOpt.renderDpi = dirs.pdf.dpi;
+    for (size_t i = 0; i < args.images.size(); ++i) {
+      const std::string& input = args.images[i];
+      std::string outPath;
+      if (multi) {
+        const std::string dir = args.outDir.empty() ? pathDir(input) : args.outDir;
+        const std::string stem = pathStem(input);
+        outPath = joinPath(dir, stem + ".docx");
+        for (int k = 2; usedOut.count(outPath); ++k)
+          outPath = joinPath(dir, stem + "-" + std::to_string(k) + ".docx");
+        usedOut.insert(outPath);
+        std::printf("[%zu/%zu] %s -> %s\n", i + 1, args.images.size(), input.c_str(),
+                    outPath.c_str());
+      } else if (!args.out.empty()) {
+        outPath = args.out;
+      } else if (!args.outDir.empty()) {
+        outPath = joinPath(args.outDir, pathStem(input) + ".docx");
+      } else {
+        outPath = pathStem(input) + ".docx";
+      }
+      const auto t0 = std::chrono::steady_clock::now();
+      try {
+        const tr::DocWriteStats st = tr::convertDocumentToDocx(input, outPath, dirs, docOpt);
+        const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                            std::chrono::steady_clock::now() - t0)
+                            .count();
+        std::printf("docx ok (%lld ms) paragraphs=%d tables=%d charts=%d images=%d -> %s\n",
+                    (long long)ms, st.paragraphs, st.tables, st.editableCharts, st.images, outPath.c_str());
+        ++ok;
+      } catch (const std::exception& e) {
+        std::fprintf(stderr, "转 Word 失败（%s）：%s\n", input.c_str(), e.what());
+        rc = 1;
+        ++failed;
+      }
+    }
+    if (multi) {
+      const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                          std::chrono::steady_clock::now() - batchStart).count();
+      std::printf("完成：成功 %zu，失败 %zu，共 %lld ms\n", ok, failed, (long long)ms);
+    }
+    return rc;
   }
 
   // Batch mode keeps every stage's predictor loaded so the model-load time is paid once

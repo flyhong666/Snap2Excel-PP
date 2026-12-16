@@ -68,6 +68,7 @@
 #include "table_editor.h"
 #include "win_path.h"
 #include "export_formats.h"
+#include "doc_converter.h"
 #include "xlsx.h"
 
 #include "../resources/app_version.h"
@@ -103,6 +104,7 @@ constexpr UINT WM_APP_WPS_DONE = WM_APP + 11;
 constexpr UINT WM_APP_CLEANUP_DONE = WM_APP + 12;
 constexpr UINT WM_APP_OFFLINE_PROGRESS = WM_APP + 13;
 constexpr UINT WM_APP_OFFLINE_DONE = WM_APP + 14;
+constexpr UINT WM_APP_DOCX_DONE = WM_APP + 15;
 
 // Global hotkey (Ctrl+Win+V), tray icon and its context menu. The hotkey id is
 // thread-local to this process; menu ids live well above the control ids (101-122).
@@ -139,6 +141,9 @@ constexpr int kCellMenuDeleteCols = 9117;
 constexpr int kCellMenuUndo = 9118;
 constexpr int kCellMenuRedo = 9119;
 constexpr int kCellMenuResetTable = 9120;
+constexpr int kCellMenuAlignCenter = 9121;
+constexpr int kCellMenuAlignLeft = 9122;
+constexpr int kCellMenuAlignRight = 9123;
 
 #ifndef MAPVK_VSC_TO_VK_EX
 #define MAPVK_VSC_TO_VK_EX 3
@@ -431,6 +436,7 @@ constexpr int kCtrlToggleAutoRec = 161;        // quick toggle: auto-recognize o
 constexpr int kCtrlAdvancedToggle = 162;       // collapsible accordion button for expert model controls
 constexpr int kCtrlResultRunNow = 163;         // centered CTA button in result card when ready to run
 constexpr int kCtrlEditToggle = 164;           // toggle interactive image cleanup toolbar
+constexpr int kCtrlConvertDocx = 299;          // convert PDF / complex document to Word (.docx)
 constexpr int kCtrlEditModeSmart = 165;        // smart erase brush mode (default)
 constexpr int kCtrlEditModeErase = 166;        // hard paper-fill eraser mode
 constexpr int kCtrlEditModeCrop = 167;         // crop & rotate mode
@@ -1120,6 +1126,7 @@ struct AppState {
   IDWriteTextFormat* fmtCellWrapCenter = nullptr;
   IDWriteTextFormat* fmtCellZoom = nullptr;
   IDWriteTextFormat* fmtCellZoomCenter = nullptr;
+  IDWriteTextFormat* fmtCellZoomRight = nullptr;
   float cachedTableFontZoom = 0.0f;
   IDWriteTextFormat* fmtCaption = nullptr;
   IDWriteTextFormat* fmtCaptionWrapCenter = nullptr;
@@ -1429,6 +1436,7 @@ struct AppState {
   int activeTable = 0;
   std::vector<std::vector<std::string>> grid;
   std::vector<std::vector<tr::CellSpan>> spans;  // merged ranges; empty when none
+  std::vector<std::vector<tr::CellAlign>> aligns;  // per-cell horizontal alignment overrides
   tr::SheetLayout sheetLayout;                   // column/row sizes matching the image
   std::vector<float> rawColPx;                   // exact column widths from structure model
   std::vector<float> rawRowPx;                   // exact row heights from structure model
@@ -1510,6 +1518,8 @@ struct AppState {
   // automation call for seconds, which would freeze the window.
   std::thread wpsWriter;
   bool wpsWriting = false;
+  std::thread docxWorker;
+  bool docxConverting = false;
   bool wpsReturnToTray = false;
   std::wstring modelsDir;
   std::wstring autoExportPath;
@@ -1598,6 +1608,7 @@ struct AppState {
       worker.join();
     }
     if (wpsWriter.joinable()) wpsWriter.join();
+    if (docxWorker.joinable()) docxWorker.join();
     updateCancel = true;
     if (updater.joinable()) updater.join();
     offlineCancel = true;
@@ -1622,6 +1633,7 @@ struct AppState {
     release(fmtCellWrapCenter);
     release(fmtCellZoom);
     release(fmtCellZoomCenter);
+    release(fmtCellZoomRight);
     release(fmtCaption);
     release(fmtCaptionWrapCenter);
     release(fmtMicro);
@@ -2058,12 +2070,13 @@ void createTextFormats() {
 void ensureTableZoomFormats(float zoom) {
   if (!g->dwrite) return;
   const float clamped = std::clamp(zoom, kTableZoomMin, kTableZoomMax);
-  if (g->fmtCellZoom && g->fmtCellZoomCenter &&
+  if (g->fmtCellZoom && g->fmtCellZoomCenter && g->fmtCellZoomRight &&
       std::fabs(clamped - g->cachedTableFontZoom) < 0.005f) {
     return;
   }
   release(g->fmtCellZoom);
   release(g->fmtCellZoomCenter);
+  release(g->fmtCellZoomRight);
   const float fontSize = std::max(4.0f, 12.5f * clamped);
   auto makeCellFmt = [&](DWRITE_TEXT_ALIGNMENT align, IDWriteTextFormat** out) {
     g->dwrite->CreateTextFormat(L"Microsoft YaHei UI", nullptr, DWRITE_FONT_WEIGHT_NORMAL,
@@ -2077,6 +2090,7 @@ void ensureTableZoomFormats(float zoom) {
   };
   makeCellFmt(DWRITE_TEXT_ALIGNMENT_LEADING, &g->fmtCellZoom);
   makeCellFmt(DWRITE_TEXT_ALIGNMENT_CENTER, &g->fmtCellZoomCenter);
+  makeCellFmt(DWRITE_TEXT_ALIGNMENT_TRAILING, &g->fmtCellZoomRight);
   g->cachedTableFontZoom = clamped;
 }
 
@@ -3210,6 +3224,9 @@ void initControls() {
 
   // Interactive image cleanup & live preview controls
   addBtn(kCtrlEditToggle, L"清理", BtnVariant::Subtle, IconKind::Sparkles);
+  addBtn(kCtrlConvertDocx, L"转 Word", BtnVariant::Subtle, IconKind::Export);
+  setTip(kCtrlConvertDocx,
+         L"将当前 PDF / 复杂文档转为 Word (.docx)，保留文字、表格、插图并尝试还原可编辑图表");
   setTip(kCtrlEditToggle,
          L"打开图像清理：智能涂抹去水印/红章、强力橡皮擦、裁剪旋转并实时对比预览");
   addChip(kCtrlEditModeSmart, L"智能消除",
@@ -3419,6 +3436,8 @@ void syncControlStates() {
   const bool inPickWm = showEditBar && g->editTool == AppState::EditTool::PickWatermark;
   const bool inCrop = showEditBar && g->editTool == AppState::EditTool::Crop;
   setState(kCtrlEditToggle, !g->busy && hasImg, hasImg);
+  setState(kCtrlConvertDocx, !g->busy && !g->docxConverting && hasImg && !g->editBarOpen,
+           hasImg && !g->editBarOpen);
   if (Ctrl* et = findCtrl(kCtrlEditToggle)) {
     et->checked = !g->editBarOpen && hasEdits;
     et->variant = g->editBarOpen ? BtnVariant::Accent : BtnVariant::Subtle;
@@ -4097,6 +4116,12 @@ void layoutUI() {
         const float editW = (previewW >= 290.0f) ? 62.0f : 30.0f;
         c->label = (previewW >= 290.0f) ? L"清理" : L"";
         c->rect = D2D1::RectF(hx - editW, hy1, hx, hy2);
+        hx -= (editW + 6.0f);
+      }
+      if (Ctrl* c = findCtrl(kCtrlConvertDocx)) {
+        const float wordW = (previewW >= 360.0f) ? 76.0f : 30.0f;
+        c->label = (previewW >= 360.0f) ? L"转 Word" : L"";
+        c->rect = D2D1::RectF(hx - wordW, hy1, hx, hy2);
       }
     }
 
@@ -6308,6 +6333,7 @@ void clearTableResult() {
   g->activeTable = 0;
   g->grid.clear();
   g->spans.clear();
+  g->aligns.clear();
   g->sheetLayout = tr::SheetLayout{};
   g->rawColPx.clear();
   g->rawRowPx.clear();
@@ -6438,6 +6464,7 @@ void activateTable(int idx) {
   const tr::TableResult& t = g->tables[(size_t)idx];
   g->grid = t.grid;
   g->spans = t.spans;
+  g->aligns = t.aligns;
   g->rawColPx.clear();
   g->rawColPx.reserve(t.colPx.size());
   for (double v : t.colPx) g->rawColPx.push_back((float)v);
@@ -6676,7 +6703,7 @@ bool writeAllTablesXlsx(const std::wstring& path, bool useDefaultOptions = false
             ? g->tables[i].sheetName
             : (g->tables.size() == 1 ? std::string("Sheet1") : "Sheet" + std::to_string(i + 1));
     sheets.push_back(
-        {name, &g->tables[i].grid, &g->tables[i].spans, &layouts[i]});
+        {name, &g->tables[i].grid, &g->tables[i].spans, &layouts[i], &g->tables[i].aligns});
   }
   tr::writeTablesByExtension(wideToUtf8(path), sheets, opt);
   return true;
@@ -6735,6 +6762,100 @@ bool exportXlsxDialog() {
   }
   release(dlg);
   return exported;
+}
+
+struct DocxConvertAsyncResult {
+  bool ok = false;
+  std::wstring outPath;
+  tr::DocWriteStats stats;
+  std::wstring error;
+};
+
+void startConvertToDocxDialog() {
+  if (!g || g->busy || g->docxConverting || g->imagePath.empty()) return;
+  IFileSaveDialog* dlg = nullptr;
+  if (FAILED(CoCreateInstance(CLSID_FileSaveDialog, nullptr, CLSCTX_INPROC_SERVER,
+                              IID_PPV_ARGS(&dlg)))) {
+    setInfoBar(InfoSeverity::Error, L"无法打开保存对话框。");
+    return;
+  }
+  COMDLG_FILTERSPEC filters[] = {
+      {L"Word 文档 (*.docx)", L"*.docx"},
+  };
+  dlg->SetTitle(L"转换并导出 Word 文档 (.docx)");
+  dlg->SetFileTypes(ARRAYSIZE(filters), filters);
+  dlg->SetFileTypeIndex(1);
+  dlg->SetDefaultExtension(L"docx");
+
+  std::wstring defaultName = L"document";
+  std::wstring base = fileNameFromPath(g->imagePath);
+  size_t dot = base.find_last_of(L'.');
+  if (dot != std::wstring::npos) base = base.substr(0, dot);
+  if (!base.empty()) defaultName = base;
+  dlg->SetFileName(defaultName.c_str());
+
+  std::wstring outPath;
+  if (SUCCEEDED(dlg->Show(g->hwnd))) {
+    IShellItem* item = nullptr;
+    if (SUCCEEDED(dlg->GetResult(&item))) {
+      PWSTR path = nullptr;
+      if (SUCCEEDED(item->GetDisplayName(SIGDN_FILESYSPATH, &path))) {
+        outPath = path;
+        CoTaskMemFree(path);
+      }
+      release(item);
+    }
+  }
+  release(dlg);
+  if (outPath.empty()) return;
+
+  if (g->docxWorker.joinable()) g->docxWorker.join();
+  g->docxConverting = true;
+  syncControlStates();
+  setInfoBar(InfoSeverity::Info, L"正在将文档转换为 Word (.docx)（解析文字、表格与图表）...");
+  InvalidateRect(g->hwnd, nullptr, FALSE);
+
+  const std::string inUtf8 = wideToUtf8(g->imagePath);
+  const std::string outUtf8 = wideToUtf8(outPath);
+  tr::ModelDirs dirs;
+  const std::string base8 = wideToUtf8(g->modelsDir);
+  if (!base8.empty()) {
+    dirs.modelsRoot = base8;
+    dirs.structure = base8 + "/SLANet_plus";
+    dirs.det = base8 + "/PP-OCRv6_medium_det";
+    dirs.rec = base8 + "/PP-OCRv6_small_rec";
+    dirs.tableCls = base8 + "/PP-LCNet_x1_0_table_cls";
+    dirs.wiredCell = base8 + "/RT-DETR-L_wired_table_cell_det";
+    dirs.wirelessCell = base8 + "/RT-DETR-L_wireless_table_cell_det";
+  }
+  if (g->pdfPageCount > 1) {
+    if (Ctrl* rangeEdit = findCtrl(kCtrlPdfRangeEdit)) {
+      g->pdfOpts.pageRange = wideToUtf8(trimWide(rangeEdit->text));
+    }
+  }
+  dirs.pdf = g->pdfOpts;
+  dirs.tableAlgorithm = currentTableAlgorithm();
+  dirs.ocrDevice = currentOcrDevice();
+  dirs.vlm.device = currentVlmDevice();
+  tr::DocConvertOptions docOpt;
+  docOpt.pdf = dirs.pdf;
+  docOpt.tryEditableCharts = true;
+  docOpt.renderDpi = dirs.pdf.dpi;
+  HWND hwnd = g->hwnd;
+
+  g->docxWorker = std::thread([inUtf8, outUtf8, outPath, dirs, docOpt, hwnd]() {
+    auto* res = new DocxConvertAsyncResult();
+    res->outPath = outPath;
+    try {
+      res->stats = tr::convertDocumentToDocx(inUtf8, outUtf8, dirs, docOpt, nullptr, nullptr);
+      res->ok = true;
+    } catch (const std::exception& e) {
+      res->error = utf8ToWide(e.what());
+    } catch (...) {
+      res->error = L"未知错误";
+    }
+    if (!PostMessageW(hwnd, WM_APP_DOCX_DONE, 0, (LPARAM)res)) delete res;
+  });
 }
 
 // ---------------------------------------------------------------------------
@@ -8793,7 +8914,18 @@ void paintTableCard() {
                                  : (g->fmtCellWrapCenter ? g->fmtCellWrapCenter : g->fmtBodyCenter);
         IDWriteTextFormat* leadFmt =
             g->fmtCellZoom ? g->fmtCellZoom : (g->fmtCellWrap ? g->fmtCellWrap : g->fmtBody);
-        IDWriteTextFormat* fmt = (span.colspan > 1 || span.rowspan > 1) ? centerFmt : leadFmt;
+        IDWriteTextFormat* rightFmt = g->fmtCellZoomRight ? g->fmtCellZoomRight : leadFmt;
+        const tr::CellAlign cellAlign = tr::table_edit::alignAt(g->aligns, row, c);
+        IDWriteTextFormat* fmt = leadFmt;
+        if (cellAlign == tr::CellAlign::Center) {
+          fmt = centerFmt;
+        } else if (cellAlign == tr::CellAlign::Right) {
+          fmt = rightFmt;
+        } else if (cellAlign == tr::CellAlign::Left) {
+          fmt = leadFmt;
+        } else {
+          fmt = (span.colspan > 1 || span.rowspan > 1) ? centerFmt : leadFmt;
+        }
         const float cellPadX = std::clamp(7.0f * tm.zoom, 2.0f, 16.0f);
         const float cellPadY = std::clamp(2.0f * tm.zoom, 1.0f, 8.0f);
         D2D1_RECT_F textRect = D2D1::RectF(x1 + cellPadX, y1 + cellPadY, x2 - cellPadX, y2 - cellPadY);
@@ -13659,6 +13791,7 @@ void syncActiveTableFromWorkingGrid() {
     tr::TableResult& tbl = g->tables[(size_t)g->activeTable];
     tbl.grid = g->grid;
     tbl.spans = g->spans;
+    tbl.aligns = g->aligns;
     tbl.colPx.assign(g->rawColPx.begin(), g->rawColPx.end());
     tbl.rowPx.assign(g->rawRowPx.begin(), g->rawRowPx.end());
     g->sheetLayout =
@@ -13676,6 +13809,7 @@ tr::table_edit::TableSnapshot captureTableSnapshot() {
   if (!g) return snap;
   snap.grid = g->grid;
   snap.spans = g->spans;
+  snap.aligns = g->aligns;
   snap.rawColPx = g->rawColPx;
   snap.rawRowPx = g->rawRowPx;
   snap.selRow = g->selRow;
@@ -13688,6 +13822,7 @@ tr::table_edit::TableSnapshot captureTableSnapshot() {
 bool tableContentMatchesSnapshot(const tr::table_edit::TableSnapshot& snap) {
   if (!g) return true;
   if (g->grid != snap.grid) return false;
+  if (g->aligns != snap.aligns) return false;
   if (g->spans.size() != snap.spans.size()) return false;
   for (size_t r = 0; r < g->spans.size(); ++r) {
     if (g->spans[r].size() != snap.spans[r].size()) return false;
@@ -13732,6 +13867,7 @@ void pushTableUndo() {
 void applyTableSnapshot(const tr::table_edit::TableSnapshot& snap) {
   g->grid = snap.grid;
   g->spans = snap.spans;
+  g->aligns = snap.aligns;
   g->rawColPx = snap.rawColPx;
   g->rawRowPx = snap.rawRowPx;
   g->selRow = snap.selRow;
@@ -14347,6 +14483,26 @@ void unmergeSelectedCells() {
   }
 }
 
+void alignSelectedCells(tr::CellAlign align) {
+  if (!g || g->busy || g->grid.empty()) return;
+  int r1 = -1, c1 = -1, r2 = -1, c2 = -1;
+  if (!getSelectionBounds(r1, c1, r2, c2)) return;
+  tr::table_edit::expandSelectionForMerges(g->grid, g->spans, r1, c1, r2, c2);
+  pushTableUndo();
+  if (tr::table_edit::setAlignRange(g->grid, g->spans, g->aligns, r1, c1, r2, c2, align)) {
+    syncActiveTableFromWorkingGrid();
+    const wchar_t* label = (align == tr::CellAlign::Center)
+                               ? L"居中对齐"
+                               : (align == tr::CellAlign::Right ? L"右对齐" : L"左对齐");
+    setInfoBar(InfoSeverity::Success,
+               std::wstring(L"已将 ") + formatSelectionCoord() + L" 设为" + label + L"。");
+    InvalidateRect(g->hwnd, nullptr, FALSE);
+  } else {
+    if (!g->tableUndoStack.empty()) g->tableUndoStack.pop_back();
+    syncControlStates();
+  }
+}
+
 void insertRowsAtSelection(bool below) {
   if (!g || g->busy || g->grid.empty()) return;
   int r1 = 0, c1 = 0, r2 = 0, c2 = 0;
@@ -14355,7 +14511,10 @@ void insertRowsAtSelection(bool below) {
   }
   const int atRow = below ? (r2 + 1) : r1;
   pushTableUndo();
+  const int prevRows = (int)g->grid.size();
+  const int prevCols = tr::table_edit::gridCols(g->grid);
   if (tr::table_edit::insertRows(g->grid, g->spans, g->rawRowPx, atRow, 1)) {
+    tr::table_edit::syncAlignsInsertRows(g->aligns, prevRows, prevCols, atRow, 1);
     g->selRow = g->selEndRow = atRow;
     syncActiveTableFromWorkingGrid();
     ensureCellVisible(g->selRow, std::max(0, g->selCol));
@@ -14374,6 +14533,7 @@ void deleteSelectedRows() {
   }
   pushTableUndo();
   if (tr::table_edit::deleteRows(g->grid, g->spans, g->rawRowPx, r1, r2)) {
+    tr::table_edit::syncAlignsDeleteRows(g->aligns, r1, r2);
     int nr = std::min(r1, (int)g->grid.size() - 1);
     g->selRow = g->selEndRow = nr;
     syncActiveTableFromWorkingGrid();
@@ -14390,7 +14550,10 @@ void insertColsAtSelection(bool right) {
   }
   const int atCol = right ? (c2 + 1) : c1;
   pushTableUndo();
+  const int prevRows = (int)g->grid.size();
+  const int prevCols = tr::table_edit::gridCols(g->grid);
   if (tr::table_edit::insertCols(g->grid, g->spans, g->rawColPx, atCol, 1)) {
+    tr::table_edit::syncAlignsInsertCols(g->aligns, prevRows, prevCols, atCol, 1);
     g->selCol = g->selEndCol = atCol;
     syncActiveTableFromWorkingGrid();
     ensureCellVisible(std::max(0, g->selRow), g->selCol);
@@ -14409,6 +14572,7 @@ void deleteSelectedCols() {
   }
   pushTableUndo();
   if (tr::table_edit::deleteCols(g->grid, g->spans, g->rawColPx, c1, c2)) {
+    tr::table_edit::syncAlignsDeleteCols(g->aligns, c1, c2);
     int nc = std::min(c1, std::max(0, tr::table_edit::gridCols(g->grid) - 1));
     g->selCol = g->selEndCol = nc;
     syncActiveTableFromWorkingGrid();
@@ -14512,6 +14676,19 @@ void showTableCellContextMenu(int r, int c, POINT screenPt) {
   AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
   AppendMenuW(menu, MF_STRING | (canMerge ? 0 : MF_GRAYED), kCellMenuMerge, L"合并单元格");
   AppendMenuW(menu, MF_STRING | (canUnmerge ? 0 : MF_GRAYED), kCellMenuUnmerge, L"取消合并");
+  AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
+  const tr::CellAlign curAlign = tr::table_edit::alignAt(g->aligns, r, c);
+  const tr::CellSpan curSp = gridSpanAt(r, c);
+  const bool effCenter =
+      (curAlign == tr::CellAlign::Center) ||
+      (curAlign == tr::CellAlign::Default && (curSp.colspan > 1 || curSp.rowspan > 1));
+  const bool effLeft =
+      (curAlign == tr::CellAlign::Left) ||
+      (curAlign == tr::CellAlign::Default && !(curSp.colspan > 1 || curSp.rowspan > 1));
+  const bool effRight = (curAlign == tr::CellAlign::Right);
+  AppendMenuW(menu, MF_STRING | (effCenter ? MF_CHECKED : 0), kCellMenuAlignCenter, L"居中对齐");
+  AppendMenuW(menu, MF_STRING | (effLeft ? MF_CHECKED : 0), kCellMenuAlignLeft, L"左对齐");
+  AppendMenuW(menu, MF_STRING | (effRight ? MF_CHECKED : 0), kCellMenuAlignRight, L"右对齐");
   AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
   AppendMenuW(menu, MF_STRING, kCellMenuInsertRowAbove, L"在上方插入行");
   AppendMenuW(menu, MF_STRING, kCellMenuInsertRowBelow, L"在下方插入行");
@@ -14768,6 +14945,9 @@ void onCommand(int id) {
       break;
     case kCtrlExportXlsx:
       exportXlsxDialog();
+      break;
+    case kCtrlConvertDocx:
+      startConvertToDocxDialog();
       break;
     case kCtrlCopyTable:
       copyTableAsTsv();
@@ -15366,6 +15546,15 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
           return 0;
         case kCellMenuUnmerge:
           unmergeSelectedCells();
+          return 0;
+        case kCellMenuAlignCenter:
+          alignSelectedCells(tr::CellAlign::Center);
+          return 0;
+        case kCellMenuAlignLeft:
+          alignSelectedCells(tr::CellAlign::Left);
+          return 0;
+        case kCellMenuAlignRight:
+          alignSelectedCells(tr::CellAlign::Right);
           return 0;
         case kCellMenuInsertRowAbove:
           insertRowsAtSelection(false);
@@ -18291,6 +18480,28 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
         if (returnToTray || !isAppInForeground()) {
           showTrayBalloon(L"写入 WPS 失败", res->error, NIIF_ERROR);
         }
+      }
+      InvalidateRect(g->hwnd, nullptr, FALSE);
+      return 0;
+    }
+
+    case WM_APP_DOCX_DONE: {
+      std::unique_ptr<DocxConvertAsyncResult> res(
+          reinterpret_cast<DocxConvertAsyncResult*>(lParam));
+      if (g->docxWorker.joinable()) g->docxWorker.join();
+      g->docxConverting = false;
+      syncControlStates();
+      if (!res) return 0;
+      if (res->ok) {
+        std::wstring doneMsg = L"已转换并导出 Word 文档：";
+        doneMsg += std::to_wstring(res->stats.headings) + L" 个标题、";
+        doneMsg += std::to_wstring(res->stats.paragraphs) + L" 段正文、";
+        doneMsg += std::to_wstring(res->stats.tables) + L" 个表格、";
+        doneMsg += std::to_wstring(res->stats.editableCharts) + L" 个可编辑图表、";
+        doneMsg += std::to_wstring(res->stats.images) + L" 张插图。";
+        setInfoBar(InfoSeverity::Success, doneMsg);
+      } else {
+        setInfoBar(InfoSeverity::Error, L"转换 Word 失败：" + res->error);
       }
       InvalidateRect(g->hwnd, nullptr, FALSE);
       return 0;
