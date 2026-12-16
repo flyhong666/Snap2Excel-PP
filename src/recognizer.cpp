@@ -3415,6 +3415,7 @@ std::vector<TableResult> Recognizer::Impl::runImage(const cv::Mat& bgrIn,
       const GridSensitivity gridSens = effGridSens;
       OcrPipeline::RunOptions ocrOpt;
       ocrOpt.deferRecRelease = true;
+      ocrOpt.enable2dTiling = true;
       if (isPdfPage) {
         ocrOpt.isPdfPage = true;
         ocrOpt.pdfDetLimit =

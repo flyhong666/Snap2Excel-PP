@@ -5726,7 +5726,7 @@ bool ensurePreviewRawBgr() {
   if (g->imagePath.empty()) return false;
   std::wstring err;
   if (g->pdfDoc && g->pdfDoc->isOpen()) {
-    return g->pdfDoc->renderPageBgr(g->pdfCurrentPage, 150, 2400, &g->previewRawBgr, &err) &&
+    return g->pdfDoc->renderPageBgr(g->pdfCurrentPage, 180, 3200, &g->previewRawBgr, &err) &&
            !g->previewRawBgr.empty();
   }
   g->previewRawBgr = tr::decodeImageFile(wideToUtf8(g->imagePath), &err);
@@ -6001,7 +6001,7 @@ void startPdfPageRender(int pageIndex) {
     auto* res = new PdfPageRenderResult();
     res->gen = gen;
     res->pageIndex = pageIndex;
-    res->ok = doc->renderPageBgr(pageIndex, 150, 2400, &res->bgr, &res->err, cancel.get());
+    res->ok = doc->renderPageBgr(pageIndex, 180, 3200, &res->bgr, &res->err, cancel.get());
     res->cancelled = cancel->load();
     if (!hwnd || !PostMessageW(hwnd, WM_APP_PDF_PAGE_READY, 0,
                                reinterpret_cast<LPARAM>(res))) {
@@ -6068,7 +6068,7 @@ bool loadPreviewBitmap(const std::wstring& path, std::wstring* err) {
         if (st == tr::PdfOpenStatus::Ok && doc->isOpen()) {
           pageCount = doc->pageCount();
           std::wstring renderWhy;
-          if (!doc->renderPageBgr(0, 150, 2400, &firstBgr, &renderWhy)) {
+          if (!doc->renderPageBgr(0, 180, 3200, &firstBgr, &renderWhy)) {
             st = tr::PdfOpenStatus::Error;
             pdfWhy = renderWhy.empty() ? L"PDF 首页渲染失败" : renderWhy;
             firstBgr.release();

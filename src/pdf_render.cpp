@@ -86,13 +86,25 @@ bool renderPageToBgr(FPDF_DOCUMENT doc, int pageIndex, int dpi, int maxLongEdgeP
   const double pageW = FPDF_GetPageWidthF(page);
   const double pageH = FPDF_GetPageHeightF(page);
   if (pageW <= 0.0 || pageH <= 0.0) return fail(L"无法获取 PDF 页面尺寸");
+  // Large-format pages (e.g. A3 = 1191x842 pt, B4, Tabloid) lose fine table text when
+  // clamped to the A4-oriented 3200 px recognition cap. When rendering for recognition
+  // (clampedMaxEdge >= 3000), keep at least 300 DPI and allow up to 5400 px so dense A3
+  // tables retain crisp glyphs without altering standard A4/Letter output.
+  const double pageLongPt = std::max(pageW, pageH);
+  int effectiveDpi = clampedDpi;
+  int effectiveMaxEdge = clampedMaxEdge;
+  if (pageLongPt > 900.0 && clampedMaxEdge >= 3000) {
+    effectiveDpi = std::max(clampedDpi, 300);
+    const int desiredLongPx = static_cast<int>(std::lround(pageLongPt * effectiveDpi / 72.0));
+    effectiveMaxEdge = std::clamp(std::max(clampedMaxEdge, desiredLongPx), clampedMaxEdge, 5400);
+  }
 
-  const double scale = static_cast<double>(clampedDpi) / 72.0;
+  const double scale = static_cast<double>(effectiveDpi) / 72.0;
   double targetW = pageW * scale;
   double targetH = pageH * scale;
   const double longEdge = std::max(targetW, targetH);
-  if (longEdge > static_cast<double>(clampedMaxEdge)) {
-    const double shrink = static_cast<double>(clampedMaxEdge) / longEdge;
+  if (longEdge > static_cast<double>(effectiveMaxEdge)) {
+    const double shrink = static_cast<double>(effectiveMaxEdge) / longEdge;
     targetW *= shrink;
     targetH *= shrink;
   }

@@ -290,6 +290,7 @@ class OcrPipeline {
     // avoiding a duplicate DetModel inference pass.
     const std::vector<std::vector<cv::Point>>* precomputedPolys = nullptr;
     bool deferRecRelease = false;   // keep rec_ loaded across postprocess re-OCR until caller resets ocr
+    bool enable2dTiling = false;    // adaptive 2D overlapping tile DBNet for dense large-format tables (e.g. A3 PDF)
   };
 
   // `refinePolys` runs on the detected polygons before cropping; the caller uses it
@@ -302,7 +303,13 @@ class OcrPipeline {
                           const PolyRefiner& refinePolys = nullptr,
                           const RunOptions& runOpt = RunOptions{}) {
     std::vector<std::vector<cv::Point>> polys;
-    if (runOpt.precomputedPolys && !isExtremeTall(bgr.rows, bgr.cols)) {
+    const int longSide = std::max(bgr.rows, bgr.cols);
+    const int effDetLimit = (longSide > 1600) ? highResDetLimit_ : 960;
+    const bool reusePrecomputed =
+        runOpt.precomputedPolys && !isExtremeTall(bgr.rows, bgr.cols) &&
+        !(runOpt.enable2dTiling &&
+          needsDense2dTiling(bgr, *runOpt.precomputedPolys, effDetLimit));
+    if (reusePrecomputed) {
       polys = *runOpt.precomputedPolys;
       if (refinePolys) polys = refinePolys(bgr, polys);
       if (!reuseModels_) det_.reset();
@@ -320,7 +327,6 @@ class OcrPipeline {
       // nearly touch a column rule merge across it. Later stages address original
       // pixels, so only detection needs the extra detail. Ordinary screenshots stay
       // on the PaddleX default; the cap keeps the det activation memory bounded.
-      const int longSide = std::max(bgr.rows, bgr.cols);
       if (longSide > 1600) {
         det_->config().limitSideLen = highResDetLimit_;
       }
@@ -330,7 +336,13 @@ class OcrPipeline {
       std::vector<double> scores;
       {
         StageTimer rt("run_det");
-        polys = detectTextPolys(bgr, cancel, refinePolys, &scores);
+        if (runOpt.precomputedPolys && runOpt.enable2dTiling &&
+            !isExtremeTall(bgr.rows, bgr.cols)) {
+          polys = detectTextPolysTiled2d(bgr, *runOpt.precomputedPolys, cancel, refinePolys,
+                                         &scores);
+        } else {
+          polys = detectTextPolys(bgr, cancel, refinePolys, &scores, runOpt.enable2dTiling);
+        }
       }
       if (!reuseModels_ || longSide > 1600) {
         det_.reset();
@@ -1310,20 +1322,203 @@ class OcrPipeline {
     if (scores) *scores = std::move(outScores);
   }
 
+  // True when a large 2D image (e.g. a dense A3 PDF table rendered at 3500-5000 px) was
+  // shrunk so aggressively by single-pass DBNet that glyphs fell below DBNet's ~14 px
+  // reliable-detection floor. Ordinary screenshots and standard A4 scans keep medHDet >= 18
+  // and bypass 2D tiling with zero overhead or Golden drift.
+  static bool needsDense2dTiling(const cv::Mat& bgr,
+                                 const std::vector<std::vector<cv::Point>>& coarsePolys,
+                                 int detLimit) {
+    if (bgr.empty() || isExtremeTall(bgr.rows, bgr.cols)) return false;
+    const int longSide = std::max(bgr.rows, bgr.cols);
+    const int shortSide = std::min(bgr.rows, bgr.cols);
+    if (longSide < 2200 || shortSide < 1200) return false;
+    const double detScale = std::min(1.0, (double)detLimit / (double)longSide);
+    if (detScale >= 0.70) return false;
+
+    std::vector<int> heights;
+    heights.reserve(coarsePolys.size());
+    for (const auto& poly : coarsePolys) {
+      if (poly.empty()) continue;
+      const cv::Rect bb = cv::boundingRect(poly);
+      if (bb.height >= 4 && bb.width >= bb.height) {
+        heights.push_back(bb.height);
+      }
+    }
+    if (heights.size() < 12) {
+      // Very dense/tiny text on a huge page can be missed almost completely in one pass.
+      return longSide >= 3000 && shortSide >= 1800;
+    }
+    std::nth_element(heights.begin(),
+                     heights.begin() + (std::ptrdiff_t)(heights.size() / 2),
+                     heights.end());
+    const double medH = (double)heights[heights.size() / 2];
+    const double medHDet = medH * detScale;
+    return medHDet <= 12.0;
+  }
+
+  // Runs DBNet on an overlapping 2D grid of tiles so dense large-format tables (such as
+  // A3 PDFs) are detected near native pixel resolution, equivalent to zooming in and
+  // capturing overlapping regions, then stitching boxes cleanly back to full-page space.
+  // Any non-overlapping boxes from `coarsePolys` are preserved so tiling never loses
+  // isolated short cells that the full-page pass already detected.
+  std::vector<std::vector<cv::Point>> detectTextPolysTiled2d(
+      const cv::Mat& bgr, const std::vector<std::vector<cv::Point>>& coarsePolys,
+      const std::atomic<bool>* cancel, const PolyRefiner& refinePolys,
+      std::vector<double>* scores) {
+    const int W = bgr.cols;
+    const int H = bgr.rows;
+    constexpr int kTargetCore = 1400;
+    constexpr int kPad = 192;
+    int gridCols = std::clamp((W + kTargetCore - 1) / kTargetCore, 1, 5);
+    int gridRows = std::clamp((H + kTargetCore - 1) / kTargetCore, 1, 5);
+    if (gridCols == 1 && gridRows == 1) {
+      if (W >= H) gridCols = 2;
+      else gridRows = 2;
+    }
+
+    const int savedLimit = det_->config().limitSideLen;
+    det_->config().limitSideLen = std::max(savedLimit, 1440);
+    const bool useStaticGpuDet = (gridCols * gridRows) >= 4;
+
+    std::vector<std::vector<cv::Point>> out;
+    std::vector<cv::Rect> outBbs;
+    std::vector<double> outScores;
+    if (scores) scores->clear();
+
+    for (int gy = 0; gy < gridRows; ++gy) {
+      const int coreY0 = (gy * H) / gridRows;
+      const int coreY1 = ((gy + 1) * H) / gridRows;
+      const int tileY0 = std::max(0, coreY0 - kPad);
+      const int tileY1 = std::min(H, coreY1 + kPad);
+      for (int gx = 0; gx < gridCols; ++gx) {
+        if (cancel && cancel->load()) {
+          det_->config().limitSideLen = savedLimit;
+          return {};
+        }
+        const int coreX0 = (gx * W) / gridCols;
+        const int coreX1 = ((gx + 1) * W) / gridCols;
+        const int tileX0 = std::max(0, coreX0 - kPad);
+        const int tileX1 = std::min(W, coreX1 + kPad);
+        const cv::Mat tile = bgr(cv::Rect(tileX0, tileY0, tileX1 - tileX0, tileY1 - tileY0)).clone();
+
+        std::vector<double> tileScores;
+        std::vector<std::vector<cv::Point>> tp = det_->run(tile, &tileScores, useStaticGpuDet);
+        if (cancel && cancel->load()) {
+          det_->config().limitSideLen = savedLimit;
+          return {};
+        }
+        repairVerticalClusterPolys(tile, tp, &tileScores, cancel);
+        if (cancel && cancel->load()) {
+          det_->config().limitSideLen = savedLimit;
+          return {};
+        }
+        splitMergedMultilinePolys(tile, tp, &tileScores);
+
+        for (size_t k = 0; k < tp.size(); ++k) {
+          auto& poly = tp[k];
+          if (poly.empty()) continue;
+          int xMin = poly[0].x, xMax = poly[0].x;
+          int yMin = poly[0].y, yMax = poly[0].y;
+          for (const auto& p : poly) {
+            xMin = std::min(xMin, p.x);
+            xMax = std::max(xMax, p.x);
+            yMin = std::min(yMin, p.y);
+            yMax = std::max(yMax, p.y);
+          }
+          const double cx = (double)tileX0 + (xMin + xMax) * 0.5;
+          const double cy = (double)tileY0 + (yMin + yMax) * 0.5;
+          if (cx < (double)coreX0 || cx >= (double)coreX1 ||
+              cy < (double)coreY0 || cy >= (double)coreY1) {
+            continue;
+          }
+          for (auto& p : poly) {
+            p.x += tileX0;
+            p.y += tileY0;
+          }
+          const cv::Rect fullBb = cv::boundingRect(poly);
+          bool dup = false;
+          const bool nearLeftSeam = (coreX0 > 0 && cx - (double)coreX0 <= 48.0);
+          const bool nearTopSeam = (coreY0 > 0 && cy - (double)coreY0 <= 48.0);
+          if ((nearLeftSeam || nearTopSeam) && fullBb.area() > 0) {
+            for (size_t oi = outBbs.size(); oi > 0; --oi) {
+              const cv::Rect& prev = outBbs[oi - 1];
+              if (prev.x + prev.width < fullBb.x || fullBb.x + fullBb.width < prev.x ||
+                  prev.y + prev.height < fullBb.y || fullBb.y + fullBb.height < prev.y) {
+                continue;
+              }
+              const cv::Rect inter = fullBb & prev;
+              if (inter.area() <= 0) continue;
+              const double minArea = (double)std::min(fullBb.area(), prev.area());
+              const int minH = std::min(fullBb.height, prev.height);
+              const int minW = std::min(fullBb.width, prev.width);
+              if (minArea > 0.0 && minH > 0 && minW > 0 &&
+                  (double)inter.area() >= minArea * 0.45 &&
+                  (double)inter.height >= (double)minH * 0.50 &&
+                  (double)inter.width >= (double)minW * 0.45) {
+                dup = true;
+                break;
+              }
+            }
+          }
+          if (dup) continue;
+          outBbs.push_back(fullBb);
+          out.push_back(std::move(poly));
+          outScores.push_back(k < tileScores.size() ? tileScores[k] : 1.0);
+        }
+      }
+    }
+
+    // Preserve any isolated short-cell box that coarse full-page DBNet found but the
+    // tiled pass missed (strictly non-overlapping with all tiled boxes).
+    for (const auto& cpoly : coarsePolys) {
+      if (cpoly.empty()) continue;
+      const cv::Rect cbb = cv::boundingRect(cpoly);
+      if (cbb.area() <= 0) continue;
+      bool covered = false;
+      for (const auto& tbb : outBbs) {
+        if (tbb.x + tbb.width < cbb.x || cbb.x + cbb.width < tbb.x ||
+            tbb.y + tbb.height < cbb.y || cbb.y + cbb.height < tbb.y) {
+          continue;
+        }
+        const cv::Rect inter = cbb & tbb;
+        if (inter.area() <= 0) continue;
+        const double minArea = (double)std::min(cbb.area(), tbb.area());
+        if (minArea > 0.0 && (double)inter.area() >= minArea * 0.20) {
+          covered = true;
+          break;
+        }
+      }
+      if (!covered) {
+        outBbs.push_back(cbb);
+        out.push_back(cpoly);
+        outScores.push_back(0.8);
+      }
+    }
+
+    det_->config().limitSideLen = savedLimit;
+    if (scores) *scores = std::move(outScores);
+    if (refinePolys) out = refinePolys(bgr, out);
+    return out;
+  }
+
   // Returns DB polygons in full-image coordinates. `refinePolys` runs on the image the
   // polygons were detected on, before the band offset is added.
   std::vector<std::vector<cv::Point>> detectTextPolys(
       const cv::Mat& bgr, const std::atomic<bool>* cancel,
-      const PolyRefiner& refinePolys, std::vector<double>* scores) {
+      const PolyRefiner& refinePolys, std::vector<double>* scores,
+      bool enable2dTiling = false) {
     if (!isExtremeTall(bgr.rows, bgr.cols)) {
       std::vector<std::vector<cv::Point>> out = det_->run(bgr, scores);
       if (cancel && cancel->load()) return {};
+      if (enable2dTiling && needsDense2dTiling(bgr, out, det_->config().limitSideLen)) {
+        return detectTextPolysTiled2d(bgr, out, cancel, refinePolys, scores);
+      }
       repairVerticalClusterPolys(bgr, out, scores, cancel);
       if (cancel && cancel->load()) return {};
       if (refinePolys) out = refinePolys(bgr, out);
       return out;
     }
-
     const int H = bgr.rows;
     // splitPolygonsAtGridRules returns early when the image's long side is <= 1600, so
     // narrow tall images keep the old whole-image refine to preserve behavior.
