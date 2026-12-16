@@ -400,6 +400,38 @@ inline cv::Mat buildTextAndGridGuard(const cv::Mat& bgr, const cv::Mat& gray) {
   cv::morphologyEx(tmp, tmp2, cv::MORPH_OPEN,
                    cv::getStructuringElement(cv::MORPH_RECT, cv::Size(16, 1)));
   cv::bitwise_or(guard, tmp2, guard);
+
+  // Protect 1-px pitch dotted table borders (e.g. Excel hairline dotted rules [0,255,0,255])
+  // so periodic dotted gridlines are never mistaken for periodic watermarks.
+  cv::Mat dotDark;
+  cv::threshold(gray, dotDark, 185, 255, cv::THRESH_BINARY_INV);
+  cv::Mat hDot = cv::Mat::zeros(h, w, CV_8U);
+  cv::Mat vDot = cv::Mat::zeros(h, w, CV_8U);
+  for (int y = 1; y + 1 < h; ++y) {
+    const uchar* dPrev = dotDark.ptr<uchar>(y - 1);
+    const uchar* dCur = dotDark.ptr<uchar>(y);
+    const uchar* dNext = dotDark.ptr<uchar>(y + 1);
+    uchar* hp = hDot.ptr<uchar>(y);
+    uchar* vp = vDot.ptr<uchar>(y);
+    for (int x = 1; x + 1 < w; ++x) {
+      if (!dCur[x]) continue;
+      if (!dPrev[x] && !dNext[x]) hp[x] = 255;
+      if (!dCur[x - 1] && !dCur[x + 1]) vp[x] = 255;
+    }
+  }
+  cv::morphologyEx(hDot, tmp, cv::MORPH_CLOSE,
+                   cv::getStructuringElement(cv::MORPH_RECT, cv::Size(3, 1)));
+  cv::morphologyEx(tmp, tmp2, cv::MORPH_OPEN,
+                   cv::getStructuringElement(cv::MORPH_RECT, cv::Size(hk, 1)));
+  cv::bitwise_and(tmp2, dotDark, tmp2);
+  cv::bitwise_or(guard, tmp2, guard);
+
+  cv::morphologyEx(vDot, tmp, cv::MORPH_CLOSE,
+                   cv::getStructuringElement(cv::MORPH_RECT, cv::Size(1, 3)));
+  cv::morphologyEx(tmp, tmp2, cv::MORPH_OPEN,
+                   cv::getStructuringElement(cv::MORPH_RECT, cv::Size(1, vk)));
+  cv::bitwise_and(tmp2, dotDark, tmp2);
+  cv::bitwise_or(guard, tmp2, guard);
   return guard;
 }
 
@@ -907,25 +939,36 @@ inline void detectChromaStamps(const cv::Mat& bgr, const cv::Mat& redBorderGuard
   }
   if (redPreTot < minRawPx && bluePreTot < minRawPx) return;
 
-  // Build horizontal ClearType subpixel fringe guard around neutral dark character strokes:
-  // LCD subpixel AA produces 1-2px orange/sky-blue fringes hugging every dark glyph edge.
+  // Build horizontal ClearType subpixel fringe guard around neutral dark character strokes
+  // AND paired opposite-chroma (R-B) subpixel fringes: thin ClearType glyphs (especially after
+  // downscaling) often lack a neutral dark core, yet always exhibit paired red and blue fringes
+  // within +/-3 px horizontally on opposite sides of each stroke, unlike real monochrome seals.
   cv::Mat neutralGlyph = cv::Mat::zeros(h, w, CV_8U);
+  cv::Mat ctRed = cv::Mat::zeros(h, w, CV_8U);
+  cv::Mat ctBlue = cv::Mat::zeros(h, w, CV_8U);
   cv::parallel_for_(cv::Range(0, h), [&](const cv::Range& range) {
     for (int y = range.start; y < range.end; ++y) {
       const uchar* p = bgr.ptr<uchar>(y);
       const uchar* gp = gray.ptr<uchar>(y);
       uchar* np = neutralGlyph.ptr<uchar>(y);
+      uchar* rp = ctRed.ptr<uchar>(y);
+      uchar* bp = ctBlue.ptr<uchar>(y);
       for (int x = 0; x < w; ++x) {
-        if (gp[x] < 136) {
-          const int b = p[3 * x], g = p[3 * x + 1], r = p[3 * x + 2];
-          if (std::max({b, g, r}) - std::min({b, g, r}) < 44) np[x] = 255;
-        }
+        const int b = p[3 * x], g = p[3 * x + 1], r = p[3 * x + 2];
+        if (gp[x] < 136 && std::max({b, g, r}) - std::min({b, g, r}) < 44) np[x] = 255;
+        if (r - b >= 10) rp[x] = 255;
+        else if (b - r >= 10) bp[x] = 255;
       }
     }
   });
-  cv::Mat glyphFringeGuard;
+  cv::Mat glyphFringeGuard, ctRedDil, ctBlueDil, ctPaired;
   cv::dilate(neutralGlyph, glyphFringeGuard,
              cv::getStructuringElement(cv::MORPH_RECT, cv::Size(5, 3)));
+  const cv::Mat kCtH = cv::getStructuringElement(cv::MORPH_RECT, cv::Size(7, 1));
+  cv::dilate(ctRed, ctRedDil, kCtH);
+  cv::dilate(ctBlue, ctBlueDil, kCtH);
+  cv::bitwise_and(ctRedDil, ctBlueDil, ctPaired);
+  cv::bitwise_or(glyphFringeGuard, ctPaired, glyphFringeGuard);
 
   const double medGlyph = estimateBodyGlyphHeight(bgr, gray);
   const int minExtW =

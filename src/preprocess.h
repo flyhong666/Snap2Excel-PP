@@ -408,6 +408,16 @@ inline bool probePerspectiveQuad(const cv::Mat& bgr, std::array<cv::Point2f, 4>*
       }
       if (!anglesOk) continue;
 
+      // Reject quads with two opposite edges clamped flush to the image boundary:
+      // a genuine perspective-skewed page cannot span flush edge-to-edge along an
+      // axis-aligned frame; such quads arise from full-width screenshots with
+      // uneven header/footer steps.
+      const bool leftFlush = (q[0].x <= 2.5f && q[3].x <= 2.5f);
+      const bool rightFlush = (q[1].x >= (float)(sw - 3) && q[2].x >= (float)(sw - 3));
+      const bool topFlush = (q[0].y <= 2.5f && q[1].y <= 2.5f);
+      const bool botFlush = (q[2].y >= (float)(sh - 3) && q[3].y >= (float)(sh - 3));
+      if ((leftFlush && rightFlush) || (topFlush && botFlush)) continue;
+
       // Require genuine perspective convergence or trapezoidal taper (not a clean rectangle).
       const double topAng = std::atan2(q[1].y - q[0].y, q[1].x - q[0].x) * (180.0 / CV_PI);
       const double botAng = std::atan2(q[2].y - q[3].y, q[2].x - q[3].x) * (180.0 / CV_PI);
@@ -1595,7 +1605,19 @@ inline double probeSpeckleNoiseRatio(const cv::Mat& gray) {
       if (std::abs((int)gNext[x - 1] - mv) <= 22) ++agree;
       if (std::abs((int)gNext[x] - mv) <= 22) ++agree;
       if (std::abs((int)gNext[x + 1] - mv) <= 22) ++agree;
-      if (agree == 8) ++impulse;
+      if (agree == 8) {
+        // Skip 1-px pitch dotted table rules (e.g. Excel hairline dotted borders [0,255,0,255])
+        // whose dots are 8-isolated yet repeat identically at +/-2 px along the rule axis.
+        const bool hDotted =
+            (x >= 2 && x + 2 < w &&
+             std::abs((int)gCur[x - 2] - (int)gCur[x]) <= 28 &&
+             std::abs((int)gCur[x + 2] - (int)gCur[x]) <= 28);
+        const bool vDotted =
+            (y >= 2 && y + 2 < h &&
+             std::abs((int)gray.ptr<uchar>(y - 2)[x] - (int)gCur[x]) <= 28 &&
+             std::abs((int)gray.ptr<uchar>(y + 2)[x] - (int)gCur[x]) <= 28);
+        if (!hDotted && !vDotted) ++impulse;
+      }
     }
   }
   return total > 0 ? (double)impulse / (double)total : 0.0;
@@ -1631,8 +1653,18 @@ inline cv::Mat maybeDenoiseSpeckle(const cv::Mat& bgr, PreprocessInfo* info) {
       if (std::abs((int)gNext[x] - mv) <= 22) ++agree;
       if (std::abs((int)gNext[x + 1] - mv) <= 22) ++agree;
       if (agree == 8) {
-        mp[x] = 255;
-        ++impulse;
+        const bool hDotted =
+            (x >= 2 && x + 2 < w &&
+             std::abs((int)gCur[x - 2] - (int)gCur[x]) <= 28 &&
+             std::abs((int)gCur[x + 2] - (int)gCur[x]) <= 28);
+        const bool vDotted =
+            (y >= 2 && y + 2 < h &&
+             std::abs((int)gray.ptr<uchar>(y - 2)[x] - (int)gCur[x]) <= 28 &&
+             std::abs((int)gray.ptr<uchar>(y + 2)[x] - (int)gCur[x]) <= 28);
+        if (!hDotted && !vDotted) {
+          mp[x] = 255;
+          ++impulse;
+        }
       }
     }
   }

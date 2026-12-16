@@ -54,6 +54,35 @@ bool hasStrongWiredGrid(const cv::Mat& bgr) {
   cv::morphologyEx(dark, vMask, cv::MORPH_OPEN,
                    cv::getStructuringElement(cv::MORPH_RECT, cv::Size(1, vk)));
 
+  // Also detect 1-px pitch dotted borders (e.g. Excel hairline dotted gridlines [0,255,0,255]):
+  // isolate 1-px-thin dots perpendicular to the rule axis before 3-px 1D closing so text strokes
+  // are never bridged into fake lines.
+  cv::Mat hDot = cv::Mat::zeros(h, w, CV_8U);
+  cv::Mat vDot = cv::Mat::zeros(h, w, CV_8U);
+  for (int y = 1; y + 1 < h; ++y) {
+    const uchar* dPrev = dark.ptr<uchar>(y - 1);
+    const uchar* dCur = dark.ptr<uchar>(y);
+    const uchar* dNext = dark.ptr<uchar>(y + 1);
+    uchar* hp = hDot.ptr<uchar>(y);
+    uchar* vp = vDot.ptr<uchar>(y);
+    for (int x = 1; x + 1 < w; ++x) {
+      if (!dCur[x]) continue;
+      if (!dPrev[x] && !dNext[x]) hp[x] = 255;
+      if (!dCur[x - 1] && !dCur[x + 1]) vp[x] = 255;
+    }
+  }
+  cv::Mat hDotClosed, hDotLine, vDotClosed, vDotLine;
+  cv::morphologyEx(hDot, hDotClosed, cv::MORPH_CLOSE,
+                   cv::getStructuringElement(cv::MORPH_RECT, cv::Size(3, 1)));
+  cv::morphologyEx(hDotClosed, hDotLine, cv::MORPH_OPEN,
+                   cv::getStructuringElement(cv::MORPH_RECT, cv::Size(hk, 1)));
+  cv::bitwise_or(hMask, hDotLine, hMask);
+  cv::morphologyEx(vDot, vDotClosed, cv::MORPH_CLOSE,
+                   cv::getStructuringElement(cv::MORPH_RECT, cv::Size(1, 3)));
+  cv::morphologyEx(vDotClosed, vDotLine, cv::MORPH_OPEN,
+                   cv::getStructuringElement(cv::MORPH_RECT, cv::Size(1, vk)));
+  cv::bitwise_or(vMask, vDotLine, vMask);
+
   // Collect horizontal line y-clusters spanning >= 60% of image width (or >= 75% of table span).
   auto extractSpans = [](const cv::Mat& mask, bool horizontal, int minSpanPx) {
     struct LineSpan { int pos; int a; int b; };
