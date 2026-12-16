@@ -78,7 +78,7 @@ Windows x64 离线表格识别工具（C++17 / Win32 / Direct2D），把图片�
 2. 拖入图片（PNG / JPG / BMP / WebP / TIFF / HEIC）或 PDF、`Ctrl+V` 粘贴截图，或在任意窗口按 `Ctrl+Win+V` 识别剪贴板图片。
 3. 按 `F5` 识别（首次使用会自动按需下载所选模型并校验 SHA-256，下载后可离线使用），完成后点 **导出 XLSX**、**写入 WPS** 或 **复制表格 (TSV)**。
 
-系统要求：Windows 10 1803+ / Windows 11 x64，本地推理需要 CPU 支持 AVX 指令集。软件为绿色便携版，配置存在同目录 `settings.json`，日志存在 `logs\`，支持软件内增量更新；直接删除目录即可卸载。
+系统要求：Windows 10 1803+ / Windows 11 x64（支持无 AVX 的老旧 CPU / 虚拟机，自动跳过 OpenVINO 并回退到 ONNX Runtime CPU 推理；支持 AVX / AVX2 可获得更快加速）。软件为绿色便携版，配置存在同目录 `settings.json`，日志存在 `logs\`，支持软件内增量更新；直接删除目录即可卸载。
 
 ## 命令行调用
 

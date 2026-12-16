@@ -266,11 +266,11 @@
                 <span class="engine-pill">DPAPI 本地加密</span>
               </div>
               <p class="engine-desc">
-                默认完全离线，不上传图片。需要云端识别或在无 AVX 机器上使用时，可在左侧栏切到百度 AI Studio（仅云端 OCR、表格结构仍在本地）或腾讯云表格识别 V3 / V2 / V1（支持单图多表分 Sheet）。
+                默认完全离线，不上传图片。需要云端识别或追求极轻本地占用时，可在左侧栏切到百度 AI Studio（仅云端 OCR、表格结构仍在本地）或腾讯云表格识别 V3 / V2 / V1（支持单图多表分 Sheet）。
               </p>
               <dl class="spec-dl">
                 <div><dt>密钥存储</dt><dd>Token / SecretKey 经 Windows DPAPI 加密存在程序目录 <code>settings.json</code></dd></div>
-                <div><dt>硬件要求</dt><dd>腾讯云整表模式不需要本地模型，也不要求 CPU 支持 AVX</dd></div>
+                <div><dt>硬件要求</dt><dd>腾讯云整表模式不需要本地模型与本地推理 DLL，极低配机器也可直接运行</dd></div>
               </dl>
             </div>
           </div>
@@ -525,9 +525,9 @@ Snap2Excel-PP-cli.exe --models models --list images.txt --styled --out-dir out</
               <ul class="req-list">
                 <li><strong>系统</strong>：Windows 10 1803+ / Windows 11（64 位）</li>
                 <li><strong>依赖</strong>：自带全部运行时 DLL，无需安装 Python 或 VC++ 运行库</li>
-                <li><strong>CPU</strong>：本地推理需支持 <strong>AVX</strong> 指令集（虚拟机需透传 AVX 与 XSAVE）</li>
+                <li><strong>CPU</strong>：标准 x64 即可运行（支持 <strong>AVX / AVX2</strong> 时自动启用 OpenVINO 加速）</li>
                 <li><strong>GPU</strong>：主包内置 DirectML / OpenVINO Intel GPU / Vulkan；N 卡可叠加 CUDA 12 扩展包</li>
-                <li><strong>无 AVX 机器</strong>：程序可正常启动，可切腾讯云表格识别使用</li>
+                <li><strong>无 AVX 机器</strong>：支持本地离线识别，自动跳过 OpenVINO 并回退至 ONNX Runtime CPU / GPU，也可按需切换腾讯云</li>
               </ul>
             </div>
 

@@ -10,7 +10,7 @@ Windows 10 1803+ / Windows 11 x64。发布包自带全部运行时 DLL，不需�
 
 `pdfium.dll` 和 `ggml.dll` 是普通导入，缺少会打不开程序；`onnxruntime.dll`、`llama.dll`、`mtmd.dll` 为延迟加载。
 
-- **CPU**：本地推理需要支持 **AVX / AVX2**（2011 年后的 Intel / AMD 处理器基本都有）。虚拟机或云桌面需要宿主机开启 AVX 和 XSAVE 透传。在不支持 AVX 的机器上程序会优雅回退并给出明确提示，不会直接崩溃；仅用腾讯云识图时不依赖本地推理 DLL，但读 PDF 仍需要 `pdfium.dll`。
+- **CPU**：支持标准 x64 CPU 本地离线推理。处理器支持 **AVX / AVX2**（虚拟机需透传 AVX 与 XSAVE）时自动启用 OpenVINO CPU 加速；无 AVX 的老旧 CPU 或虚拟机上会自动跳过 OpenVINO 并回退到 **ONNX Runtime CPU**（及可用的 DirectML / CUDA GPU），`llama.cpp` VLM 也会自动选择 SSE4.2 / 基础 x64 后端。仅用腾讯云识图时不依赖本地推理 DLL，但读 PDF 仍需要 `pdfium.dll`。
 - **OCR 设备**：
   - `自动`：有 CUDA 12 EP 和 N 卡时优先 CUDA，否则用 OpenVINO FP32 + ONNX Runtime CPU；
   - `仅 GPU`：主包自带 DirectML（N/A/I 卡均可），N 卡需要 CUDA 12 时额外解压 `Snap2Excel-PP-cuda-ocr.zip` 或直接下完整 CUDA 包；
