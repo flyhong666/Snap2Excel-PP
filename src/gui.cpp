@@ -1123,6 +1123,7 @@ struct AppState {
   IWICImagingFactory* wic = nullptr;
   ID2D1Bitmap* previewBmp = nullptr;
   std::wstring imagePath;
+  std::vector<std::wstring> batchQueue;   // multi-file / folder batch recognition queue
   std::wstring tempClipboardFile;
   struct PdfCachedPage {
     int pageIndex = 0;
@@ -1666,6 +1667,7 @@ const std::vector<ModelChoice> g_preprocessModeChoices = {
 void layoutUI();
 void layoutModals();
 void loadImageFromPath(const std::wstring& path, bool keepPdfPageRange = false);
+void loadBatchPaths(const std::vector<std::wstring>& paths);
 void startRecognition();
 void ensureAnimTimer();
 void setInfoBar(InfoSeverity sev, const std::wstring& msg);
@@ -1731,7 +1733,7 @@ class FluentDropTarget final : public IDropTarget {
 
   HRESULT STDMETHODCALLTYPE DragEnter(IDataObject* pDataObj, DWORD, POINTL,
                                       DWORD* pdwEffect) override {
-    canAccept_ = extractFirstImage(pDataObj, nullptr);
+    canAccept_ = extractSupportedPaths(pDataObj, nullptr);
     if (pdwEffect) *pdwEffect = canAccept_ ? DROPEFFECT_COPY : DROPEFFECT_NONE;
     if (g && g->dragOver != canAccept_) {
       g->dragOver = canAccept_;
@@ -1756,19 +1758,19 @@ class FluentDropTarget final : public IDropTarget {
 
   HRESULT STDMETHODCALLTYPE Drop(IDataObject* pDataObj, DWORD, POINTL,
                                  DWORD* pdwEffect) override {
-    std::wstring path;
-    bool ok = extractFirstImage(pDataObj, &path);
+    std::vector<std::wstring> paths;
+    bool ok = extractSupportedPaths(pDataObj, &paths);
     if (pdwEffect) *pdwEffect = ok ? DROPEFFECT_COPY : DROPEFFECT_NONE;
     if (g) {
       g->dragOver = false;
       if (ok && !g->busy) {
-        loadImageFromPath(path);
+        loadBatchPaths(paths);
         if (g->autoRecognize && !g->imagePath.empty()) startRecognition();
       } else if (ok && g->busy) {
         setInfoBar(InfoSeverity::Warning, L"正在识别中，请先取消或等待当前任务完成。");
       } else {
         setInfoBar(InfoSeverity::Warning,
-                   L"不支持的文件格式，请拖入 PNG / JPG / BMP / WebP / TIFF 图片或 PDF 文档。");
+                   L"不支持的文件格式，请拖入 PNG / JPG / BMP / WebP / TIFF 图片、PDF 文档或包含它们的文件夹。");
       }
       InvalidateRect(g->hwnd, nullptr, FALSE);
     }
@@ -1776,7 +1778,7 @@ class FluentDropTarget final : public IDropTarget {
   }
 
  private:
-  bool extractFirstImage(IDataObject* pDataObj, std::wstring* outPath) {
+  bool extractSupportedPaths(IDataObject* pDataObj, std::vector<std::wstring>* outPaths) {
     if (!pDataObj) return false;
     FORMATETC fmt = {CF_HDROP, nullptr, DVASPECT_CONTENT, -1, TYMED_HGLOBAL};
     STGMEDIUM stg{};
@@ -1787,15 +1789,37 @@ class FluentDropTarget final : public IDropTarget {
       UINT count = DragQueryFileW(hDrop, 0xFFFFFFFF, nullptr, 0);
       for (UINT i = 0; i < count; ++i) {
         UINT len = DragQueryFileW(hDrop, i, nullptr, 0);
-        if (len > 0) {
-          std::wstring p(len + 1, L'\0');
-          DragQueryFileW(hDrop, i, p.data(), len + 1);
-          p.resize(len);
-          if (isSupportedImagePath(p)) {
-            if (outPath) *outPath = std::move(p);
-            found = true;
-            break;
+        if (len == 0) continue;
+        std::wstring p(len + 1, L'\0');
+        DragQueryFileW(hDrop, i, p.data(), len + 1);
+        p.resize(len);
+        const DWORD attr = GetFileAttributesW(p.c_str());
+        if (attr != INVALID_FILE_ATTRIBUTES && (attr & FILE_ATTRIBUTE_DIRECTORY)) {
+          std::vector<std::wstring> dirFiles;
+          WIN32_FIND_DATAW fd{};
+          std::wstring pattern = p;
+          if (!pattern.empty() && pattern.back() != L'\\' && pattern.back() != L'/') {
+            pattern.push_back(L'\\');
           }
+          HANDLE hf = FindFirstFileW((pattern + L"*").c_str(), &fd);
+          if (hf != INVALID_HANDLE_VALUE) {
+            do {
+              if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) continue;
+              std::wstring full = pattern + fd.cFileName;
+              if (isSupportedImagePath(full)) dirFiles.push_back(std::move(full));
+            } while (FindNextFileW(hf, &fd));
+            FindClose(hf);
+          }
+          std::sort(dirFiles.begin(), dirFiles.end());
+          if (!dirFiles.empty()) {
+            found = true;
+            if (!outPaths) break;
+            for (auto& df : dirFiles) outPaths->push_back(std::move(df));
+          }
+        } else if (isSupportedImagePath(p)) {
+          found = true;
+          if (!outPaths) break;
+          outPaths->push_back(std::move(p));
         }
       }
       GlobalUnlock(stg.hGlobal);
@@ -6277,6 +6301,7 @@ void clearImage() {
     g->tempClipboardFile.clear();
   }
   g->imagePath.clear();
+  g->batchQueue.clear();
   g->imgPixelW = g->imgPixelH = 0;
   g->pdfPageCount = 0;
   g->pdfCurrentPage = 0;
@@ -6472,12 +6497,29 @@ void pasteImageFromClipboard() {
 // ---------------------------------------------------------------------------
 // Dialogs (Modern COM Shell File Dialogs)
 // ---------------------------------------------------------------------------
+void loadBatchPaths(const std::vector<std::wstring>& paths) {
+  if (paths.empty()) return;
+  loadImageFromPath(paths[0]);
+  if (paths.size() > 1) {
+    g->batchQueue = paths;
+    setInfoBar(InfoSeverity::Info,
+               L"已加入批量队列（共 " + std::to_wstring(paths.size()) +
+                   L" 个文件），点击「开始识别」将依次识别并合并为多工作表。");
+  } else {
+    g->batchQueue.clear();
+  }
+}
+
 void openImageDialog() {
   IFileOpenDialog* dlg = nullptr;
   if (FAILED(CoCreateInstance(CLSID_FileOpenDialog, nullptr, CLSCTX_INPROC_SERVER,
                               IID_PPV_ARGS(&dlg)))) {
     setInfoBar(InfoSeverity::Error, L"无法打开文件选择对话框。");
     return;
+  }
+  DWORD opts = 0;
+  if (SUCCEEDED(dlg->GetOptions(&opts))) {
+    dlg->SetOptions(opts | FOS_ALLOWMULTISELECT);
   }
   COMDLG_FILTERSPEC filters[] = {
       {L"图片和 PDF 文件 (*.png;*.jpg;*.bmp;*.webp;*.tif;*.pdf)",
@@ -6487,23 +6529,34 @@ void openImageDialog() {
        L"*.png;*.jpg;*.jpeg;*.bmp;*.webp;*.tif;*.tiff"},
       {L"所有文件 (*.*)", L"*.*"},
   };
-  dlg->SetTitle(L"选择要识别的表格图片或 PDF");
+  dlg->SetTitle(L"选择要识别的表格图片或 PDF（支持多选批量识别）");
   dlg->SetFileTypes(ARRAYSIZE(filters), filters);
   if (SUCCEEDED(dlg->Show(g->hwnd))) {
-    IShellItem* item = nullptr;
-    if (FAILED(dlg->GetResult(&item))) {
+    IShellItemArray* items = nullptr;
+    if (FAILED(dlg->GetResults(&items))) {
       setInfoBar(InfoSeverity::Error, L"无法读取所选文件。");
     } else {
-      PWSTR path = nullptr;
-      if (FAILED(item->GetDisplayName(SIGDN_FILESYSPATH, &path))) {
-        setInfoBar(InfoSeverity::Error, L"无法读取所选文件的路径。");
-      } else {
-        std::wstring wpath = path;
-        CoTaskMemFree(path);
-        loadImageFromPath(wpath);
+      DWORD count = 0;
+      items->GetCount(&count);
+      std::vector<std::wstring> selected;
+      selected.reserve(count);
+      for (DWORD i = 0; i < count; ++i) {
+        IShellItem* item = nullptr;
+        if (SUCCEEDED(items->GetItemAt(i, &item))) {
+          PWSTR path = nullptr;
+          if (SUCCEEDED(item->GetDisplayName(SIGDN_FILESYSPATH, &path))) {
+            std::wstring wpath = path;
+            CoTaskMemFree(path);
+            if (isSupportedImagePath(wpath)) selected.push_back(std::move(wpath));
+          }
+          release(item);
+        }
+      }
+      release(items);
+      if (!selected.empty()) {
+        loadBatchPaths(selected);
         if (g->autoRecognize && !g->imagePath.empty()) startRecognition();
       }
-      release(item);
     }
   }
   release(dlg);
@@ -6744,6 +6797,8 @@ void startRecognition() {
   }
 
   std::string image8 = wideToUtf8(g->imagePath);
+  std::vector<std::wstring> batchFiles = g->batchQueue;
+  if (batchFiles.empty()) batchFiles.push_back(g->imagePath);
 
   g->busy = true;
   g->cancel = false;
@@ -6798,7 +6853,7 @@ void startRecognition() {
 
   if (g->worker.joinable()) g->worker.join();
   const std::wstring modelsDir = g->modelsDir;
-  g->worker = std::thread([dirs, image8, missingModels, modelsDir, expectDownload]() {
+  g->worker = std::thread([dirs, image8, batchFiles, missingModels, modelsDir, expectDownload]() {
     try {
       auto postProgress = [](ProgressPhase phase, int pct, const std::wstring& stage) {
         auto* upd = new ProgressUpdate{pct, phase, stage};
@@ -6889,7 +6944,8 @@ void startRecognition() {
       tr::Recognizer* rec;
       {
         std::lock_guard<std::mutex> lock(g->recMutex);
-        const bool wantReuse = (g->modelCachePolicy != kModelCacheReleaseNow);
+        const bool wantReuse = (g->modelCachePolicy != kModelCacheReleaseNow) ||
+                               (batchFiles.size() > 1);
         if (!g->cachedRec || !g->cachedDirs.sameModels(dirs)) {
           g->cachedRec = std::make_unique<tr::Recognizer>(dirs, provision, wantReuse);
           g->cachedDirs = dirs;
@@ -6919,8 +6975,48 @@ void startRecognition() {
         g->cachedRec->setProvision(provision);
         rec = g->cachedRec.get();
       }
-      TR_LOG_INFO("gui", "recognize start path=%s algo=%d", image8.c_str(), (int)dirs.tableAlgorithm);
-      std::vector<tr::TableResult> results = rec->run(image8, recProgress, &g->cancel);
+      std::vector<tr::TableResult> results;
+      if (batchFiles.size() <= 1) {
+        TR_LOG_INFO("gui", "recognize start path=%s algo=%d", image8.c_str(), (int)dirs.tableAlgorithm);
+        results = rec->run(image8, recProgress, &g->cancel);
+      } else {
+        TR_LOG_INFO("gui", "batch recognize start files=%zu algo=%d", batchFiles.size(), (int)dirs.tableAlgorithm);
+        std::string lastErr;
+        for (size_t bi = 0; bi < batchFiles.size(); ++bi) {
+          if (g->cancel) throw tr::Cancelled{};
+          const std::wstring& bf = batchFiles[bi];
+          const std::wstring fname = fileNameFromPath(bf);
+          std::wstring stem = fname;
+          const size_t dot = stem.find_last_of(L'.');
+          if (dot != std::wstring::npos && dot > 0) stem = stem.substr(0, dot);
+          const int pctLo = (int)((bi * 100) / batchFiles.size());
+          const int pctHi = (int)(((bi + 1) * 100) / batchFiles.size());
+          const std::wstring prefix = L"[" + std::to_wstring(bi + 1) + L"/" +
+                                      std::to_wstring(batchFiles.size()) + L"] " + fname + L" · ";
+          auto batchProgress = [&](int subPct, const std::wstring& stage) {
+            const int mapped = pctLo + (std::clamp(subPct, 0, 100) * std::max(1, pctHi - pctLo)) / 100;
+            recProgress(std::clamp(mapped, 0, 100), prefix + stage);
+          };
+          try {
+            std::vector<tr::TableResult> one = rec->run(wideToUtf8(bf), batchProgress, &g->cancel);
+            for (size_t ti = 0; ti < one.size(); ++ti) {
+              if (one[ti].sheetName.empty() || one[ti].sheetName == "Sheet1") {
+                one[ti].sheetName = wideToUtf8(stem) +
+                                    (one.size() > 1 ? ("-" + std::to_string(ti + 1)) : "");
+              }
+              results.push_back(std::move(one[ti]));
+            }
+          } catch (const tr::Cancelled&) {
+            throw;
+          } catch (const std::exception& fe) {
+            lastErr = fe.what();
+            TR_LOG_WARN("gui", "batch file failed idx=%zu err=%s", bi, fe.what());
+          }
+        }
+        if (results.empty()) {
+          throw std::runtime_error(lastErr.empty() ? "批量识别未检测到有效表格" : lastErr);
+        }
+      }
       TR_LOG_INFO("gui", "recognize done tables=%zu", results.size());
       auto* payload = new std::vector<tr::TableResult>(std::move(results));
       if (!PostMessageW(g->hwnd, WM_APP_DONE, 0, (LPARAM)payload)) delete payload;
