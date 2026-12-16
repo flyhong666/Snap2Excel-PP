@@ -509,17 +509,11 @@ std::string assembleCellGlyphs(const std::vector<const Glyph*>& cellGlyphs) {
   return out;
 }
 
-bool extractVectorGridTable(FPDF_PAGE page, double pageH, const std::vector<Glyph>& glyphs,
-                            int pageNum1Based, PdfTextTable* out) {
-  std::vector<VecSeg> hSegs, vSegs;
-  const int objCount = FPDFPage_CountObjects(page);
-  const Affine2D ident;
-  for (int i = 0; i < objCount; ++i) {
-    collectObjectSegments(FPDFPage_GetObject(page, i), ident, pageH, &hSegs, &vSegs, 0);
-  }
+bool extractVectorGridComponent(const std::vector<VecSeg>& hSegs, const std::vector<VecSeg>& vSegs,
+                                double pageW, double pageH, const std::vector<Glyph>& glyphs,
+                                int pageNum1Based, PdfTextTable* out, PdfNormRect* outBox) {
   if (hSegs.size() < 3 || vSegs.size() < 3) return false;
 
-  // Estimate table span from the union of vector segments.
   double minX = 1e18, maxX = -1e18, minY = 1e18, maxY = -1e18;
   for (const auto& s : hSegs) {
     minX = std::min(minX, s.a);
@@ -670,8 +664,122 @@ bool extractVectorGridTable(FPDF_PAGE page, double pageH, const std::vector<Glyp
   for (int r = 0; r < R; ++r) tbl.rowPx[(size_t)r] = std::max(10.0, ys[(size_t)(r + 1)] - ys[(size_t)r]);
   tbl.pageStart = pageNum1Based;
   tbl.pageEnd = pageNum1Based;
-  *out = std::move(tbl);
+  if (out) *out = std::move(tbl);
+  if (outBox && pageW > 0.0 && pageH > 0.0) {
+    outBox->x0 = std::clamp(xs.front() / pageW, 0.0, 1.0);
+    outBox->y0 = std::clamp(ys.front() / pageH, 0.0, 1.0);
+    outBox->x1 = std::clamp(xs.back() / pageW, 0.0, 1.0);
+    outBox->y1 = std::clamp(ys.back() / pageH, 0.0, 1.0);
+  }
   return true;
+}
+
+// Extracts all independent wired vector tables on a page by clustering intersecting
+// horizontal/vertical segments into connected components (filtering out isolated page
+// header/footer rules, underlines, and chart axes, and preventing prose between two
+// tables from being swallowed into a single merged bounding box).
+void extractVectorGridTables(FPDF_PAGE page, double pageW, double pageH,
+                             const std::vector<Glyph>& glyphs, int pageNum1Based,
+                             std::vector<PdfTextTable>* outTables,
+                             std::vector<PdfNormRect>* outBoxes) {
+  std::vector<VecSeg> hSegs, vSegs;
+  const int objCount = FPDFPage_CountObjects(page);
+  const Affine2D ident;
+  for (int i = 0; i < objCount; ++i) {
+    collectObjectSegments(FPDFPage_GetObject(page, i), ident, pageH, &hSegs, &vSegs, 0);
+  }
+  if (hSegs.size() < 3 || vSegs.size() < 3) return;
+
+  auto crosses = [](const VecSeg& h, const VecSeg& v) {
+    return v.coord >= h.a - 4.0 && v.coord <= h.b + 4.0 &&
+           h.coord >= v.a - 4.0 && h.coord <= v.b + 4.0;
+  };
+
+  // Filter out isolated lines (header/footer rules, underlines, standalone axes).
+  std::vector<VecSeg> kh, kv;
+  for (const auto& h : hSegs) {
+    int cnt = 0;
+    for (const auto& v : vSegs) {
+      if (crosses(h, v) && ++cnt >= 2) break;
+    }
+    if (cnt >= 2) kh.push_back(h);
+  }
+  for (const auto& v : vSegs) {
+    int cnt = 0;
+    for (const auto& h : kh) {
+      if (crosses(h, v) && ++cnt >= 2) break;
+    }
+    if (cnt >= 2) kv.push_back(v);
+  }
+  if (kh.size() < 3 || kv.size() < 3) return;
+
+  // Connected components over [0..kh.size()-1] (H) and [kh.size()..kh.size()+kv.size()-1] (V).
+  const size_t nH = kh.size();
+  const size_t nV = kv.size();
+  std::vector<size_t> par(nH + nV);
+  for (size_t i = 0; i < par.size(); ++i) par[i] = i;
+  auto findP = [&](size_t x) {
+    while (par[x] != x) {
+      par[x] = par[par[x]];
+      x = par[x];
+    }
+    return x;
+  };
+  auto uniteP = [&](size_t a, size_t b) {
+    a = findP(a);
+    b = findP(b);
+    if (a != b) par[b] = a;
+  };
+  for (size_t i = 0; i < nH; ++i) {
+    for (size_t j = 0; j < nV; ++j) {
+      if (crosses(kh[i], kv[j])) uniteP(i, nH + j);
+    }
+  }
+
+  struct Comp {
+    std::vector<VecSeg> hs;
+    std::vector<VecSeg> vs;
+    double minY = 1e18;
+    double minX = 1e18;
+  };
+  std::vector<size_t> rootToIdx(nH + nV, (size_t)-1);
+  std::vector<Comp> comps;
+  for (size_t i = 0; i < nH; ++i) {
+    const size_t rt = findP(i);
+    if (rootToIdx[rt] == (size_t)-1) {
+      rootToIdx[rt] = comps.size();
+      comps.emplace_back();
+    }
+    Comp& cp = comps[rootToIdx[rt]];
+    cp.hs.push_back(kh[i]);
+    cp.minY = std::min(cp.minY, kh[i].coord);
+    cp.minX = std::min(cp.minX, kh[i].a);
+  }
+  for (size_t j = 0; j < nV; ++j) {
+    const size_t rt = findP(nH + j);
+    if (rootToIdx[rt] == (size_t)-1) {
+      rootToIdx[rt] = comps.size();
+      comps.emplace_back();
+    }
+    Comp& cp = comps[rootToIdx[rt]];
+    cp.vs.push_back(kv[j]);
+    cp.minY = std::min(cp.minY, kv[j].a);
+    cp.minX = std::min(cp.minX, kv[j].coord);
+  }
+
+  std::sort(comps.begin(), comps.end(), [](const Comp& a, const Comp& b) {
+    if (std::fabs(a.minY - b.minY) > 10.0) return a.minY < b.minY;
+    return a.minX < b.minX;
+  });
+
+  for (const auto& cp : comps) {
+    PdfTextTable tbl;
+    PdfNormRect box;
+    if (extractVectorGridComponent(cp.hs, cp.vs, pageW, pageH, glyphs, pageNum1Based, &tbl, &box)) {
+      if (outTables) outTables->push_back(std::move(tbl));
+      if (outBoxes) outBoxes->push_back(box);
+    }
+  }
 }
 
 bool isGenericPageFooter(const std::string& s) {
@@ -688,77 +796,218 @@ bool isGenericPageFooter(const std::string& s) {
   return hasDigit && onlyPageChars && (t.find('/') != std::string::npos || t.find('-') != std::string::npos);
 }
 
-bool extractWirelessTextTable(const std::vector<Glyph>& glyphs, int pageNum1Based,
-                              PdfTextTable* out) {
+bool hasProsePunctuation(const std::string& s) {
+  return s.find("。") != std::string::npos || s.find("！") != std::string::npos ||
+         s.find("？") != std::string::npos || s.find("；") != std::string::npos ||
+         s.find(". ") != std::string::npos;
+}
+
+bool isListMarker(const std::string& s) {
+  const std::string t = trim(s);
+  if (t.empty() || t.size() > 10) return false;
+  if (t == "-" || t == "*" || t == "•" || t == "·" || t == "●" || t == "▪") return true;
+  // Numbered markers like "1.", "2)", "(1)", "1.1", "一、"
+  if (t.find("、") != std::string::npos && t.size() <= 9) return true;
+  bool allMarker = true;
+  bool hasDigit = false;
+  for (char c : t) {
+    if (c >= '0' && c <= '9') hasDigit = true;
+    else if (c != '.' && c != ')' && c != '(' && c != '-') allMarker = false;
+  }
+  return hasDigit && allMarker;
+}
+
+bool isProseOrBulletLine(const std::vector<Seg>& segs) {
+  if (segs.size() < 2) return true;
+  // Bullet/numbered list item: short marker + long prose body
+  if (segs.size() == 2 && isListMarker(segs[0].text) &&
+      (segs[1].text.size() > 36 || hasProsePunctuation(segs[1].text))) {
+    return true;
+  }
+  // Any segment that is clearly a long narrative sentence
+  int sentencePunct = 0;
+  for (const auto& sg : segs) {
+    if (sg.text.size() > 84 &&
+        (hasProsePunctuation(sg.text) || sg.text.find("，") != std::string::npos ||
+         sg.text.find(", ") != std::string::npos)) {
+      return true;
+    }
+    if (hasProsePunctuation(sg.text)) ++sentencePunct;
+  }
+  if (sentencePunct >= 2) return true;
+  return false;
+}
+
+bool extractWirelessTextTable(const std::vector<Glyph>& glyphs, double pageW, double pageH,
+                              int pageNum1Based, const std::vector<PdfNormRect>& excludeBoxes,
+                              PdfTextTable* out, PdfNormRect* outBox) {
   if (glyphs.size() < 12) return false;
-  std::vector<Line> lines = clusterLines(glyphs, 3.0);
+  std::vector<Glyph> filtered;
+  filtered.reserve(glyphs.size());
+  for (const auto& g : glyphs) {
+    const double nx = 0.5 * (g.x0 + g.x1) / std::max(1.0, pageW);
+    const double ny = g.yc / std::max(1.0, pageH);
+    bool inEx = false;
+    for (const auto& eb : excludeBoxes) {
+      if (nx >= eb.x0 - 0.005 && nx <= eb.x1 + 0.005 &&
+          ny >= eb.y0 - 0.005 && ny <= eb.y1 + 0.005) {
+        inEx = true;
+        break;
+      }
+    }
+    if (!inEx) filtered.push_back(g);
+  }
+  if (filtered.size() < 12) return false;
+
+  std::vector<Line> lines = clusterLines(std::move(filtered), 3.0);
   if (lines.size() < 3) return false;
 
-  // Collect multi-column candidate lines (at least 2 separated segments).
-  std::vector<size_t> tabLineIdx;
+  std::vector<double> ys(lines.size(), 0.0);
+  for (size_t i = 0; i < lines.size(); ++i) ys[i] = lineY(lines[i]);
+  std::vector<double> dys;
+  for (size_t i = 1; i < ys.size(); ++i) {
+    double d = ys[i] - ys[i - 1];
+    if (d > 4.0 && d < 60.0) dys.push_back(d);
+  }
+  double medDy = 14.0;
+  if (!dys.empty()) {
+    std::sort(dys.begin(), dys.end());
+    medDy = std::clamp(dys[dys.size() / 2], 8.0, 26.0);
+  }
+  const double maxRowGap = std::max(32.0, medDy * 2.8);
+
+  // Group contiguous multi-column candidate lines so scattered headers/bullets/footers
+  // across a prose page are never stitched into a fake table.
+  std::vector<std::vector<size_t>> runs;
+  std::vector<size_t> curRun;
   for (size_t i = 0; i < lines.size(); ++i) {
     const std::string joined = lineJoined(lines[i]);
-    if (isGenericPageFooter(joined)) continue;
-    const std::vector<Seg> segs = splitSegs(lines[i], 10.0);
-    if (segs.size() >= 2) tabLineIdx.push_back(i);
-  }
-  if (tabLineIdx.size() < 3) return false;
-
-  double lo = 1e18, hi = -1e18;
-  for (size_t idx : tabLineIdx) {
-    for (const auto& g : lines[idx]) {
-      lo = std::min(lo, g.x0);
-      hi = std::max(hi, g.x1);
+    if (isGenericPageFooter(joined) || isNoise(joined)) {
+      if (!curRun.empty()) {
+        runs.push_back(std::move(curRun));
+        curRun.clear();
+      }
+      continue;
     }
-  }
-  if (!(hi > lo + 40.0)) return false;
-  const int N = (int)std::ceil(hi - lo) + 1;
-  if (N <= 0 || N > 200000) return false;
-
-  std::vector<char> occ((size_t)N, 0);
-  for (size_t idx : tabLineIdx) {
-    for (const auto& g : lines[idx]) {
-      int a = std::clamp((int)(g.x0 - lo), 0, N - 1);
-      int b = std::clamp((int)(g.x1 - lo), 0, N - 1);
-      for (int k = a; k <= b; ++k) occ[(size_t)k] = 1;
+    const std::vector<Seg> segs = splitSegs(lines[i], 12.0);
+    const bool isCand = (segs.size() >= 2 && !isProseOrBulletLine(segs));
+    if (!isCand) {
+      // A full-width prose line breaks the contiguous table run.
+      double lMin = 1e18, lMax = -1e18;
+      for (const auto& g : lines[i]) {
+        lMin = std::min(lMin, g.x0);
+        lMax = std::max(lMax, g.x1);
+      }
+      if (!curRun.empty() && ((lMax - lMin) > pageW * 0.42 || hasProsePunctuation(joined))) {
+        runs.push_back(std::move(curRun));
+        curRun.clear();
+      }
+      continue;
     }
-  }
-
-  std::vector<double> bounds;
-  bounds.push_back(lo - 1.0);
-  int k = 0;
-  while (k < N) {
-    if (!occ[(size_t)k]) {
-      int j = k;
-      while (j < N && !occ[(size_t)j]) ++j;
-      if (j - k >= 8 && k > 0 && j < N) bounds.push_back(lo + (k + j) / 2.0);
-      k = j;
-    } else {
-      ++k;
+    if (!curRun.empty() && ys[i] - ys[curRun.back()] > maxRowGap) {
+      runs.push_back(std::move(curRun));
+      curRun.clear();
     }
+    curRun.push_back(i);
   }
-  bounds.push_back(hi + 1.0);
-  const int ncols = (int)bounds.size() - 1;
-  if (ncols < 2 || ncols > 25) return false;
+  if (!curRun.empty()) runs.push_back(std::move(curRun));
 
-  PdfTextTable tbl;
-  tbl.colPx.assign((size_t)ncols, 60.0);
-  for (int c = 0; c < ncols; ++c) {
-    const double w = bounds[(size_t)(c + 1)] - bounds[(size_t)c];
-    if (w > 1.0 && w < 2000.0) tbl.colPx[(size_t)c] = w;
+  // Evaluate runs from largest to smallest and return the strongest valid wireless table.
+  std::sort(runs.begin(), runs.end(),
+            [](const std::vector<size_t>& a, const std::vector<size_t>& b) {
+              return a.size() > b.size();
+            });
+
+  for (const auto& tabLineIdx : runs) {
+    if (tabLineIdx.size() < 3) continue;
+
+    double lo = 1e18, hi = -1e18, yMin = 1e18, yMax = -1e18;
+    for (size_t idx : tabLineIdx) {
+      for (const auto& g : lines[idx]) {
+        lo = std::min(lo, g.x0);
+        hi = std::max(hi, g.x1);
+        yMin = std::min(yMin, g.y0 - g.fs);
+        yMax = std::max(yMax, g.y0 + 2.0);
+      }
+    }
+    if (!(hi > lo + 60.0)) continue;
+    const int N = (int)std::ceil(hi - lo) + 1;
+    if (N <= 0 || N > 200000) continue;
+
+    std::vector<char> occ((size_t)N, 0);
+    for (size_t idx : tabLineIdx) {
+      for (const auto& g : lines[idx]) {
+        int a = std::clamp((int)(g.x0 - lo), 0, N - 1);
+        int b = std::clamp((int)(g.x1 - lo), 0, N - 1);
+        for (int k = a; k <= b; ++k) occ[(size_t)k] = 1;
+      }
+    }
+
+    std::vector<double> bounds;
+    bounds.push_back(lo - 1.0);
+    int k = 0;
+    while (k < N) {
+      if (!occ[(size_t)k]) {
+        int j = k;
+        while (j < N && !occ[(size_t)j]) ++j;
+        if (j - k >= 10 && k > 0 && j < N) bounds.push_back(lo + (k + j) / 2.0);
+        k = j;
+      } else {
+        ++k;
+      }
+    }
+    bounds.push_back(hi + 1.0);
+    const int ncols = (int)bounds.size() - 1;
+    if (ncols < 2 || ncols > 25) continue;
+
+    PdfTextTable tbl;
+    tbl.colPx.assign((size_t)ncols, 60.0);
+    for (int c = 0; c < ncols; ++c) {
+      const double w = bounds[(size_t)(c + 1)] - bounds[(size_t)c];
+      if (w > 1.0 && w < 2000.0) tbl.colPx[(size_t)c] = w;
+    }
+    int totalFilled = 0;
+    int proseLikeRows = 0;
+    size_t col1LenSum = 0;
+    for (size_t idx : tabLineIdx) {
+      std::vector<std::string> row = assignLine(lines[idx], bounds);
+      int nonEmpty = 0;
+      bool rowProse = false;
+      for (const auto& cell : row) {
+        if (!cell.empty()) {
+          ++nonEmpty;
+          if (cell.size() > 65 &&
+              (hasProsePunctuation(cell) || cell.find("，") != std::string::npos)) {
+            rowProse = true;
+          }
+        }
+      }
+      if (nonEmpty >= 2) {
+        totalFilled += nonEmpty;
+        if (rowProse) ++proseLikeRows;
+        if (ncols == 2) col1LenSum += row[1].size();
+        tbl.grid.push_back(std::move(row));
+      }
+    }
+    if (tbl.grid.size() < 3) continue;
+    const double fillRatio = (double)totalFilled / (double)(tbl.grid.size() * (size_t)ncols);
+    if (fillRatio < 0.55) continue;
+    if (ncols == 2) {
+      if (proseLikeRows * 5 > (int)tbl.grid.size() * 2) continue;
+      if (col1LenSum / tbl.grid.size() > 75) continue;
+    }
+    tbl.pageStart = pageNum1Based;
+    tbl.pageEnd = pageNum1Based;
+    if (out) *out = std::move(tbl);
+    if (outBox && pageW > 0.0 && pageH > 0.0) {
+      outBox->x0 = std::clamp(lo / pageW, 0.0, 1.0);
+      outBox->y0 = std::clamp(yMin / pageH, 0.0, 1.0);
+      outBox->x1 = std::clamp(hi / pageW, 0.0, 1.0);
+      outBox->y1 = std::clamp(yMax / pageH, 0.0, 1.0);
+    }
+    return true;
   }
-  for (size_t idx : tabLineIdx) {
-    std::vector<std::string> row = assignLine(lines[idx], bounds);
-    int nonEmpty = 0;
-    for (const auto& cell : row)
-      if (!cell.empty()) ++nonEmpty;
-    if (nonEmpty >= 2) tbl.grid.push_back(std::move(row));
-  }
-  if (tbl.grid.size() < 3) return false;
-  tbl.pageStart = pageNum1Based;
-  tbl.pageEnd = pageNum1Based;
-  *out = std::move(tbl);
-  return true;
+  return false;
 }
 
 }  // namespace
@@ -813,6 +1062,7 @@ bool extractPdfTextTables(const std::string& utf8Path, const std::string& passwo
 
     FPDF_TEXTPAGE tp = FPDFText_LoadPage(page);
     if (!tp) continue;
+    const double W = std::max(1.0, (double)FPDF_GetPageWidthF(page));
     const double H = (double)FPDF_GetPageHeightF(page);
     std::vector<Glyph> glyphs = loadPageGlyphs(tp, H);
     FPDFText_ClosePage(tp);
@@ -831,12 +1081,20 @@ bool extractPdfTextTables(const std::string& utf8Path, const std::string& passwo
     if (hi < 0) {
       // Non-bank-statement electronic PDF: try vector-grid extraction first, then
       // general wireless column-gutter projection.
-      PdfTextTable genTbl;
-      if (extractVectorGridTable(page, H, glyphs, p + 1, &genTbl) ||
-          extractWirelessTextTable(glyphs, p + 1, &genTbl)) {
-        // Stitch consecutive compatible pages with identical column count and repeated header.
+      std::vector<PdfTextTable> pageTables;
+      std::vector<PdfNormRect> wiredBoxes;
+      extractVectorGridTables(page, W, H, glyphs, p + 1, &pageTables, &wiredBoxes);
+      if (pageTables.empty()) {
+        PdfTextTable wirelessTbl;
+        PdfNormRect wBox;
+        if (extractWirelessTextTable(glyphs, W, H, p + 1, wiredBoxes, &wirelessTbl, &wBox)) {
+          pageTables.push_back(std::move(wirelessTbl));
+        }
+      }
+      for (auto& genTbl : pageTables) {
+        // Stitch consecutive compatible single-table pages with identical column count.
         bool stitched = false;
-        if (!generalTables.empty()) {
+        if (pageTables.size() == 1 && !generalTables.empty()) {
           PdfTextTable& prev = generalTables.back();
           if (prev.pageEnd == p && !prev.grid.empty() && !genTbl.grid.empty() &&
               prev.grid[0].size() == genTbl.grid[0].size() && prev.spans.empty() &&
@@ -964,6 +1222,86 @@ bool extractPdfTextTables(const std::string& utf8Path, const std::string& passwo
   }
 
   return fail(L"PDF 无可用文本层表格");
+}
+
+std::vector<PdfPageLayoutInfo> inspectPdfPagesLayout(const std::string& utf8Path,
+                                                     const std::string& password,
+                                                     const std::vector<int>& pages0Based) {
+  std::vector<PdfPageLayoutInfo> results(pages0Based.size());
+  if (pages0Based.empty()) return results;
+
+  std::string bytes;
+  std::wstring ioWhy;
+  if (!readFileBytes(utf8Path, bytes, &ioWhy) || bytes.empty()) return results;
+
+  std::lock_guard<std::mutex> pdfLock(pdfiumMutex());
+  ensurePdfium();
+  FPDF_DOCUMENT doc = FPDF_LoadMemDocument(bytes.data(), (int)bytes.size(),
+                                           password.empty() ? nullptr : password.c_str());
+  if (!doc) return results;
+  struct DocGuard {
+    FPDF_DOCUMENT d;
+    ~DocGuard() { FPDF_CloseDocument(d); }
+  } dg{doc};
+
+  for (size_t pi = 0; pi < pages0Based.size(); ++pi) {
+    FPDF_PAGE page = FPDF_LoadPage(doc, pages0Based[pi]);
+    if (!page) continue;
+    struct PageGuard {
+      FPDF_PAGE pg;
+      ~PageGuard() { FPDF_ClosePage(pg); }
+    } pgGuard{page};
+
+    FPDF_TEXTPAGE tp = FPDFText_LoadPage(page);
+    if (!tp) continue;
+    const double W = std::max(1.0, (double)FPDF_GetPageWidthF(page));
+    const double H = std::max(1.0, (double)FPDF_GetPageHeightF(page));
+    std::vector<Glyph> glyphs = loadPageGlyphs(tp, H);
+    FPDFText_ClosePage(tp);
+    if (glyphs.size() < 20) continue;
+
+    PdfPageLayoutInfo& info = results[pi];
+    info.hasTextLayer = true;
+
+    std::vector<Line> lines = clusterLines(glyphs, 3.0);
+    // Bank statement pages keep full-page handling untouched.
+    bool isBankStmt = false;
+    for (const auto& ln : lines) {
+      const std::string j = lineJoined(ln);
+      if ((j.find("记账日期") != std::string::npos || j.find("交易日期") != std::string::npos) &&
+          j.find("余额") != std::string::npos) {
+        isBankStmt = true;
+        break;
+      }
+    }
+    if (isBankStmt) {
+      info.tableBoxes.push_back({0.0, 0.0, 1.0, 1.0});
+      continue;
+    }
+
+    extractVectorGridTables(page, W, H, glyphs, pages0Based[pi] + 1, nullptr, &info.tableBoxes);
+    PdfNormRect wirelessBox;
+    if (extractWirelessTextTable(glyphs, W, H, pages0Based[pi] + 1, info.tableBoxes, nullptr,
+                                 &wirelessBox)) {
+      info.tableBoxes.push_back(wirelessBox);
+    }
+
+    // Count meaningful text lines outside all detected table bounding boxes.
+    for (const auto& ln : lines) {
+      const std::string j = trim(lineJoined(ln));
+      if (j.empty() || isGenericPageFooter(j) || isNoise(j)) continue;
+      const double ny = lineY(ln) / H;
+      bool inTbl = false;
+      for (const auto& tb : info.tableBoxes) {
+        if (ny >= tb.y0 - 0.008 && ny <= tb.y1 + 0.008) {
+          inTbl = true;
+          break;
+        }
+      }
+      if (!inTbl) ++info.nonTableTextLines;
+    }
+  }
+  return results;
 }
 
 }  // namespace tr

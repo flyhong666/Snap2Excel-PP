@@ -25,6 +25,26 @@ struct PdfTextTable {
   int pageEnd = 0;                           // 1-based last source page
 };
 
+// Normalized [0..1] top-down page rectangle of a detected table region.
+struct PdfNormRect {
+  double x0 = 0.0;
+  double y0 = 0.0;
+  double x1 = 0.0;
+  double y1 = 0.0;
+};
+
+// Fast electronic-PDF page layout summary used by the rasterized table recognizer
+// to crop actual table regions (excluding surrounding prose) and skip prose-only pages.
+struct PdfPageLayoutInfo {
+  bool hasTextLayer = false;
+  std::vector<PdfNormRect> tableBoxes;  // detected table regions in [0..1] page coords
+  int nonTableTextLines = 0;            // text lines outside all tableBoxes
+};
+
+std::vector<PdfPageLayoutInfo> inspectPdfPagesLayout(const std::string& utf8Path,
+                                                     const std::string& password,
+                                                     const std::vector<int>& pages0Based);
+
 // Attempts to build clean tables from the PDF text layer. `pageRange` uses the
 // same 1-based syntax as the OCR path ("1-5,8", "2-", empty = all pages).
 // Returns true only when at least one text-layer table was reconstructed; on

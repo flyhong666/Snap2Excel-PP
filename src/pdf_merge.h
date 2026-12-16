@@ -1118,8 +1118,10 @@ inline std::vector<PdfPageTable> mergePdfPageTables(std::vector<PdfPageTable> pa
     const int accCols = acc.grid.empty() ? 0 : (int)acc.grid[0].size();
     int candCols = pt.grid.empty() ? 0 : (int)pt.grid[0].size();
 
-    bool compatible = (accCols >= 2 && candCols == accCols);
-    if (!compatible && accCols >= 3 && std::abs(accCols - candCols) == 1) {
+    // Never merge two separate tables extracted from the same PDF page.
+    const bool samePage = (acc.pageEnd > 0 && pt.pageStart > 0 && acc.pageEnd == pt.pageStart);
+    bool compatible = !samePage && (accCols >= 2 && candCols == accCols);
+    if (!samePage && !compatible && accCols >= 3 && std::abs(accCols - candCols) == 1) {
       if (alignMinorColumnDrift(acc.grid, &pt)) {
         candCols = (int)pt.grid[0].size();
         compatible = (candCols == accCols);

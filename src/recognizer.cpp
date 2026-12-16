@@ -2690,6 +2690,7 @@ std::vector<TableResult> Recognizer::run(const std::string& imagePath,
     if (pages.size() > 1) impl_->reuseModels = true;
 
     struct PreparedPdfPage {
+      cv::Mat rawBgr;
       cv::Mat bgr;
       std::wstring error;
       bool ok = false;
@@ -2724,6 +2725,7 @@ std::vector<TableResult> Recognizer::run(const std::string& imagePath,
         StageTimer ct("cleanup_pdf_page");
         raw = applyImageCleanup(raw, impl_->dirs.cleanup, /*applyCrop=*/true);
       }
+      pp.rawBgr = raw;
       {
         StageTimer pt("preprocess_pdf_page");
         pp.bgr = preprocessPdfPageImage(raw);
@@ -2744,6 +2746,13 @@ std::vector<TableResult> Recognizer::run(const std::string& imagePath,
         if (fut && fut->valid()) fut->wait();
       }
     } prefetchGuard{&prefetchAbort, &nextPageFut};
+
+    // Inspect electronic-PDF page layouts once so prose-only Word pages are skipped and
+    // mixed prose+table pages crop out each table region before running table recognition.
+    const std::vector<PdfPageLayoutInfo> pageLayouts =
+        impl_->dirs.cleanup.isActive()
+            ? std::vector<PdfPageLayoutInfo>(pages.size())
+            : inspectPdfPagesLayout(imagePath, impl_->dirs.pdf.password, pages);
 
     std::vector<PdfPageTable> collected;
     std::string firstPreprocessMode;
@@ -2790,8 +2799,38 @@ std::vector<TableResult> Recognizer::run(const std::string& imagePath,
         };
       }
 
-      std::vector<TableResult> pageResults =
-          impl_->runImage(prepared.bgr, pageProgress, cancel, /*isPdfPage=*/true);
+      const PdfPageLayoutInfo& pageLayout = pageLayouts[pi];
+      if (pageLayout.hasTextLayer && pageLayout.tableBoxes.empty() &&
+          pageLayout.nonTableTextLines >= 2) {
+        TR_LOG_INFO("pdf", "skip prose-only page=%d non_table_lines=%d", pageNum,
+                    pageLayout.nonTableTextLines);
+        continue;
+      }
+
+      std::vector<TableResult> pageResults;
+      if (pageLayout.hasTextLayer && !pageLayout.tableBoxes.empty() &&
+          (pageLayout.tableBoxes.size() > 1 || pageLayout.nonTableTextLines >= 2)) {
+        const cv::Mat& srcPage = prepared.rawBgr.empty() ? prepared.bgr : prepared.rawBgr;
+        const int imgW = srcPage.cols;
+        const int imgH = srcPage.rows;
+        const int pad = 14;
+        TR_LOG_INFO("pdf", "crop page=%d tables=%zu non_table_lines=%d", pageNum,
+                    pageLayout.tableBoxes.size(), pageLayout.nonTableTextLines);
+        for (const auto& tb : pageLayout.tableBoxes) {
+          checkCancel(cancel);
+          const int x0 = std::clamp((int)std::floor(tb.x0 * imgW) - pad, 0, std::max(0, imgW - 1));
+          const int y0 = std::clamp((int)std::floor(tb.y0 * imgH) - pad, 0, std::max(0, imgH - 1));
+          const int x1 = std::clamp((int)std::ceil(tb.x1 * imgW) + pad, x0 + 1, imgW);
+          const int y1 = std::clamp((int)std::ceil(tb.y1 * imgH) + pad, y0 + 1, imgH);
+          if (x1 - x0 < 32 || y1 - y0 < 24) continue;
+          cv::Mat tblCrop = srcPage(cv::Rect(x0, y0, x1 - x0, y1 - y0)).clone();
+          std::vector<TableResult> sub =
+              impl_->runImage(tblCrop, pageProgress, cancel, /*isPdfPage=*/true);
+          for (auto& sr : sub) pageResults.push_back(std::move(sr));
+        }
+      } else {
+        pageResults = impl_->runImage(prepared.bgr, pageProgress, cancel, /*isPdfPage=*/true);
+      }
       for (auto& trRes : pageResults) {
         if (firstPreprocessMode.empty() && !trRes.preprocessMode.empty()) {
           firstPreprocessMode = trRes.preprocessMode;
