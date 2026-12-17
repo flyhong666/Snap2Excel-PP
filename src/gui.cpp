@@ -3181,7 +3181,7 @@ void initControls() {
   addBtn(kCtrlCopyTable, L"复制表格", BtnVariant::Accent, IconKind::Copy);
   addBtn(kCtrlSendToWps, L"写入 WPS", BtnVariant::Standard, IconKind::Spreadsheet);
   setTip(kCtrlCopyTable, L"复制整张表格，可直接 Ctrl+V 粘贴到 Excel / WPS");
-  setTip(kCtrlExportXlsx, L"保存为标准 Excel (.xlsx) 工作簿文件");
+  setTip(kCtrlExportXlsx, L"导出表格识别结果为标准 Excel (.xlsx) 工作簿（另支持 Markdown / TSV / 纯表格 .docx）");
   setTip(kCtrlSendToWps, L"直接写入当前打开的 WPS 表格并自动调整列宽");
   addBtn(kCtrlTablePrev, L"", BtnVariant::Subtle, IconKind::ChevronLeft);
   addBtn(kCtrlTableNext, L"", BtnVariant::Subtle, IconKind::ChevronRight);
@@ -3224,9 +3224,9 @@ void initControls() {
 
   // Interactive image cleanup & live preview controls
   addBtn(kCtrlEditToggle, L"清理", BtnVariant::Subtle, IconKind::Sparkles);
-  addBtn(kCtrlConvertDocx, L"转 Word", BtnVariant::Subtle, IconKind::Export);
+  addBtn(kCtrlConvertDocx, L"整页转 Word", BtnVariant::Subtle, IconKind::Export);
   setTip(kCtrlConvertDocx,
-         L"将当前 PDF / 复杂文档转为 Word (.docx)，保留文字、表格、插图并尝试还原可编辑图表");
+         L"整页文档还原为 Word (.docx)：保留标题、正文段落、表格、插图与可编辑图表（与表格识别导出 Excel 相互独立）");
   setTip(kCtrlEditToggle,
          L"打开图像清理：智能涂抹去水印/红章、强力橡皮擦、裁剪旋转并实时对比预览");
   addChip(kCtrlEditModeSmart, L"智能消除",
@@ -3269,6 +3269,7 @@ void syncControlStates() {
     }
   };
 
+  const bool anyBusy = g->busy || g->docxConverting;
   const bool hasImg = !g->imagePath.empty();
   const bool hasGrid = !g->grid.empty();
   const bool paddleCloud = sourceIsPaddleCloud();
@@ -3276,9 +3277,9 @@ void syncControlStates() {
   const bool cloud = paddleCloud || tencent;
 
   const bool fullStageEdit = hasImg && g->editBarOpen;
-  setState(kCtrlOpenImage, !g->busy && !fullStageEdit, !fullStageEdit);
-  setState(kCtrlPasteImage, !g->busy && !fullStageEdit, !fullStageEdit);
-  setState(kCtrlClearImage, !g->busy && hasImg && !fullStageEdit, hasImg && !fullStageEdit);
+  setState(kCtrlOpenImage, !anyBusy && !fullStageEdit, !fullStageEdit);
+  setState(kCtrlPasteImage, !anyBusy && !fullStageEdit, !fullStageEdit);
+  setState(kCtrlClearImage, !anyBusy && hasImg && !fullStageEdit, hasImg && !fullStageEdit);
   auto shortcutSuffix = [&](ShortcutId sid) -> std::wstring {
     if (g->shortcuts[sid].empty()) return L"";
     return L" (" + hotkeyToString(g->shortcuts[sid].mods, g->shortcuts[sid].vk) + L")";
@@ -3293,8 +3294,8 @@ void syncControlStates() {
   const bool showAdv = showSidebar && g->advancedExpanded;
   const bool vlm = !tencent && algorithmUsesVlm();
   syncQuickModeFromUnderlying();
-  setState(kCtrlComboQuickMode, !g->busy, showSidebar);
-  setState(kCtrlToggleAutoRec, !g->busy, showSidebar);
+  setState(kCtrlComboQuickMode, !anyBusy, showSidebar);
+  setState(kCtrlToggleAutoRec, !anyBusy, showSidebar);
   if (Ctrl* ar = findCtrl(kCtrlToggleAutoRec)) {
     ar->checked = g->autoRecognize;
   }
@@ -3303,31 +3304,31 @@ void syncControlStates() {
     adv->label = g->advancedExpanded ? L"收起高级参数" : L"高级参数";
     adv->checked = g->advancedExpanded;
   }
-  setState(kCtrlComboAlgorithm, !g->busy && !tencent, showAdv && !tencent);
-  setState(kCtrlComboVlmDevice, !g->busy && vlm, showAdv && vlm);
-  setState(kCtrlComboOcrDevice, !g->busy && !tencent && !vlm, showAdv && !tencent && !vlm);
-  setState(kCtrlComboSource, !g->busy, showAdv);
-  setState(kCtrlComboStruct, !g->busy && !vlm, showAdv && !tencent && !vlm);
-  setState(kCtrlComboDet, !g->busy && !cloud && !vlm, showAdv && !cloud && !vlm);
-  setState(kCtrlComboRec, !g->busy && !cloud && !vlm, showAdv && !cloud && !vlm);
-  setState(kCtrlCloudTokenEdit, !g->busy && !vlm, showAdv && paddleCloud && !vlm);
-  setState(kCtrlCloudTokenSave, !g->busy && !vlm, showAdv && paddleCloud && !vlm);
-  setState(kCtrlTencentIdEdit, !g->busy, showAdv && tencent);
-  setState(kCtrlTencentKeyEdit, !g->busy, showAdv && tencent);
-  setState(kCtrlTencentSave, !g->busy, showAdv && tencent);
-  const bool multiTables = !g->busy && !fullStageEdit && g->tables.size() > 1;
+  setState(kCtrlComboAlgorithm, !anyBusy && !tencent, showAdv && !tencent);
+  setState(kCtrlComboVlmDevice, !anyBusy && vlm, showAdv && vlm);
+  setState(kCtrlComboOcrDevice, !anyBusy && !tencent && !vlm, showAdv && !tencent && !vlm);
+  setState(kCtrlComboSource, !anyBusy, showAdv);
+  setState(kCtrlComboStruct, !anyBusy && !vlm, showAdv && !tencent && !vlm);
+  setState(kCtrlComboDet, !anyBusy && !cloud && !vlm, showAdv && !cloud && !vlm);
+  setState(kCtrlComboRec, !anyBusy && !cloud && !vlm, showAdv && !cloud && !vlm);
+  setState(kCtrlCloudTokenEdit, !anyBusy && !vlm, showAdv && paddleCloud && !vlm);
+  setState(kCtrlCloudTokenSave, !anyBusy && !vlm, showAdv && paddleCloud && !vlm);
+  setState(kCtrlTencentIdEdit, !anyBusy, showAdv && tencent);
+  setState(kCtrlTencentKeyEdit, !anyBusy, showAdv && tencent);
+  setState(kCtrlTencentSave, !anyBusy, showAdv && tencent);
+  const bool multiTables = !anyBusy && !fullStageEdit && g->tables.size() > 1;
   setState(kCtrlTablePrev, multiTables, multiTables);
   setState(kCtrlTableNext, multiTables, multiTables);
   const bool autoEnhanceOn = (g->enhance.mode == tr::PreprocessMode::Auto);
   if (Ctrl* ae = findCtrl(kCtrlToggleAutoEnhance)) {
-    ae->enabled = !g->busy && !tencent;
+    ae->enabled = !anyBusy && !tencent;
     ae->visible = showSidebar && !tencent;
     ae->checked = autoEnhanceOn;
     ae->label = (!autoEnhanceOn && g->enhance.hasActiveModeOrFlags()) ? L"智能画质修复（手动）"
                                                                       : L"智能画质修复";
   }
   if (Ctrl* au = findCtrl(kCtrlEnhanceAuto)) {
-    au->enabled = !g->busy && !tencent;
+    au->enabled = !anyBusy && !tencent;
     au->visible = showAdv && !tencent;
     au->checked = autoEnhanceOn;
     au->tooltip =
@@ -3336,13 +3337,13 @@ void syncControlStates() {
             : L"开启后自动检测图像画质并按需修复（优先原图直出，仅检测到确凿缺陷时处理）；"
               L"点击下方任意单项开关或套用模板将自动切换为手动组合";
   }
-  setState(kCtrlComboPreprocessMode, !g->busy && !tencent, showAdv && !tencent);
+  setState(kCtrlComboPreprocessMode, !anyBusy && !tencent, showAdv && !tencent);
   if (Ctrl* pm = findCtrl(kCtrlComboPreprocessMode)) {
     pm->sel = matchEnhanceTemplateIndex(g->enhance);
   }
   for (int i = 0; i < kEnhanceItemCount; ++i) {
     if (Ctrl* chip = findCtrl(kCtrlEnhanceChipBase + i)) {
-      chip->enabled = !g->busy && !tencent;
+      chip->enabled = !anyBusy && !tencent;
       chip->visible = showAdv;
       chip->checked = !autoEnhanceOn && (g->enhance.*(kEnhanceItems[i].field));
       if (tencent) {
@@ -3358,19 +3359,19 @@ void syncControlStates() {
     }
   }
   const bool hasAnyEnhance = g->enhance.hasActiveModeOrFlags();
-  setState(kCtrlEnhanceClear, !g->busy && !tencent && hasAnyEnhance,
+  setState(kCtrlEnhanceClear, !anyBusy && !tencent && hasAnyEnhance,
            showAdv && !tencent && hasAnyEnhance);
-  setState(kCtrlToggleAutoCopy, !g->busy, showSidebar);
+  setState(kCtrlToggleAutoCopy, !anyBusy, showSidebar);
   if (Ctrl* ac = findCtrl(kCtrlToggleAutoCopy)) {
     ac->checked = g->autoCopyTsv;
   }
-  setState(kCtrlResetModels, !g->busy, showAdv);
-  setState(kCtrlExportXlsx, !g->busy && hasGrid && !fullStageEdit, !g->busy && hasGrid && !fullStageEdit);
-  setState(kCtrlCopyTable, !g->busy && hasGrid && !fullStageEdit, !g->busy && hasGrid && !fullStageEdit);
-  setState(kCtrlSendToWps, !g->busy && hasGrid && !g->wpsWriting && !fullStageEdit,
-           !g->busy && hasGrid && !fullStageEdit);
-  setState(kCtrlResultRunNow, !g->busy && hasImg && !fullStageEdit,
-           !g->busy && hasImg && !hasGrid && !fullStageEdit);
+  setState(kCtrlResetModels, !anyBusy, showAdv);
+  setState(kCtrlExportXlsx, !anyBusy && hasGrid && !fullStageEdit, !anyBusy && hasGrid && !fullStageEdit);
+  setState(kCtrlCopyTable, !anyBusy && hasGrid && !fullStageEdit, !anyBusy && hasGrid && !fullStageEdit);
+  setState(kCtrlSendToWps, !anyBusy && hasGrid && !g->wpsWriting && !fullStageEdit,
+           !anyBusy && hasGrid && !fullStageEdit);
+  setState(kCtrlResultRunNow, !anyBusy && hasImg && !fullStageEdit,
+           !anyBusy && hasImg && !hasGrid && !fullStageEdit);
   if (Ctrl* rn = findCtrl(kCtrlResultRunNow)) {
     rn->label = L"开始识别" + shortcutSuffix(kScStartRec);
   }
@@ -3396,8 +3397,8 @@ void syncControlStates() {
     pageBtn->label =
         std::to_wstring(g->pdfCurrentPage + 1) + L" / " + std::to_wstring(g->pdfPageCount);
   }
-  setState(kCtrlPdfRangeEdit, !g->busy && multiPdf, multiPdf);
-  setState(kCtrlPdfRangeCurrent, !g->busy && multiPdf, multiPdf);
+  setState(kCtrlPdfRangeEdit, !anyBusy && multiPdf, multiPdf);
+  setState(kCtrlPdfRangeCurrent, !anyBusy && multiPdf, multiPdf);
   if (Ctrl* curBtn = findCtrl(kCtrlPdfRangeCurrent)) {
     const std::wstring curStr = std::to_wstring(g->pdfCurrentPage + 1);
     std::wstring rangeStr;
@@ -3408,7 +3409,7 @@ void syncControlStates() {
   const bool algoSupportsTextLayer =
       !tencent && curAlgo != tr::TableAlgorithm::MinerU &&
       curAlgo != tr::TableAlgorithm::MinerUAdvanced;
-  setState(kCtrlPdfChipTextLayer, !g->busy && hasPdf && !tencent, hasPdf);
+  setState(kCtrlPdfChipTextLayer, !anyBusy && hasPdf && !tencent, hasPdf);
   if (Ctrl* tl = findCtrl(kCtrlPdfChipTextLayer)) {
     tl->checked = g->pdfOpts.textLayer;
     if (tencent) {
@@ -3420,11 +3421,11 @@ void syncControlStates() {
       tl->tooltip = L"电子版 PDF 优先直接提取原生文本层；关闭则强制渲染后 OCR";
     }
   }
-  setState(kCtrlPdfChipMerge, !g->busy && multiPdf, multiPdf);
+  setState(kCtrlPdfChipMerge, !anyBusy && multiPdf, multiPdf);
   if (Ctrl* mg = findCtrl(kCtrlPdfChipMerge)) {
     mg->checked = g->pdfOpts.mergePages;
   }
-  setState(kCtrlPdfChipStripNoise, !g->busy && multiPdf && g->pdfOpts.mergePages, multiPdf);
+  setState(kCtrlPdfChipStripNoise, !anyBusy && multiPdf && g->pdfOpts.mergePages, multiPdf);
   if (Ctrl* sn = findCtrl(kCtrlPdfChipStripNoise)) {
     sn->checked = g->pdfOpts.stripPageNoise && g->pdfOpts.mergePages;
   }
@@ -3435,8 +3436,8 @@ void syncControlStates() {
   const bool inSmart = showEditBar && g->editTool == AppState::EditTool::SmartBrush;
   const bool inPickWm = showEditBar && g->editTool == AppState::EditTool::PickWatermark;
   const bool inCrop = showEditBar && g->editTool == AppState::EditTool::Crop;
-  setState(kCtrlEditToggle, !g->busy && hasImg, hasImg);
-  setState(kCtrlConvertDocx, !g->busy && !g->docxConverting && hasImg && !g->editBarOpen,
+  setState(kCtrlEditToggle, !anyBusy && hasImg, hasImg);
+  setState(kCtrlConvertDocx, !anyBusy && hasImg && !g->editBarOpen,
            hasImg && !g->editBarOpen);
   if (Ctrl* et = findCtrl(kCtrlEditToggle)) {
     et->checked = !g->editBarOpen && hasEdits;
@@ -3444,28 +3445,28 @@ void syncControlStates() {
     et->icon = g->editBarOpen ? IconKind::Check : IconKind::Sparkles;
     et->label = g->editBarOpen ? L"完成编辑" : L"清理";
   }
-  setState(kCtrlEditModeSmart, !g->busy && showEditBar, showEditBar);
-  setState(kCtrlEditModePickWm, !g->busy && showEditBar, showEditBar);
-  setState(kCtrlEditModeErase, !g->busy && showEditBar, showEditBar);
-  setState(kCtrlEditModeCrop, !g->busy && showEditBar, showEditBar);
+  setState(kCtrlEditModeSmart, !anyBusy && showEditBar, showEditBar);
+  setState(kCtrlEditModePickWm, !anyBusy && showEditBar, showEditBar);
+  setState(kCtrlEditModeErase, !anyBusy && showEditBar, showEditBar);
+  setState(kCtrlEditModeCrop, !anyBusy && showEditBar, showEditBar);
   if (Ctrl* c = findCtrl(kCtrlEditModeSmart)) c->checked = (g->editTool == AppState::EditTool::SmartBrush);
   if (Ctrl* c = findCtrl(kCtrlEditModePickWm)) c->checked = (g->editTool == AppState::EditTool::PickWatermark);
   if (Ctrl* c = findCtrl(kCtrlEditModeErase)) c->checked = (g->editTool == AppState::EditTool::EraseBrush);
   if (Ctrl* c = findCtrl(kCtrlEditModeCrop)) c->checked = (g->editTool == AppState::EditTool::Crop);
-  setState(kCtrlEditAutoRed, !g->busy && inSmart, inSmart);
+  setState(kCtrlEditAutoRed, !anyBusy && inSmart, inSmart);
   if (Ctrl* c = findCtrl(kCtrlEditAutoRed)) c->checked = g->imageCleanup.autoRedStamp;
-  setState(kCtrlEditAutoWm, !g->busy && (inSmart || inPickWm), inSmart || inPickWm);
+  setState(kCtrlEditAutoWm, !anyBusy && (inSmart || inPickWm), inSmart || inPickWm);
   if (Ctrl* c = findCtrl(kCtrlEditAutoWm)) c->checked = g->imageCleanup.autoWatermark;
-  setState(kCtrlEditCropApply, !g->busy && inCrop, inCrop);
-  setState(kCtrlEditCropCancel, !g->busy && inCrop, inCrop);
-  setState(kCtrlEditUndo, !g->busy && showEditBar && !g->editUndoStack.empty(), showEditBar);
+  setState(kCtrlEditCropApply, !anyBusy && inCrop, inCrop);
+  setState(kCtrlEditCropCancel, !anyBusy && inCrop, inCrop);
+  setState(kCtrlEditUndo, !anyBusy && showEditBar && !g->editUndoStack.empty(), showEditBar);
   setState(kCtrlEditReset,
-           !g->busy && showEditBar &&
+           !anyBusy && showEditBar &&
                (hasEdits || g->imageCleanup.hasScopeStrokes() || g->imageCleanup.hasProtectStrokes()),
            showEditBar);
-  setState(kCtrlEditPdfAll, !g->busy && showEditBar && multiPdf, showEditBar && multiPdf);
+  setState(kCtrlEditPdfAll, !anyBusy && showEditBar && multiPdf, showEditBar && multiPdf);
   if (Ctrl* c = findCtrl(kCtrlEditPdfAll)) c->checked = g->imageCleanup.applyToAllPdfPages;
-  const bool showTableToolbar = !g->busy && hasGrid && !fullStageEdit;
+  const bool showTableToolbar = !anyBusy && hasGrid && !fullStageEdit;
   setState(kCtrlTableZoomOut, showTableToolbar && g->tableZoomExpanded, showTableToolbar && g->tableZoomExpanded);
   setState(kCtrlTableZoomFit, showTableToolbar && g->tableZoomExpanded, showTableToolbar && g->tableZoomExpanded);
   setState(kCtrlTableZoom100, showTableToolbar, showTableToolbar);
@@ -3525,8 +3526,8 @@ void syncControlStates() {
       runBtn->icon = IconKind::Stop;
       runBtn->label = cancelling ? L"正在取消…" : L"取消识别";
     } else {
-      runBtn->enabled = hasImg && !fullStageEdit;
-      runBtn->visible = hasImg && hasGrid && !fullStageEdit;
+      runBtn->enabled = !g->docxConverting && hasImg && !fullStageEdit;
+      runBtn->visible = !g->docxConverting && hasImg && hasGrid && !fullStageEdit;
       runBtn->variant = BtnVariant::Standard;
       runBtn->icon = IconKind::Reset;
       const float btnW = runBtn->rect.right - runBtn->rect.left;
@@ -6371,6 +6372,7 @@ void clearTableResult() {
 }
 
 void loadImageFromPath(const std::wstring& path, bool keepPdfPageRange) {
+  if (g->busy || g->docxConverting) return;
   std::wstring err;
   if (!loadPreviewBitmap(path, &err)) {
     setInfoBar(InfoSeverity::Error, L"无法加载文件：" + fileNameFromPath(path) + L"（" +
@@ -6410,7 +6412,7 @@ void loadImageFromPath(const std::wstring& path, bool keepPdfPageRange) {
 }
 
 void clearImage() {
-  if (g->busy) return;
+  if (g->busy || g->docxConverting) return;
   stopPdfPreviewRender();
   clearPdfPreviewCache();
   g->pdfDoc.reset();
@@ -6597,7 +6599,7 @@ bool readClipboardImageToPath(std::wstring& outPath, bool& outIsTemp, std::wstri
 }
 
 void pasteImageFromClipboard() {
-  if (g->busy) return;
+  if (g->busy || g->docxConverting) return;
   std::wstring path, err;
   bool isTemp = false;
   if (!readClipboardImageToPath(path, isTemp, err)) {
@@ -6620,7 +6622,7 @@ void pasteImageFromClipboard() {
 // Dialogs (Modern COM Shell File Dialogs)
 // ---------------------------------------------------------------------------
 void loadBatchPaths(const std::vector<std::wstring>& paths) {
-  if (paths.empty()) return;
+  if (paths.empty() || g->busy || g->docxConverting) return;
   loadImageFromPath(paths[0]);
   if (paths.size() > 1) {
     g->batchQueue = paths;
@@ -6633,6 +6635,7 @@ void loadBatchPaths(const std::vector<std::wstring>& paths) {
 }
 
 void openImageDialog() {
+  if (g->busy || g->docxConverting) return;
   IFileOpenDialog* dlg = nullptr;
   if (FAILED(CoCreateInstance(CLSID_FileOpenDialog, nullptr, CLSCTX_INPROC_SERVER,
                               IID_PPV_ARGS(&dlg)))) {
@@ -6719,11 +6722,11 @@ bool exportXlsxDialog() {
   }
   COMDLG_FILTERSPEC filters[] = {
       {L"Excel 工作簿 (*.xlsx)", L"*.xlsx"},
-      {L"Word 文档 (*.docx)", L"*.docx"},
       {L"Markdown 表格 (*.md)", L"*.md"},
       {L"纯文本 / TSV (*.txt)", L"*.txt"},
+      {L"仅导出表格为 Word (*.docx)", L"*.docx"},
   };
-  dlg->SetTitle(L"导出识别结果");
+  dlg->SetTitle(L"导出表格识别结果");
   dlg->SetFileTypes(ARRAYSIZE(filters), filters);
   dlg->SetFileTypeIndex(1);
   dlg->SetDefaultExtension(L"xlsx");
@@ -6773,6 +6776,23 @@ struct DocxConvertAsyncResult {
 
 void startConvertToDocxDialog() {
   if (!g || g->busy || g->docxConverting || g->imagePath.empty()) return;
+  if (g->pdfPageCount > 1) {
+    if (Ctrl* rangeEdit = findCtrl(kCtrlPdfRangeEdit)) {
+      g->pdfOpts.pageRange = wideToUtf8(trimWide(rangeEdit->text));
+    }
+    if (!g->pdfOpts.pageRange.empty()) {
+      std::vector<int> parsedPages;
+      std::string rangeErr;
+      if (!tr::parsePdfPageRange(g->pdfOpts.pageRange, g->pdfPageCount, &parsedPages, &rangeErr)) {
+        setInfoBar(InfoSeverity::Error,
+                   L"PDF 页码范围无效：" + utf8ToWide(rangeErr) + L"（示例：1-3,5）");
+        return;
+      }
+    }
+  } else {
+    g->pdfOpts.pageRange.clear();
+  }
+
   IFileSaveDialog* dlg = nullptr;
   if (FAILED(CoCreateInstance(CLSID_FileSaveDialog, nullptr, CLSCTX_INPROC_SERVER,
                               IID_PPV_ARGS(&dlg)))) {
@@ -6780,9 +6800,9 @@ void startConvertToDocxDialog() {
     return;
   }
   COMDLG_FILTERSPEC filters[] = {
-      {L"Word 文档 (*.docx)", L"*.docx"},
+      {L"Word 整页还原文档 (*.docx)", L"*.docx"},
   };
-  dlg->SetTitle(L"转换并导出 Word 文档 (.docx)");
+  dlg->SetTitle(L"整页文档转换为 Word (.docx)");
   dlg->SetFileTypes(ARRAYSIZE(filters), filters);
   dlg->SetFileTypeIndex(1);
   dlg->SetDefaultExtension(L"docx");
@@ -6809,38 +6829,76 @@ void startConvertToDocxDialog() {
   release(dlg);
   if (outPath.empty()) return;
 
-  if (g->docxWorker.joinable()) g->docxWorker.join();
-  g->docxConverting = true;
-  syncControlStates();
-  setInfoBar(InfoSeverity::Info, L"正在将文档转换为 Word (.docx)（解析文字、表格与图表）...");
-  InvalidateRect(g->hwnd, nullptr, FALSE);
-
   const std::string inUtf8 = wideToUtf8(g->imagePath);
   const std::string outUtf8 = wideToUtf8(outPath);
   tr::ModelDirs dirs;
   const std::string base8 = wideToUtf8(g->modelsDir);
   if (!base8.empty()) {
     dirs.modelsRoot = base8;
-    dirs.structure = base8 + "/SLANet_plus";
-    dirs.det = base8 + "/PP-OCRv6_medium_det";
-    dirs.rec = base8 + "/PP-OCRv6_small_rec";
-    dirs.tableCls = base8 + "/PP-LCNet_x1_0_table_cls";
-    dirs.wiredCell = base8 + "/RT-DETR-L_wired_table_cell_det";
-    dirs.wirelessCell = base8 + "/RT-DETR-L_wireless_table_cell_det";
+    auto hasModelYml = [&](const std::string& sub) -> bool {
+      if (sub.empty()) return false;
+      const std::wstring yml = g->modelsDir + L"\\" + utf8ToWide(sub) + L"\\inference.yml";
+      const DWORD attr = GetFileAttributesW(yml.c_str());
+      return attr != INVALID_FILE_ATTRIBUTES && (attr & FILE_ATTRIBUTE_DIRECTORY) == 0;
+    };
+    auto resolveModelSub = [&](int comboId, const std::vector<ModelChoice>& choices,
+                               std::initializer_list<const char*> fallbacks) -> std::string {
+      if (Ctrl* c = findCtrl(comboId)) {
+        if (c->sel >= 0 && c->sel < (int)choices.size()) {
+          const std::string picked = wideToUtf8(choices[c->sel].dir);
+          if (hasModelYml(picked)) return base8 + "/" + picked;
+        }
+      }
+      for (const auto& ch : choices) {
+        const std::string sub = wideToUtf8(ch.dir);
+        if (hasModelYml(sub)) return base8 + "/" + sub;
+      }
+      for (const char* fb : fallbacks) {
+        if (hasModelYml(fb)) return base8 + "/" + fb;
+      }
+      if (!choices.empty()) return base8 + "/" + wideToUtf8(choices[0].dir);
+      return base8 + "/" + *fallbacks.begin();
+    };
+    dirs.structure =
+        resolveModelSub(kCtrlComboStruct, g_config.structure, {"SLANet_plus", "SLANet"});
+    dirs.det = resolveModelSub(kCtrlComboDet, g_config.det,
+                               {"PP-OCRv6_medium_det", "PP-OCRv6_small_det",
+                                "PP-OCRv5_server_det", "PP-OCRv5_mobile_det"});
+    dirs.rec = resolveModelSub(kCtrlComboRec, g_config.rec,
+                               {"PP-OCRv6_small_rec", "PP-OCRv6_medium_rec",
+                                "PP-OCRv5_server_rec", "PP-OCRv5_mobile_rec"});
+    dirs.tableCls = base8 + "/" +
+                    (g_config.auxTableCls.empty() ? std::string("PP-LCNet_x1_0_table_cls")
+                                                  : g_config.auxTableCls);
+    dirs.wiredCell = base8 + "/" +
+                     (g_config.auxCellWired.empty() ? std::string("RT-DETR-L_wired_table_cell_det")
+                                                    : g_config.auxCellWired);
+    dirs.wirelessCell =
+        base8 + "/" +
+        (g_config.auxCellWireless.empty() ? std::string("RT-DETR-L_wireless_table_cell_det")
+                                          : g_config.auxCellWireless);
   }
-  if (g->pdfPageCount > 1) {
-    if (Ctrl* rangeEdit = findCtrl(kCtrlPdfRangeEdit)) {
-      g->pdfOpts.pageRange = wideToUtf8(trimWide(rangeEdit->text));
-    }
-  }
+  dirs.enhance = g->enhance;
   dirs.pdf = g->pdfOpts;
+  if (!g->pdfPassword.empty()) dirs.pdf.password = wideToUtf8(g->pdfPassword);
+  dirs.cleanup = g->imageCleanup;
+  if (g->pdfPageCount > 0 && dirs.cleanup.isActive()) {
+    dirs.cleanup.targetPdfPage = g->pdfCurrentPage;
+  }
+  dirs.watermarkTextFilter = g->watermarkTextFilter;
   dirs.tableAlgorithm = currentTableAlgorithm();
   dirs.ocrDevice = currentOcrDevice();
   dirs.vlm.device = currentVlmDevice();
   tr::DocConvertOptions docOpt;
   docOpt.pdf = dirs.pdf;
   docOpt.tryEditableCharts = true;
-  docOpt.renderDpi = dirs.pdf.dpi;
+  docOpt.renderDpi = (dirs.pdf.dpi >= 72 && dirs.pdf.dpi <= 400) ? dirs.pdf.dpi : 200;
+
+  if (g->docxWorker.joinable()) g->docxWorker.join();
+  g->docxConverting = true;
+  syncControlStates();
+  setInfoBar(InfoSeverity::Info, L"正在将整页文档还原为 Word (.docx)（解析文字、表格与图表）...");
+  InvalidateRect(g->hwnd, nullptr, FALSE);
   HWND hwnd = g->hwnd;
 
   g->docxWorker = std::thread([inUtf8, outUtf8, outPath, dirs, docOpt, hwnd]() {
@@ -6862,7 +6920,7 @@ void startConvertToDocxDialog() {
 // Recognition Worker
 // ---------------------------------------------------------------------------
 void startRecognition() {
-  if (g->busy || g->imagePath.empty()) return;
+  if (g->busy || g->docxConverting || g->imagePath.empty()) return;
   if (g->cellEditing) {
     g->cellEditing = false;
     g->imeCompStr.clear();

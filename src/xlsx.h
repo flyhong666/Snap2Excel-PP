@@ -14,99 +14,20 @@
 #include <string>
 #include <vector>
 
+#include "ooxml_common.h"
 #include "win_path.h"
 
 namespace tr {
-
-// Merge information for one grid cell. A cell is either the anchor of a merge
-// (anchorRow < 0) or hidden underneath one (anchorRow/anchorCol point at the anchor).
-struct CellSpan {
-  int rowspan = 1;
-  int colspan = 1;
-  int anchorRow = -1;
-  int anchorCol = -1;
-};
-
-// Optional per-cell horizontal alignment override for table editing & export.
-// Default (0) preserves existing behavior (Golden Test bit-compatible).
-enum class CellAlign : uint8_t {
-  Default = 0,
-  Left = 1,
-  Center = 2,
-  Right = 3,
-};
 namespace xlsx_detail {
 
-inline uint32_t crc32(const void* data, size_t len) {
-  static uint32_t table[256];
-  static bool init = false;
-  if (!init) {
-    for (uint32_t i = 0; i < 256; ++i) {
-      uint32_t c = i;
-      for (int k = 0; k < 8; ++k) c = (c & 1) ? (0xEDB88320u ^ (c >> 1)) : (c >> 1);
-      table[i] = c;
-    }
-    init = true;
-  }
-  uint32_t crc = 0xFFFFFFFFu;
-  const uint8_t* p = (const uint8_t*)data;
-  for (size_t i = 0; i < len; ++i) crc = table[(crc ^ p[i]) & 0xFF] ^ (crc >> 8);
-  return crc ^ 0xFFFFFFFFu;
-}
-
-inline void put16(std::string& s, uint16_t v) {
-  s.push_back((char)(v & 0xFF));
-  s.push_back((char)((v >> 8) & 0xFF));
-}
-inline void put32(std::string& s, uint32_t v) {
-  for (int i = 0; i < 4; ++i) s.push_back((char)((v >> (8 * i)) & 0xFF));
-}
-
-struct ZipEntry {
-  std::string name;
-  std::string data;
-  uint32_t crc = 0;
-  uint32_t offset = 0;
-};
-
-// UTF-8 -> XML-escaped text (also escapes characters outside the XML 1.0 range).
-inline std::string xmlEscape(const std::string& in) {
-  std::string out;
-  out.reserve(in.size() + 16);
-  size_t i = 0;
-  while (i < in.size()) {
-    unsigned char c = in[i];
-    if (c == '&') { out += "&amp;"; i++; }
-    else if (c == '<') { out += "&lt;"; i++; }
-    else if (c == '>') { out += "&gt;"; i++; }
-    else if (c == '"') { out += "&quot;"; i++; }
-    else if (c == '\'') { out += "&apos;"; i++; }
-    // A line break inside a cell (OCR text spanning two lines) must survive as a
-    // character reference: a raw newline in element content is normalised away.
-    else if (c == '\n') { out += "&#10;"; i++; }
-    else if (c < 0x20) { i++; }  // strip control chars
-    else if (c < 0x80) { out.push_back((char)c); i++; }
-    else {
-      // Copy a full UTF-8 sequence.
-      int len = (c >> 5) == 0x6 ? 2 : (c >> 4) == 0xE ? 3 : (c >> 3) == 0x1E ? 4 : 1;
-      if (i + len > in.size()) break;
-      out.append(in, i, len);
-      i += len;
-    }
-  }
-  return out;
-}
-
-inline std::string colName(int col0) {  // 0-based -> A, B, ... AA
-  std::string s;
-  int n = col0;
-  while (true) {
-    s.insert(s.begin(), (char)('A' + n % 26));
-    n = n / 26 - 1;
-    if (n < 0) break;
-  }
-  return s;
-}
+using ooxml::ZipEntry;
+using ooxml::buildZipBytes;
+using ooxml::colName;
+using ooxml::crc32;
+using ooxml::put16;
+using ooxml::put32;
+using ooxml::writeZipFile;
+using ooxml::xmlEscape;
 
 // Approximate display width in Excel character units (11pt Calibri / CJK).
 inline double measureLineWidth(const std::string& s, size_t start, size_t end,
@@ -499,7 +420,7 @@ inline std::string buildStylesXml() {
          "<bottom style=\"thin\"><color rgb=\"FF000000\"/></bottom>"
          "<diagonal/></border>"
          "</borders>"
-         "<cellXfs count=\"21\">"
+         "<cellXfs count=\"27\">"
          "<xf numFmtId=\"0\" fontId=\"0\" fillId=\"0\" borderId=\"0\" xfId=\"0\"/>"
          "<xf numFmtId=\"0\" fontId=\"0\" fillId=\"0\" borderId=\"0\" xfId=\"0\" applyAlignment=\"1\">"
          "<alignment wrapText=\"1\" vertical=\"center\"/></xf>"
@@ -545,6 +466,20 @@ inline std::string buildStylesXml() {
          "<alignment horizontal=\"left\" vertical=\"center\"/></xf>"
          "<xf numFmtId=\"4\" fontId=\"0\" fillId=\"0\" borderId=\"1\" xfId=\"0\" applyNumberFormat=\"1\" applyBorder=\"1\" applyAlignment=\"1\">"
          "<alignment horizontal=\"left\" vertical=\"center\"/></xf>"
+         // 21..23: numeric styled header cells left-aligned (general / percent / comma)
+         "<xf numFmtId=\"0\" fontId=\"1\" fillId=\"2\" borderId=\"1\" xfId=\"0\" applyFont=\"1\" applyFill=\"1\" applyBorder=\"1\" applyAlignment=\"1\">"
+         "<alignment horizontal=\"left\" vertical=\"center\"/></xf>"
+         "<xf numFmtId=\"10\" fontId=\"1\" fillId=\"2\" borderId=\"1\" xfId=\"0\" applyNumberFormat=\"1\" applyFont=\"1\" applyFill=\"1\" applyBorder=\"1\" applyAlignment=\"1\">"
+         "<alignment horizontal=\"left\" vertical=\"center\"/></xf>"
+         "<xf numFmtId=\"4\" fontId=\"1\" fillId=\"2\" borderId=\"1\" xfId=\"0\" applyNumberFormat=\"1\" applyFont=\"1\" applyFill=\"1\" applyBorder=\"1\" applyAlignment=\"1\">"
+         "<alignment horizontal=\"left\" vertical=\"center\"/></xf>"
+         // 24..26: numeric styled header cells right-aligned (general / percent / comma)
+         "<xf numFmtId=\"0\" fontId=\"1\" fillId=\"2\" borderId=\"1\" xfId=\"0\" applyFont=\"1\" applyFill=\"1\" applyBorder=\"1\" applyAlignment=\"1\">"
+         "<alignment horizontal=\"right\" vertical=\"center\"/></xf>"
+         "<xf numFmtId=\"10\" fontId=\"1\" fillId=\"2\" borderId=\"1\" xfId=\"0\" applyNumberFormat=\"1\" applyFont=\"1\" applyFill=\"1\" applyBorder=\"1\" applyAlignment=\"1\">"
+         "<alignment horizontal=\"right\" vertical=\"center\"/></xf>"
+         "<xf numFmtId=\"4\" fontId=\"1\" fillId=\"2\" borderId=\"1\" xfId=\"0\" applyNumberFormat=\"1\" applyFont=\"1\" applyFill=\"1\" applyBorder=\"1\" applyAlignment=\"1\">"
+         "<alignment horizontal=\"right\" vertical=\"center\"/></xf>"
          "</cellXfs>"
          "</styleSheet>";
 }
@@ -598,7 +533,7 @@ inline std::string buildWorksheetXml(const std::vector<std::vector<std::string>>
         align = (*aligns)[r][c];
       }
       const bool isHeader = (opt.visualStyle && r == 0);
-      int baseSt = opt.visualStyle ? (isHeader ? 3 : 2) : 1;
+      int baseSt = isHeader ? 3 : 2;
       if (align != CellAlign::Default) {
         if (isHeader) {
           baseSt = (align == CellAlign::Left) ? 13 : (align == CellAlign::Right ? 14 : 3);
@@ -615,8 +550,13 @@ inline std::string buildWorksheetXml(const std::vector<std::vector<std::string>>
         const ParsedNumber pn = tryParseExcelNumber(rows[r][c]);
         if (pn.ok) {
           int baseNumSt = isHeader ? 7 : 4;
-          if (!isHeader && align == CellAlign::Center) baseNumSt = 15;
-          else if (!isHeader && align == CellAlign::Left) baseNumSt = 18;
+          if (isHeader) {
+            if (align == CellAlign::Left) baseNumSt = 21;
+            else if (align == CellAlign::Right) baseNumSt = 24;
+          } else {
+            if (align == CellAlign::Center) baseNumSt = 15;
+            else if (align == CellAlign::Left) baseNumSt = 18;
+          }
           const int st = baseNumSt + (pn.isPercent ? 1 : (pn.hasCommaOrCurrency ? 2 : 0));
           char numBuf[64];
           std::snprintf(numBuf, sizeof(numBuf), "%.15g", pn.value);
@@ -655,68 +595,6 @@ inline std::string buildWorksheetXml(const std::vector<std::vector<std::string>>
   sheet += "</worksheet>";
   return sheet;
 }
-// Serializes a complete ZIP package into a byte string (store method, zero dependencies).
-inline std::string buildZipBytes(std::vector<ZipEntry>& entries) {
-  std::string out;
-  for (auto& e : entries) {
-    e.crc = crc32(e.data.data(), e.data.size());
-    e.offset = (uint32_t)out.size();
-    put32(out, 0x04034b50);
-    put16(out, 20);        // version needed
-    put16(out, 0x0800);    // flags: UTF-8 names
-    put16(out, 0);         // method: store
-    put16(out, 0);         // mod time
-    put16(out, 0x21);      // mod date (1980-01-01)
-    put32(out, e.crc);
-    put32(out, (uint32_t)e.data.size());
-    put32(out, (uint32_t)e.data.size());
-    put16(out, (uint16_t)e.name.size());
-    put16(out, 0);
-    out += e.name;
-    out += e.data;
-  }
-  uint32_t centralStart = (uint32_t)out.size();
-  for (const auto& e : entries) {
-    put32(out, 0x02014b50);
-    put16(out, 20);
-    put16(out, 20);
-    put16(out, 0x0800);
-    put16(out, 0);
-    put16(out, 0);
-    put16(out, 0x21);
-    put32(out, e.crc);
-    put32(out, (uint32_t)e.data.size());
-    put32(out, (uint32_t)e.data.size());
-    put16(out, (uint16_t)e.name.size());
-    put16(out, 0);
-    put16(out, 0);
-    put16(out, 0);
-    put16(out, 0);
-    put32(out, 0);
-    put32(out, e.offset);
-    out += e.name;
-  }
-  uint32_t centralSize = (uint32_t)out.size() - centralStart;
-  put32(out, 0x06054b50);
-  put16(out, 0);
-  put16(out, 0);
-  put16(out, (uint16_t)entries.size());
-  put16(out, (uint16_t)entries.size());
-  put32(out, centralSize);
-  put32(out, centralStart);
-  put16(out, 0);
-  return out;
-}
-
-// Writes a complete ZIP package from the given entries.
-inline void writeZipFile(const std::string& path, std::vector<ZipEntry>& entries) {
-  std::string out = buildZipBytes(entries);
-  std::wstring why;
-  if (!writeFileBytes(path, out.data(), out.size(), &why))
-    throw std::runtime_error("无法写入文件：" + path + "（" +
-                             narrowUtf8(why.empty() ? L"未知原因" : why) + "）");
-}
-
 }  // namespace xlsx_detail
 
 // Builds a single-sheet XLSX workbook in memory (used both by writeXlsx and by DOCX

@@ -9,6 +9,10 @@
 #include "image_editor.h"
 #include "xlsx.h"
 
+namespace cv {
+class Mat;
+}
+
 namespace tr {
 
 // Sensitivity policy for CV table grid-line detection (wired_grid.h).
@@ -471,6 +475,10 @@ class Recognizer {
   // the Tencent and VLM backends can yield several), each with cell text as a rectangular grid.
   std::vector<TableResult> run(const std::string& imagePath, const ProgressFn& progress,
                                const std::atomic<bool>* cancel) const;
+
+  // Recognizes tables directly from an in-memory BGR Mat without temporary disk I/O.
+  std::vector<TableResult> runMat(const cv::Mat& bgr, const ProgressFn& progress = nullptr,
+                                  const std::atomic<bool>* cancel = nullptr) const;
 
   // Frees every predictor held by a reuseModels instance (det/rec/cls/structure/cell/vlm).
   // Safe to call between runs; the next run() reloads them. No-op otherwise.

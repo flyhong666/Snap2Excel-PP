@@ -63,7 +63,7 @@ target_compile_definitions(table_rec_core PUBLIC NOMINMAX)
 target_compile_options(table_rec_core PUBLIC $<$<CXX_COMPILER_ID:MSVC>:/O2>)
 set_source_files_properties(src/main.cpp src/recognizer.cpp src/mineru_table.cpp src/mineru_vlm.cpp src/cloud_ocr.cpp src/tencent_ocr.cpp src/pdf_render.cpp src/pdf_text.cpp src/doc_docx.cpp src/doc_converter.cpp
   PROPERTIES COMPILE_OPTIONS "/utf-8;/W4;/WX")
-set_source_files_properties(third_party/clipper.cpp third_party/minidocx/src/minidocx.cpp third_party/minidocx/3rdparty/pugixml-1.13/pugixml.cpp PROPERTIES COMPILE_OPTIONS "/W0")
+set_source_files_properties(third_party/clipper.cpp third_party/minidocx/src/minidocx.cpp third_party/minidocx/3rdparty/pugixml-1.13/pugixml.cpp PROPERTIES COMPILE_OPTIONS "/utf-8;/W0")
 
 target_link_libraries(table_rec_core PUBLIC
   onnxruntime

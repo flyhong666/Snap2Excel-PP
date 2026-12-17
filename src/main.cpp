@@ -275,6 +275,31 @@ int main(int argc, char** argv) {
                  args.images.size());
     return 2;
   }
+  auto lowerExtOf = [](const std::string& p) -> std::string {
+    const size_t slash = p.find_last_of("/\\");
+    const std::string base = slash == std::string::npos ? p : p.substr(slash + 1);
+    const size_t dot = base.find_last_of('.');
+    if (dot == std::string::npos) return "";
+    std::string ext = base.substr(dot);
+    for (char& c : ext) c = (char)std::tolower((unsigned char)c);
+    return ext;
+  };
+  if (args.docMode && !args.out.empty()) {
+    const std::string ext = lowerExtOf(args.out);
+    if (!ext.empty() && ext != ".docx") {
+      std::fprintf(stderr,
+                   "--doc 整页文档还原模式仅支持输出 .docx 文件（当前 --out 为 %s）；"
+                   "若需提取表格为 Excel (.xlsx)，请去掉 --doc 参数\n",
+                   args.out.c_str());
+      return 2;
+    }
+  }
+  if (!args.docMode && !args.out.empty() && lowerExtOf(args.out) == ".docx") {
+    std::fprintf(stderr,
+                 "[提示] 当前为表格识别模式，--out %s 仅导出纯表格到 Word；"
+                 "若需还原整页排版、正文段落、插图与可编辑图表，请加上 --doc\n",
+                 args.out.c_str());
+  }
   if (!ensureDir(args.outDir)) {
     std::fprintf(stderr, "无法创建输出目录：%s\n", args.outDir.c_str());
     return 2;
@@ -362,17 +387,28 @@ int main(int argc, char** argv) {
     }
   }
   if (!args.models.empty()) {
-    dirs.modelsRoot = args.models;
-    dirs.structure = joinPath(args.models, "SLANet_plus");
-    dirs.det = joinPath(args.models, "PP-OCRv6_medium_det");
-    dirs.rec = joinPath(args.models, "PP-OCRv6_small_rec");
-    dirs.tableCls = joinPath(args.models, "PP-LCNet_x1_0_table_cls");
-    dirs.wiredCell = joinPath(args.models, "RT-DETR-L_wired_table_cell_det");
-    dirs.wirelessCell = joinPath(args.models, "RT-DETR-L_wireless_table_cell_det");
     auto hasModelYml = [](const std::string& dir) {
       const DWORD attr = GetFileAttributesW(tr::widenUtf8(joinPath(dir, "inference.yml")).c_str());
       return attr != INVALID_FILE_ATTRIBUTES && (attr & FILE_ATTRIBUTE_DIRECTORY) == 0;
     };
+    auto pickModelSubdir = [&](std::initializer_list<const char*> candidates) -> std::string {
+      for (const char* sub : candidates) {
+        const std::string p = joinPath(args.models, sub);
+        if (hasModelYml(p)) return p;
+      }
+      return joinPath(args.models, *candidates.begin());
+    };
+    dirs.modelsRoot = args.models;
+    dirs.structure = pickModelSubdir({"SLANet_plus", "SLANet", "SLANeXt_wired"});
+    dirs.det = pickModelSubdir(
+        {"PP-OCRv6_medium_det", "PP-OCRv6_small_det", "PP-OCRv5_server_det",
+         "PP-OCRv5_mobile_det", "PP-OCRv6_tiny_det"});
+    dirs.rec = pickModelSubdir(
+        {"PP-OCRv6_small_rec", "PP-OCRv6_medium_rec", "PP-OCRv5_server_rec",
+         "PP-OCRv5_mobile_rec", "PP-OCRv6_tiny_rec"});
+    dirs.tableCls = joinPath(args.models, "PP-LCNet_x1_0_table_cls");
+    dirs.wiredCell = joinPath(args.models, "RT-DETR-L_wired_table_cell_det");
+    dirs.wirelessCell = joinPath(args.models, "RT-DETR-L_wireless_table_cell_det");
     if (!args.highAccRec.empty()) {
       dirs.highAccRec = args.highAccRec;
     } else if (args.recTier == "accurate") {

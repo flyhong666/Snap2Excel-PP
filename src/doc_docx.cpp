@@ -7,6 +7,7 @@
 #include <stdexcept>
 
 #include "minidocx.hpp"
+#include "xlsx.h"
 
 namespace tr {
 namespace {
@@ -128,7 +129,7 @@ std::string buildDocxTableXml(const DocTable& tbl) {
       const int rs = std::max(1, sp.rowspan);
       int wSum = 0;
       for (int k = 0; k < cs; ++k) wSum += colTwips[c + (size_t)k];
-      const std::string val = (c < tbl.grid[r].size()) ? tbl.grid[r][c] : "";
+      const std::string val = (c < tbl.grid[r].size()) ? ooxml::sanitizeXmlText(tbl.grid[r][c]) : "";
       const CellAlign align = alignAt(r, c);
 
       xml += "<w:tc><w:tcPr><w:tcW w:w=\"" + std::to_string(wSum) + "\" w:type=\"dxa\"/>";
@@ -155,7 +156,7 @@ std::string buildDocxTableXml(const DocTable& tbl) {
           std::string seg = (nl == std::string::npos) ? val.substr(pos) : val.substr(pos, nl - pos);
           if (!seg.empty() && seg.back() == '\r') seg.pop_back();
           if (pos > 0) xml += "<w:br/>";
-          xml += "<w:t xml:space=\"preserve\">" + xlsx_detail::xmlEscape(seg) + "</w:t>";
+          xml += "<w:t xml:space=\"preserve\">" + ooxml::xmlEscape(seg) + "</w:t>";
           if (nl == std::string::npos) break;
           pos = nl + 1;
         }
@@ -179,7 +180,7 @@ std::string buildInlineImageParagraphXml(const std::string& relId, int docPrId,
          "xmlns:wp=\"http://schemas.openxmlformats.org/drawingml/2006/wordprocessingDrawing\">"
          "<wp:extent cx=\"" + std::to_string(cx) + "\" cy=\"" + std::to_string(cy) + "\"/>"
          "<wp:effectExtent l=\"0\" t=\"0\" r=\"0\" b=\"0\"/>"
-         "<wp:docPr id=\"" + std::to_string(docPrId) + "\" name=\"" + xlsx_detail::xmlEscape(name) + "\"/>"
+         "<wp:docPr id=\"" + std::to_string(docPrId) + "\" name=\"" + ooxml::xmlEscape(name) + "\"/>"
          "<wp:cNvGraphicFramePr>"
          "<a:graphicFrameLocks xmlns:a=\"http://schemas.openxmlformats.org/drawingml/2006/main\" noChangeAspect=\"1\"/>"
          "</wp:cNvGraphicFramePr>"
@@ -187,7 +188,7 @@ std::string buildInlineImageParagraphXml(const std::string& relId, int docPrId,
          "<a:graphicData uri=\"http://schemas.openxmlformats.org/drawingml/2006/picture\">"
          "<pic:pic xmlns:pic=\"http://schemas.openxmlformats.org/drawingml/2006/picture\">"
          "<pic:nvPicPr>"
-         "<pic:cNvPr id=\"" + std::to_string(docPrId) + "\" name=\"" + xlsx_detail::xmlEscape(name) + "\"/>"
+         "<pic:cNvPr id=\"" + std::to_string(docPrId) + "\" name=\"" + ooxml::xmlEscape(name) + "\"/>"
          "<pic:cNvPicPr/>"
          "</pic:nvPicPr>"
          "<pic:blipFill>"
@@ -215,7 +216,7 @@ std::string buildInlineChartParagraphXml(const std::string& relId, int docPrId,
          "xmlns:wp=\"http://schemas.openxmlformats.org/drawingml/2006/wordprocessingDrawing\">"
          "<wp:extent cx=\"" + std::to_string(cx) + "\" cy=\"" + std::to_string(cy) + "\"/>"
          "<wp:effectExtent l=\"0\" t=\"0\" r=\"0\" b=\"0\"/>"
-         "<wp:docPr id=\"" + std::to_string(docPrId) + "\" name=\"" + xlsx_detail::xmlEscape(name) + "\"/>"
+         "<wp:docPr id=\"" + std::to_string(docPrId) + "\" name=\"" + ooxml::xmlEscape(name) + "\"/>"
          "<wp:cNvGraphicFramePr/>"
          "<a:graphic xmlns:a=\"http://schemas.openxmlformats.org/drawingml/2006/main\">"
          "<a:graphicData uri=\"http://schemas.openxmlformats.org/drawingml/2006/chart\">"
@@ -273,7 +274,7 @@ std::string buildChartXml(const DocChart& ch) {
            "<a:latin typeface=\"Calibri\"/><a:ea typeface=\"Microsoft YaHei\"/>"
            "</a:defRPr></a:pPr>"
            "<a:r><a:rPr lang=\"zh-CN\" sz=\"1200\" b=\"1\"/>"
-           "<a:t>" + xlsx_detail::xmlEscape(ch.title) + "</a:t></a:r>"
+           "<a:t>" + ooxml::xmlEscape(ch.title) + "</a:t></a:r>"
            "</a:p></c:rich></c:tx><c:overlay val=\"0\"/></c:title>";
   }
   xml += "<c:autoTitleDeleted val=\"" + std::string(ch.title.empty() ? "1" : "0") + "\"/>";
@@ -281,7 +282,7 @@ std::string buildChartXml(const DocChart& ch) {
 
   auto emitSeries = [&](size_t sIdx, bool isPie) {
     const ChartSeries& ser = ch.series[sIdx];
-    const std::string col = xlsx_detail::colName((int)(sIdx + 1));
+    const std::string col = ooxml::colName((int)(sIdx + 1));
     const std::string nameRef = "Sheet1!$" + col + "$1";
     const std::string valRef = "Sheet1!$" + col + "$2:$" + col + "$" + std::to_string(nCats + 1);
     const std::string sName = ser.name.empty() ? ("系列" + std::to_string(sIdx + 1)) : ser.name;
@@ -291,7 +292,7 @@ std::string buildChartXml(const DocChart& ch) {
            std::to_string(sIdx) + "\"/>";
     xml += "<c:tx><c:strRef><c:f>" + nameRef + "</c:f>"
            "<c:strCache><c:ptCount val=\"1\"/><c:pt idx=\"0\"><c:v>" +
-           xlsx_detail::xmlEscape(sName) + "</c:v></c:pt></c:strCache></c:strRef></c:tx>";
+           ooxml::xmlEscape(sName) + "</c:v></c:pt></c:strCache></c:strRef></c:tx>";
 
     if (!isPie) {
       if (ch.type == ChartType::Line) {
@@ -308,7 +309,7 @@ std::string buildChartXml(const DocChart& ch) {
            std::to_string(nCats) + "\"/>";
     for (size_t i = 0; i < nCats; ++i) {
       xml += "<c:pt idx=\"" + std::to_string(i) + "\"><c:v>" +
-             xlsx_detail::xmlEscape(ch.categories[i]) + "</c:v></c:pt>";
+             ooxml::xmlEscape(ch.categories[i]) + "</c:v></c:pt>";
     }
     xml += "</c:strCache></c:strRef></c:cat>";
 
@@ -394,7 +395,7 @@ DocWriteStats writeRichDocx(const std::string& outPath, const RichDocument& doc)
                       docx::Inch2Twip(0.95), docx::Inch2Twip(0.95));
   }
 
-  std::vector<xlsx_detail::ZipEntry> extraEntries;
+  std::vector<ooxml::ZipEntry> extraEntries;
   std::string extraDocRels;
   std::string extraContentTypes;
   bool hasPng = false;
@@ -421,12 +422,15 @@ DocWriteStats writeRichDocx(const std::string& outPath, const RichDocument& doc)
     const double clampedH = std::clamp(heightIn, 0.6, 8.5);
     const int64_t cx = (int64_t)std::llround(clampedW * kEmuPerInch);
     const int64_t cy = (int64_t)std::llround(clampedH * kEmuPerInch);
-    md.AppendRawBodyXml(buildInlineImageParagraphXml(
-        relId, nextDocPrId++, "Image " + std::to_string(imageIdx), cx, cy));
+    if (!md.AppendRawBodyXml(buildInlineImageParagraphXml(
+            relId, nextDocPrId++, "Image " + std::to_string(imageIdx), cx, cy))) {
+      throw std::runtime_error("写入 Word 插图 XML 节点失败");
+    }
     ++stats.images;
 
-    if (!caption.empty()) {
-      docx::Paragraph cp = md.AppendParagraph(caption, 9.5, "Calibri", "Microsoft YaHei");
+    const std::string cleanCaption = ooxml::sanitizeXmlText(caption);
+    if (!cleanCaption.empty()) {
+      docx::Paragraph cp = md.AppendParagraph(cleanCaption, 9.5, "Calibri", "Microsoft YaHei");
       cp.SetAlignment(docx::Paragraph::Alignment::Centered);
       cp.SetAfterSpacing(100);
     }
@@ -435,7 +439,8 @@ DocWriteStats writeRichDocx(const std::string& outPath, const RichDocument& doc)
   for (const DocBlock& blk : doc.blocks) {
     switch (blk.kind) {
       case DocBlock::Kind::Paragraph: {
-        if (blk.para.text.empty()) break;
+        const std::string cleanParaText = ooxml::sanitizeXmlText(blk.para.text);
+        if (cleanParaText.empty()) break;
         docx::Paragraph p = md.AppendParagraph();
         double sz = blk.para.fontSizePt;
         bool bold = blk.para.bold;
@@ -474,10 +479,10 @@ DocWriteStats writeRichDocx(const std::string& outPath, const RichDocument& doc)
 
         // Split embedded newlines into Word line breaks
         size_t pos = 0;
-        while (pos <= blk.para.text.size()) {
-          size_t nl = blk.para.text.find('\n', pos);
-          std::string seg = (nl == std::string::npos) ? blk.para.text.substr(pos)
-                                                      : blk.para.text.substr(pos, nl - pos);
+        while (pos <= cleanParaText.size()) {
+          size_t nl = cleanParaText.find('\n', pos);
+          std::string seg = (nl == std::string::npos) ? cleanParaText.substr(pos)
+                                                      : cleanParaText.substr(pos, nl - pos);
           if (!seg.empty() && seg.back() == '\r') seg.pop_back();
           docx::Run run = p.AppendRun(seg, sz, "Calibri", "Microsoft YaHei");
           if (bold) run.SetFontStyle(docx::Run::Bold);
@@ -491,7 +496,9 @@ DocWriteStats writeRichDocx(const std::string& outPath, const RichDocument& doc)
       case DocBlock::Kind::Table: {
         std::string tblXml = buildDocxTableXml(blk.table);
         if (!tblXml.empty()) {
-          md.AppendRawBodyXml(tblXml);
+          if (!md.AppendRawBodyXml(tblXml)) {
+            throw std::runtime_error("写入 Word 表格 XML 节点失败");
+          }
           ++stats.tables;
         }
         break;
@@ -539,8 +546,10 @@ DocWriteStats writeRichDocx(const std::string& outPath, const RichDocument& doc)
           const double clampedH = std::clamp(ch.heightIn, 2.0, 5.0);
           const int64_t cx = (int64_t)std::llround(clampedW * kEmuPerInch);
           const int64_t cy = (int64_t)std::llround(clampedH * kEmuPerInch);
-          md.AppendRawBodyXml(buildInlineChartParagraphXml(
-              relId, nextDocPrId++, "Chart " + std::to_string(chartIdx), cx, cy));
+          if (!md.AppendRawBodyXml(buildInlineChartParagraphXml(
+                  relId, nextDocPrId++, "Chart " + std::to_string(chartIdx), cx, cy))) {
+            throw std::runtime_error("写入 Word 图表 XML 节点失败");
+          }
           ++stats.editableCharts;
         } else if (!ch.fallbackPng.empty()) {
           appendImageBytes(ch.fallbackPng, ch.widthIn, ch.heightIn, ch.title);
@@ -600,7 +609,7 @@ DocWriteStats writeRichDocx(const std::string& outPath, const RichDocument& doc)
       "<Override PartName=\"/word/settings.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.wordprocessingml.settings+xml\"/>" +
       extraContentTypes + "</Types>";
 
-  std::vector<xlsx_detail::ZipEntry> entries;
+  std::vector<ooxml::ZipEntry> entries;
   entries.reserve(6 + extraEntries.size());
   entries.push_back({"[Content_Types].xml", contentTypes});
   entries.push_back({"_rels/.rels", rootRels});
@@ -610,7 +619,7 @@ DocWriteStats writeRichDocx(const std::string& outPath, const RichDocument& doc)
   entries.push_back({"word/footer1.xml", footerXml});
   for (auto& e : extraEntries) entries.push_back(std::move(e));
 
-  xlsx_detail::writeZipFile(outPath, entries);
+  ooxml::writeZipFile(outPath, entries);
   return stats;
 }
 

@@ -1,16 +1,17 @@
 #pragma once
-// Rich Word (.docx) document writer powered by minidocx + pugixml, extended with:
+// Rich Word (.docx) document writer powered by minidocx + pugixml, cleanly separated
+// from the Excel (.xlsx) export module:
 //   - Styled headings, body paragraphs, alignment, page breaks
 //   - Native Word tables (merged cells, header shading, per-cell alignment, borders)
 //   - High-DPI inline PNG images (word/media/imageN.png)
-//   - Native editable Word charts (word/charts/chartN.xml + embedded Excel workbook
-//     word/embeddings/Microsoft_Excel_WorksheetN.xlsx via xlsx.h) supporting Bar,
+//   - Native editable Word charts (word/charts/chartN.xml + embedded OOXML chart data
+//     workbook word/embeddings/Microsoft_Excel_WorksheetN.xlsx) supporting Bar,
 //     Horizontal Bar, Line, and Pie charts.
 #include <cstdint>
 #include <string>
 #include <vector>
 
-#include "xlsx.h"
+#include "ooxml_common.h"
 
 namespace tr {
 
@@ -93,7 +94,7 @@ struct DocWriteStats {
 };
 
 // Writes `doc` to `outPath` (.docx) using minidocx + OOXML DrawingML chart/media extensions.
-// Throws std::runtime_error on I/O failure.
+// Throws std::runtime_error on I/O or XML serialization failure.
 DocWriteStats writeRichDocx(const std::string& outPath, const RichDocument& doc);
 
 }  // namespace tr

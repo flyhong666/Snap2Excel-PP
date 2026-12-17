@@ -11,7 +11,7 @@
 #include <cstdlib> // std::free()
 #include <cctype> // std::isspace()
 #include "pugixml.hpp"
-#include "xlsx.h"
+#include "ooxml_common.h"
 
  // Raw string literal R is danger removed Borland not supported him
 #define _RELS "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?><Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\"><Relationship Id=\"rId1\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument\" Target=\"word/document.xml\"/></Relationships>"
@@ -361,7 +361,7 @@ namespace docx
   {
     if (!impl_) return false;
 
-    std::vector<tr::xlsx_detail::ZipEntry> entries = {
+    std::vector<tr::ooxml::ZipEntry> entries = {
       {"_rels/.rels", _RELS},
       {"word/document.xml", GetDocumentXml()},
       {"word/settings.xml", GetSettingsXml()},
@@ -370,7 +370,7 @@ namespace docx
       {"[Content_Types].xml", CONTENT_TYPES_XML},
     };
     try {
-      tr::xlsx_detail::writeZipFile(path, entries);
+      tr::ooxml::writeZipFile(path, entries);
     } catch (...) {
       return false;
     }

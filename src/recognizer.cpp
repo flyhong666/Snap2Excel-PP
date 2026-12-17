@@ -1129,6 +1129,7 @@ void Recognizer::setReuseModels(bool reuse) {
 
 const ModelDirs& Recognizer::dirs() const { return impl_->dirs; }
 
+
 void Recognizer::setProvision(ProvisionFn provision) {
   impl_->provision = std::move(provision);
 }
@@ -2585,6 +2586,18 @@ void applyWatermarkTextFilter(std::vector<TableResult>& tables, const std::strin
 }
 }  // namespace
 
+std::vector<TableResult> Recognizer::runMat(const cv::Mat& bgr, const ProgressFn& progress,
+                                            const std::atomic<bool>* cancel) const {
+  if (bgr.empty()) return {};
+  if (!impl_->dirs.useTencentOcr && !isMinerUVlmAlgorithm(impl_->dirs.tableAlgorithm)) {
+    const std::wstring runtimeError = checkLocalRuntime();
+    if (!runtimeError.empty()) throw std::runtime_error(narrowUtf8(runtimeError));
+  }
+  std::vector<TableResult> out = impl_->runImage(bgr, progress, cancel, /*isPdfPage=*/false);
+  applyWatermarkTextFilter(out, impl_->dirs.watermarkTextFilter);
+  return out;
+}
+
 std::vector<TableResult> Recognizer::run(const std::string& imagePath,
                                          const ProgressFn& progress,
                                          const std::atomic<bool>* cancel) const {
@@ -2638,21 +2651,77 @@ std::vector<TableResult> Recognizer::run(const std::string& imagePath,
       std::vector<PdfTextTable> textTables;
       std::wstring textWhy;
       if (extractPdfTextTables(imagePath, impl_->dirs.pdf.password, impl_->dirs.pdf.pageRange,
-                               &textTables, &textWhy) &&
+                               &textTables, &textWhy, impl_->dirs.pdf.mergePages,
+                               impl_->dirs.pdf.stripPageNoise) &&
           !textTables.empty()) {
+        const bool allBankStmt =
+            textTables.size() == 1 && textTables[0].isBankStatement;
         std::vector<TableResult> out;
-        out.reserve(textTables.size());
-        for (auto& tt : textTables) {
+        if (allBankStmt) {
           TableResult r;
-          r.grid = std::move(tt.grid);
-          r.spans = std::move(tt.spans);
-          r.colPx = std::move(tt.colPx);
-          r.rowPx = std::move(tt.rowPx);
-          r.sheetName = textTables.size() == 1 ? "Sheet1" : ("Sheet" + std::to_string(out.size() + 1));
-          r.pageStart = tt.pageStart;
-          r.pageEnd = tt.pageEnd;
+          r.grid = std::move(textTables[0].grid);
+          r.spans = std::move(textTables[0].spans);
+          r.colPx = std::move(textTables[0].colPx);
+          r.rowPx = std::move(textTables[0].rowPx);
+          r.sheetName = "Sheet1";
+          r.pageStart = textTables[0].pageStart;
+          r.pageEnd = textTables[0].pageEnd;
           out.push_back(std::move(r));
+        } else {
+          std::vector<PdfPageTable> collectedText;
+          collectedText.reserve(textTables.size());
+          for (auto& tt : textTables) {
+            PdfPageTable pt;
+            pt.grid = std::move(tt.grid);
+            pt.spans = std::move(tt.spans);
+            pt.colPx = std::move(tt.colPx);
+            pt.rowPx = std::move(tt.rowPx);
+            pt.pageStart = tt.pageStart;
+            pt.pageEnd = tt.pageEnd;
+            collectedText.push_back(std::move(pt));
+          }
+          std::vector<PdfPageTable> finalText;
+          if (impl_->dirs.pdf.mergePages && collectedText.size() > 1) {
+            finalText = mergePdfPageTables(std::move(collectedText), impl_->dirs.pdf.stripPageNoise);
+          } else {
+            finalText = std::move(collectedText);
+            if (finalText.size() == 1) {
+              finalText[0].sheetName = "Sheet1";
+            } else {
+              std::map<int, int> perPageTotals, perPageSeen;
+              for (const auto& t : finalText) {
+                if (t.pageStart > 0 && t.pageStart == t.pageEnd) ++perPageTotals[t.pageStart];
+              }
+              for (size_t i = 0; i < finalText.size(); ++i) {
+                const int p = finalText[i].pageStart;
+                if (p > 0 && finalText[i].pageEnd > p) {
+                  finalText[i].sheetName =
+                      "第" + std::to_string(p) + "-" + std::to_string(finalText[i].pageEnd) + "页";
+                } else if (p > 0) {
+                  const int idx = ++perPageSeen[p];
+                  finalText[i].sheetName = (perPageTotals[p] > 1)
+                                               ? ("第" + std::to_string(p) + "页-表" + std::to_string(idx))
+                                               : ("第" + std::to_string(p) + "页");
+                } else {
+                  finalText[i].sheetName = "Sheet" + std::to_string(i + 1);
+                }
+              }
+            }
+          }
+          out.reserve(finalText.size());
+          for (auto& pt : finalText) {
+            TableResult r;
+            r.grid = std::move(pt.grid);
+            r.spans = std::move(pt.spans);
+            r.colPx = std::move(pt.colPx);
+            r.rowPx = std::move(pt.rowPx);
+            r.sheetName = std::move(pt.sheetName);
+            r.pageStart = pt.pageStart;
+            r.pageEnd = pt.pageEnd;
+            out.push_back(std::move(r));
+          }
         }
+        applyWatermarkTextFilter(out, impl_->dirs.watermarkTextFilter);
         TR_LOG_INFO("pdf", "text-layer extracted tables=%zu path=%s", out.size(), imagePath.c_str());
         checkCancel(cancel);
         report(100, L"完成");
@@ -2830,7 +2899,7 @@ std::vector<TableResult> Recognizer::run(const std::string& imagePath,
           const int x1 = std::clamp((int)std::ceil(tb.x1 * imgW) + pad, x0 + 1, imgW);
           const int y1 = std::clamp((int)std::ceil(tb.y1 * imgH) + pad, y0 + 1, imgH);
           if (x1 - x0 < 32 || y1 - y0 < 24) continue;
-          cv::Mat tblCrop = srcPage(cv::Rect(x0, y0, x1 - x0, y1 - y0)).clone();
+          cv::Mat tblCrop = preprocessPdfPageImage(srcPage(cv::Rect(x0, y0, x1 - x0, y1 - y0)).clone());
           std::vector<TableResult> sub =
               impl_->runImage(tblCrop, pageProgress, cancel, /*isPdfPage=*/true);
           for (auto& sr : sub) pageResults.push_back(std::move(sr));
@@ -2902,7 +2971,7 @@ std::vector<TableResult> Recognizer::run(const std::string& imagePath,
             const int y0 = std::max(0, r.y - pad);
             const int x1 = std::min(srcPage.cols, r.x + r.width + pad);
             const int y1 = std::min(srcPage.rows, r.y + r.height + pad);
-            cv::Mat tblCrop = srcPage(cv::Rect(x0, y0, x1 - x0, y1 - y0)).clone();
+            cv::Mat tblCrop = preprocessPdfPageImage(srcPage(cv::Rect(x0, y0, x1 - x0, y1 - y0)).clone());
             std::vector<TableResult> sub =
                 impl_->runImage(tblCrop, pageProgress, cancel, /*isPdfPage=*/true);
             for (auto& sr : sub) pageResults.push_back(std::move(sr));
@@ -2943,11 +3012,20 @@ std::vector<TableResult> Recognizer::run(const std::string& imagePath,
       if (finalPages.size() == 1) {
         finalPages[0].sheetName = "Sheet1";
       } else {
+        std::map<int, int> perPageTotals, perPageSeen;
+        for (const auto& t : finalPages) {
+          if (t.pageStart > 0 && t.pageStart == t.pageEnd) ++perPageTotals[t.pageStart];
+        }
         for (size_t i = 0; i < finalPages.size(); ++i) {
-          finalPages[i].sheetName =
-              finalPages[i].pageStart > 0
-                  ? ("第" + std::to_string(finalPages[i].pageStart) + "页")
-                  : ("Sheet" + std::to_string(i + 1));
+          const int p = finalPages[i].pageStart;
+          if (p > 0) {
+            const int idx = ++perPageSeen[p];
+            finalPages[i].sheetName = (perPageTotals[p] > 1)
+                                         ? ("第" + std::to_string(p) + "页-表" + std::to_string(idx))
+                                         : ("第" + std::to_string(p) + "页");
+          } else {
+            finalPages[i].sheetName = "Sheet" + std::to_string(i + 1);
+          }
         }
       }
     }
