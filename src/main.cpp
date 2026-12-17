@@ -123,6 +123,18 @@ Args parseArgs(int argc, char** argv) {
     else if (s == "--pdf-pages" && i + 1 < argc) a.pdf.pageRange = tr::fromActiveCodePage(argv[++i]);
     else if (s == "--pdf-password" && i + 1 < argc) a.pdf.password = tr::fromActiveCodePage(argv[++i]);
     else if (s == "--pdf-dpi" && i + 1 < argc) a.pdf.dpi = std::atoi(argv[++i]);
+    else if (s == "--pdf-max-edge" && i + 1 < argc) a.pdf.maxLongEdgePx = std::atoi(argv[++i]);
+    else if (s == "--det-tiling" && i + 1 < argc) {
+      std::string tm = argv[++i];
+      for (char& c : tm) c = (char)std::tolower((unsigned char)c);
+      if (tm == "on" || tm == "always" || tm == "force" || tm == "1")
+        a.pdf.detTiling = tr::DetTilingMode::Always;
+      else if (tm == "off" || tm == "none" || tm == "0")
+        a.pdf.detTiling = tr::DetTilingMode::Off;
+      else
+        a.pdf.detTiling = tr::DetTilingMode::Auto;
+    } else if (s == "--pdf-roi-supersample") a.pdf.roiSupersample = true;
+    else if (s == "--no-pdf-roi-supersample") a.pdf.roiSupersample = false;
     else if (s == "--pdf-no-merge") a.pdf.mergePages = false;
     else if (s == "--pdf-keep-noise") a.pdf.stripPageNoise = false;
     else if (s == "--pdf-force-ocr") a.pdf.textLayer = false;
@@ -260,7 +272,9 @@ int main(int argc, char** argv) {
                  "[--enhance | --enhance-crop --enhance-invert --enhance-deskew "
                  "--enhance-refine --enhance-color-rules --enhance-watermark --enhance-low-quality] "
                  "[--auto-orient | --no-auto-orient] [--watermark-filter <rules>] "
-                 "[--pdf-pages <spec>] [--pdf-password <pwd>] [--pdf-dpi <72..400>] "
+                 "[--pdf-pages <spec>] [--pdf-password <pwd>] [--pdf-dpi <72..600>] "
+                 "[--pdf-max-edge <0|512..12000>] [--det-tiling auto|on|off] "
+                 "[--pdf-roi-supersample | --no-pdf-roi-supersample] "
                  "[--pdf-no-merge] [--pdf-keep-noise] [--pdf-force-ocr] [--no-auto-download]\n");
     return 2;
   }
@@ -322,8 +336,13 @@ int main(int argc, char** argv) {
     }
   }
   dirs.pdf = args.pdf;
-  if (dirs.pdf.dpi < 72 || dirs.pdf.dpi > 400) {
-    std::fprintf(stderr, "--pdf-dpi 必须在 72..400 之间\n");
+  if (dirs.pdf.dpi < 72 || dirs.pdf.dpi > 600) {
+    std::fprintf(stderr, "--pdf-dpi 必须在 72..600 之间\n");
+    return 2;
+  }
+  if (dirs.pdf.maxLongEdgePx != 0 &&
+      (dirs.pdf.maxLongEdgePx < 512 || dirs.pdf.maxLongEdgePx > 12000)) {
+    std::fprintf(stderr, "--pdf-max-edge 必须为 0（自动）或在 512..12000 之间\n");
     return 2;
   }
   if (dirs.pdf.password.empty()) {
@@ -517,7 +536,7 @@ int main(int argc, char** argv) {
     tr::DocConvertOptions docOpt;
     docOpt.pdf = dirs.pdf;
     docOpt.tryEditableCharts = args.editableCharts;
-    if (dirs.pdf.dpi >= 72 && dirs.pdf.dpi <= 400) docOpt.renderDpi = dirs.pdf.dpi;
+    if (dirs.pdf.dpi >= 72 && dirs.pdf.dpi <= 600) docOpt.renderDpi = dirs.pdf.dpi;
     for (size_t i = 0; i < args.images.size(); ++i) {
       const std::string& input = args.images[i];
       std::string outPath;

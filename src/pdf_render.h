@@ -12,11 +12,38 @@ class Mat;
 }
 
 #include <atomic>
+#include <cstdint>
 #include <memory>
 #include <mutex>
 #include <string>
+#include <vector>
 
 namespace tr {
+
+constexpr int kPdfDpiMin = 72;
+constexpr int kPdfDpiMax = 600;
+constexpr int kPdfMaxEdgeMin = 512;
+constexpr int kPdfMaxEdgeMax = 12000;
+constexpr int64_t kPdfAutoPixelBudget = 64000000LL;  // ~64 MP (~256 MB BGRA peak)
+
+struct PdfRenderPlan {
+  int effectiveDpi = 200;
+  int dstW = 0;
+  int dstH = 0;
+  double estRamMb = 0.0;
+};
+
+struct PdfNormRegion {
+  double x0 = 0.0;
+  double y0 = 0.0;
+  double x1 = 1.0;
+  double y1 = 1.0;
+};
+
+// Computes effective DPI, pixel dimensions, and estimated BGRA+BGR memory footprint for a
+// PDF page of size (pageWpt x pageHpt) points. `maxLongEdgePx <= 0` means automatic sizing
+// driven by `dpi` and `kPdfAutoPixelBudget`.
+PdfRenderPlan computePdfRenderPlan(double pageWpt, double pageHpt, int dpi, int maxLongEdgePx);
 
 // Process-wide mutex serializing PDFium calls across preview and recognition threads.
 std::mutex& pdfiumMutex();
@@ -47,8 +74,11 @@ class PdfDoc {
   int pageCount() const;
   bool isPasswordProtected() const;
 
-  // Renders 0-based `pageIndex` at `dpi` (clamped so the longer edge does not exceed
-  // `maxLongEdgePx`) into PNG-encoded bytes on an opaque white background.
+  // Queries 0-based `pageIndex` physical size in PDF points (1/72 inch).
+  bool getPageSizePt(int pageIndex, double* outWpt, double* outHpt) const;
+
+  // Renders 0-based `pageIndex` at `dpi` (clamped to 72..600; `maxLongEdgePx <= 0` uses
+  // automatic DPI + pixel-budget sizing) into PNG-encoded bytes on an opaque white background.
   bool renderPageToPngBytes(int pageIndex, int dpi, int maxLongEdgePx, std::string* outPng,
                             std::wstring* why,
                             const std::atomic<bool>* cancel = nullptr) const;
@@ -57,6 +87,12 @@ class PdfDoc {
   bool renderPageBgr(int pageIndex, int dpi, int maxLongEdgePx, cv::Mat* outBgr,
                      std::wstring* why,
                      const std::atomic<bool>* cancel = nullptr) const;
+
+  // Batch-renders normalized [0..1] page sub-regions at high DPI (e.g. 600 DPI) using a
+  // single FPDF_LoadPage call for adaptive tiny-text supersampling.
+  bool renderPageRegionsBgr(int pageIndex, const std::vector<PdfNormRegion>& regions, int dpi,
+                            int maxRegionEdgePx, std::vector<cv::Mat>* outCrops,
+                            const std::atomic<bool>* cancel = nullptr) const;
 
  private:
   struct Impl;

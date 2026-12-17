@@ -283,14 +283,17 @@ constexpr int kSetHitPdfTextLayer = 16;
 constexpr int kSetHitPdfMergePages = 17;
 constexpr int kSetHitPdfStripNoise = 18;
 constexpr int kSetHitOfflineExport = 19;
+constexpr int kSetHitPdfRoiSupersample = 20;
 constexpr int kSetHitTabBase = 50;          // 50..54: left nav tabs
 constexpr int kSetHitCloseActionBase = 60;  // 60..62: 3-way segmented control
 constexpr int kSetHitThemeModeBase = 70;    // 70..72: 3-way segmented control
 constexpr int kSetHitCachePolicyBase = 80;  // 80..82: 3-way segmented control
-constexpr int kSetHitPdfDpiBase = 90;       // 90..92: 3-way segmented control (150/200/300 DPI)
+constexpr int kSetHitPdfDpiBase = 90;       // 90..94: 5-way segmented control (150/200/300/600/自定义)
 constexpr int kSetHitPreviewWheelBase = 95; // 95..96: 2-way segmented control (文档模式 / 画布模式)
 constexpr int kSetHitEnhanceBase = 300;     // 300..313: granular enhance toggle cards
 constexpr int kSetHitWatermarkTextFilter = 330;
+constexpr int kSetHitPdfMaxEdgeBase = 340;  // 340..344: 5-way segmented control (自动/3200/5400/7200/自定义)
+constexpr int kSetHitPdfTilingBase = 350;   // 350..352: 3-way segmented control (自动/强制/关闭)
 
 struct EnhanceItemMeta {
   const wchar_t* shortLabel;
@@ -648,15 +651,34 @@ std::wstring trimWide(const std::wstring& s) {
 }
 
 int pdfDpiToSegIndex(int dpi) {
-  if (dpi <= 175) return 0;
-  if (dpi >= 250) return 2;
-  return 1;
+  if (dpi == 150) return 0;
+  if (dpi == 200) return 1;
+  if (dpi == 300) return 2;
+  if (dpi == 600) return 3;
+  return 4;  // custom
 }
 
 int segIndexToPdfDpi(int idx) {
   if (idx == 0) return 150;
+  if (idx == 1) return 200;
   if (idx == 2) return 300;
+  if (idx == 3) return 600;
   return 200;
+}
+
+int pdfMaxEdgeToSegIndex(int maxEdge) {
+  if (maxEdge <= 0) return 0;
+  if (maxEdge == 3200) return 1;
+  if (maxEdge == 5400) return 2;
+  if (maxEdge == 7200) return 3;
+  return 4;  // custom
+}
+
+int segIndexToPdfMaxEdge(int idx) {
+  if (idx == 1) return 3200;
+  if (idx == 2) return 5400;
+  if (idx == 3) return 7200;
+  return 0;
 }
 
 std::wstring fileNameFromPath(const std::wstring& path) {
@@ -1399,11 +1421,20 @@ struct AppState {
   float settingsEnhanceScrollY = 0.0f;
   float settingsEnhanceMaxScrollY = 0.0f;
   // Tab 2: PDF 文档
+  D2D1_RECT_F settingsPdfViewport{};
+  D2D1_RECT_F settingsPdfSecRects[2]{};
+  float settingsPdfScrollY = 0.0f;
+  float settingsPdfMaxScrollY = 0.0f;
   D2D1_RECT_F settingsPdfTextLayerRect{};
   D2D1_RECT_F settingsPdfMergeRect{};
   D2D1_RECT_F settingsPdfStripNoiseRect{};
   D2D1_RECT_F settingsPdfDpiCardRect{};
-  D2D1_RECT_F settingsPdfDpiSegRects[3]{};
+  D2D1_RECT_F settingsPdfDpiSegRects[5]{};
+  D2D1_RECT_F settingsPdfMaxEdgeCardRect{};
+  D2D1_RECT_F settingsPdfMaxEdgeSegRects[5]{};
+  D2D1_RECT_F settingsPdfTilingCardRect{};
+  D2D1_RECT_F settingsPdfTilingSegRects[3]{};
+  D2D1_RECT_F settingsPdfRoiSupersampleRect{};
   // Tab 3: 快捷键
   D2D1_RECT_F settingsFieldRects[kShortcutCount]{};
   D2D1_RECT_F settingsClearRects[kShortcutCount]{};
@@ -4660,10 +4691,7 @@ void layoutModals() {
       }
     }
 
-    // Tab 2: PDF 文档
-    g->settingsPdfTextLayerRect = D2D1::RectF(contentL, T + 96.0f, contentR, T + 152.0f);
-    g->settingsPdfMergeRect = D2D1::RectF(contentL, T + 160.0f, contentR, T + 216.0f);
-    g->settingsPdfStripNoiseRect = D2D1::RectF(contentL, T + 224.0f, contentR, T + 280.0f);
+    // Tab 2: PDF 文档 (laid out below after layoutSegCard helper)
 
     // Tab 3: 快捷键
     const float fieldL = contentL + 196.0f;
@@ -4703,8 +4731,58 @@ void layoutModals() {
         segs[k] = D2D1::RectF(x0, segTop + 2.0f, x0 + segW, segBot - 2.0f);
       }
     };
-    layoutSegCard(g->settingsPdfDpiCardRect, g->settingsPdfDpiSegRects, 3, contentL, contentR,
-                  T + 318.0f, 228.0f, 62.0f);
+    {
+      const float vpTop = T + 64.0f;
+      const float vpBot = footerTop - 8.0f;
+      g->settingsPdfViewport = D2D1::RectF(contentL - 2.0f, vpTop, contentR + 10.0f, vpBot);
+      const float cardR = contentR - 8.0f;
+      float py = vpTop + 2.0f;
+      g->settingsPdfSecRects[0] = D2D1::RectF(contentL, py, cardR, py + 18.0f);
+      py += 22.0f;
+      g->settingsPdfTextLayerRect = D2D1::RectF(contentL, py, cardR, py + 54.0f);
+      py += 60.0f;
+      g->settingsPdfMergeRect = D2D1::RectF(contentL, py, cardR, py + 54.0f);
+      py += 60.0f;
+      g->settingsPdfStripNoiseRect = D2D1::RectF(contentL, py, cardR, py + 54.0f);
+      py += 64.0f;
+
+      g->settingsPdfSecRects[1] = D2D1::RectF(contentL, py, cardR, py + 18.0f);
+      py += 22.0f;
+      layoutSegCard(g->settingsPdfDpiCardRect, g->settingsPdfDpiSegRects, 5, contentL, cardR, py,
+                    276.0f, 60.0f);
+      py += 66.0f;
+      layoutSegCard(g->settingsPdfMaxEdgeCardRect, g->settingsPdfMaxEdgeSegRects, 5, contentL,
+                    cardR, py, 276.0f, 60.0f);
+      py += 66.0f;
+      layoutSegCard(g->settingsPdfTilingCardRect, g->settingsPdfTilingSegRects, 3, contentL, cardR,
+                    py, 198.0f, 58.0f);
+      py += 64.0f;
+      g->settingsPdfRoiSupersampleRect = D2D1::RectF(contentL, py, cardR, py + 56.0f);
+      py += 56.0f;
+
+      const float totalH = py - vpTop;
+      const float vpH = std::max(1.0f, vpBot - vpTop);
+      g->settingsPdfMaxScrollY = std::max(0.0f, totalH - vpH + 4.0f);
+      g->settingsPdfScrollY = std::clamp(g->settingsPdfScrollY, 0.0f, g->settingsPdfMaxScrollY);
+      const float sy = g->settingsPdfScrollY;
+      if (sy > 0.0f) {
+        auto shiftR = [sy](D2D1_RECT_F& r) {
+          r.top -= sy;
+          r.bottom -= sy;
+        };
+        for (int s = 0; s < 2; ++s) shiftR(g->settingsPdfSecRects[s]);
+        shiftR(g->settingsPdfTextLayerRect);
+        shiftR(g->settingsPdfMergeRect);
+        shiftR(g->settingsPdfStripNoiseRect);
+        shiftR(g->settingsPdfDpiCardRect);
+        for (int k = 0; k < 5; ++k) shiftR(g->settingsPdfDpiSegRects[k]);
+        shiftR(g->settingsPdfMaxEdgeCardRect);
+        for (int k = 0; k < 5; ++k) shiftR(g->settingsPdfMaxEdgeSegRects[k]);
+        shiftR(g->settingsPdfTilingCardRect);
+        for (int k = 0; k < 3; ++k) shiftR(g->settingsPdfTilingSegRects[k]);
+        shiftR(g->settingsPdfRoiSupersampleRect);
+      }
+    }
 
     {
       const float vpTop = T + 64.0f;
@@ -6892,7 +6970,7 @@ void startConvertToDocxDialog() {
   tr::DocConvertOptions docOpt;
   docOpt.pdf = dirs.pdf;
   docOpt.tryEditableCharts = true;
-  docOpt.renderDpi = (dirs.pdf.dpi >= 72 && dirs.pdf.dpi <= 400) ? dirs.pdf.dpi : 200;
+  docOpt.renderDpi = (dirs.pdf.dpi >= 72 && dirs.pdf.dpi <= 600) ? dirs.pdf.dpi : 200;
 
   if (g->docxWorker.joinable()) g->docxWorker.join();
   g->docxConverting = true;
@@ -10939,12 +11017,14 @@ void paintSettings() {
   } else if (g->settingsTab == kSettingsTabPdf) {
     drawText(L"PDF 文档", g->fmtDialogTitle,
              D2D1::RectF(contentL, T + 14.0f, R - 48.0f, T + 42.0f), g->theme.textPrimary);
-    drawText(L"配置 PDF 文本提取、跨页合并与渲染分辨率；页码范围与常用开关也可在 PDF 预览栏直接调整。",
+    drawText(L"配置 PDF 文本提取、高分辨率渲染、2D 分块检测与极小字局部超采样。",
              g->fmtCaption, D2D1::RectF(contentL, T + 44.0f, contentR, T + 62.0f),
              g->theme.textTertiary);
 
-    drawText(L"提取与合并", g->fmtSection,
-             D2D1::RectF(contentL, T + 72.0f, contentR, T + 92.0f), g->theme.textPrimary);
+    const D2D1_RECT_F vp = g->settingsPdfViewport;
+    g->dc->PushAxisAlignedClip(vp, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+
+    drawText(L"提取与合并", g->fmtSection, g->settingsPdfSecRects[0], g->theme.textPrimary);
     paintToggleCard(g->settingsPdfTextLayerRect, kSetHitPdfTextLayer, L"优先使用电子 PDF 文本层",
                     L"电子版 PDF 直接提取原生文本层（还原全角符号与换行）；关闭则强制渲染后 OCR",
                     g->pdfOpts.textLayer);
@@ -10955,13 +11035,59 @@ void paintSettings() {
                     L"跨页合并时自动过滤页码、打印时间戳等非表格页眉页脚行",
                     g->pdfOpts.stripPageNoise);
 
-    drawText(L"渲染质量", g->fmtSection,
-             D2D1::RectF(contentL, T + 294.0f, contentR, T + 314.0f), g->theme.textPrimary);
-    const wchar_t* dpiLabels[3] = {L"150 DPI", L"200 DPI", L"300 DPI"};
+    drawText(L"渲染与高精度泛化", g->fmtSection, g->settingsPdfSecRects[1], g->theme.textPrimary);
+    const int dpiSegIdx = pdfDpiToSegIndex(g->pdfOpts.dpi);
+    const std::wstring customDpiLabel =
+        (dpiSegIdx == 4) ? (std::to_wstring(g->pdfOpts.dpi) + L" DPI") : L"自定义";
+    const wchar_t* dpiLabels[5] = {L"150", L"200", L"300", L"600", customDpiLabel.c_str()};
+    std::wstring dpiSub =
+        L"支持 72～600 DPI 自由设定；A4 常规推荐 200，A3/密表推荐 300，极小字可设 450～600";
+    if (g->pdfDoc && g->pdfDoc->isOpen()) {
+      double pw = 0.0, ph = 0.0;
+      if (g->pdfDoc->getPageSizePt(g->pdfCurrentPage, &pw, &ph)) {
+        const tr::PdfRenderPlan plan =
+            tr::computePdfRenderPlan(pw, ph, g->pdfOpts.dpi, g->pdfOpts.maxLongEdgePx);
+        wchar_t buf[160]{};
+        std::swprintf(buf, 160, L"当前页预计渲染 %d×%d px（有效 %d DPI，约 %.0f MB 峰值位图）",
+                      plan.dstW, plan.dstH, plan.effectiveDpi, std::max(1.0, plan.estRamMb));
+        dpiSub = buf;
+      }
+    }
     paintSegmentedCard(g->settingsPdfDpiCardRect, g->settingsPdfDpiSegRects, kSetHitPdfDpiBase,
-                       L"扫描件渲染分辨率",
-                       L"影响扫描版或强制 OCR 时的识别清晰度与耗时；200 DPI 适合常规 A4 账单",
-                       dpiLabels, pdfDpiToSegIndex(g->pdfOpts.dpi));
+                       L"扫描件渲染分辨率 (DPI)", dpiSub.c_str(), dpiLabels, dpiSegIdx, 5);
+
+    const int edgeSegIdx = pdfMaxEdgeToSegIndex(g->pdfOpts.maxLongEdgePx);
+    const std::wstring customEdgeLabel =
+        (edgeSegIdx == 4) ? std::to_wstring(g->pdfOpts.maxLongEdgePx) : L"自定义";
+    const wchar_t* edgeLabels[5] = {L"自动", L"3200", L"5400", L"7200", customEdgeLabel.c_str()};
+    paintSegmentedCard(
+        g->settingsPdfMaxEdgeCardRect, g->settingsPdfMaxEdgeSegRects, kSetHitPdfMaxEdgeBase,
+        L"最大长边像素上限 (px)",
+        L"自动模式跟随 DPI 与 64MP 内存安全预算，不再强制压扁 A4/A3 高 DPI 页面", edgeLabels,
+        edgeSegIdx, 5);
+
+    const wchar_t* tilingLabels[3] = {L"自动", L"强制", L"关闭"};
+    paintSegmentedCard(g->settingsPdfTilingCardRect, g->settingsPdfTilingSegRects,
+                       kSetHitPdfTilingBase, L"高分辨率 2D 分块检测",
+                       L"大图/密表动态切片近 1:1 跑 DBNet（最多 8×8 块），防止小字被缩放漏检",
+                       tilingLabels, static_cast<int>(g->pdfOpts.detTiling), 3);
+
+    paintToggleCard(g->settingsPdfRoiSupersampleRect, kSetHitPdfRoiSupersample,
+                    L"极小字局部 600 DPI 超采样",
+                    L"仅对字高过小或低置信度文本框回 PDF 矢量按 600 DPI 局部重渲再识别，兼顾精度与速度",
+                    g->pdfOpts.roiSupersample);
+
+    g->dc->PopAxisAlignedClip();
+
+    if (g->settingsPdfMaxScrollY > 0.5f && vp.bottom > vp.top) {
+      const float vpH = std::max(1.0f, vp.bottom - vp.top);
+      const float totalH = vpH + g->settingsPdfMaxScrollY;
+      const float thumbH = std::max(28.0f, vpH * (vpH / totalH));
+      const float frac = g->settingsPdfScrollY / g->settingsPdfMaxScrollY;
+      const float thumbY = vp.top + frac * (vpH - thumbH);
+      D2D1_RECT_F thumbRect = D2D1::RectF(contentR - 1.5f, thumbY, contentR + 2.5f, thumbY + thumbH);
+      fillRound(thumbRect, 2.0f, g->theme.scrollThumb);
+    }
   } else if (g->settingsTab == kSettingsTabShortcuts) {
     drawText(L"快捷键", g->fmtDialogTitle,
              D2D1::RectF(contentL, T + 14.0f, R - 48.0f, T + 42.0f), g->theme.textPrimary);
@@ -11502,11 +11628,18 @@ int hitSettingsElement(float x, float y) {
       if (ptInRect(g->settingsWatermarkFilterRect, x, y)) return kSetHitWatermarkTextFilter;
     }
   } else if (g->settingsTab == kSettingsTabPdf) {
-    if (ptInRect(g->settingsPdfTextLayerRect, x, y)) return kSetHitPdfTextLayer;
-    if (ptInRect(g->settingsPdfMergeRect, x, y)) return kSetHitPdfMergePages;
-    if (ptInRect(g->settingsPdfStripNoiseRect, x, y)) return kSetHitPdfStripNoise;
-    for (int k = 0; k < 3; ++k) {
-      if (ptInRect(g->settingsPdfDpiSegRects[k], x, y)) return kSetHitPdfDpiBase + k;
+    if (ptInRect(g->settingsPdfViewport, x, y)) {
+      if (ptInRect(g->settingsPdfTextLayerRect, x, y)) return kSetHitPdfTextLayer;
+      if (ptInRect(g->settingsPdfMergeRect, x, y)) return kSetHitPdfMergePages;
+      if (ptInRect(g->settingsPdfStripNoiseRect, x, y)) return kSetHitPdfStripNoise;
+      for (int k = 0; k < 5; ++k) {
+        if (ptInRect(g->settingsPdfDpiSegRects[k], x, y)) return kSetHitPdfDpiBase + k;
+        if (ptInRect(g->settingsPdfMaxEdgeSegRects[k], x, y)) return kSetHitPdfMaxEdgeBase + k;
+      }
+      for (int k = 0; k < 3; ++k) {
+        if (ptInRect(g->settingsPdfTilingSegRects[k], x, y)) return kSetHitPdfTilingBase + k;
+      }
+      if (ptInRect(g->settingsPdfRoiSupersampleRect, x, y)) return kSetHitPdfRoiSupersample;
     }
   } else if (g->settingsTab == kSettingsTabShortcuts) {
     for (int i = 0; i < kShortcutCount; ++i) {
@@ -12039,7 +12172,15 @@ bool loadHotkeySettings(const std::wstring& configPath = L"") {
   readBool("pdfTextLayer", g->pdfOpts.textLayer);
   readBool("pdfMergePages", g->pdfOpts.mergePages);
   readBool("pdfStripPageNoise", g->pdfOpts.stripPageNoise);
-  if (readInt("pdfDpi", v) && v >= 72 && v <= 400) g->pdfOpts.dpi = v;
+  if (readInt("pdfDpi", v) && v >= tr::kPdfDpiMin && v <= tr::kPdfDpiMax) g->pdfOpts.dpi = v;
+  if (readInt("pdfMaxEdge", v) &&
+      (v == 0 || (v >= tr::kPdfMaxEdgeMin && v <= tr::kPdfMaxEdgeMax))) {
+    g->pdfOpts.maxLongEdgePx = v;
+  }
+  if (readInt("detTiling", v) && v >= 0 && v <= 2) {
+    g->pdfOpts.detTiling = static_cast<tr::DetTilingMode>(v);
+  }
+  readBool("pdfRoiSupersample", g->pdfOpts.roiSupersample);
   readBool("sidebarCollapsed", g->sidebarCollapsed);
   readBool("advancedExpanded", g->advancedExpanded);
   readBool("alwaysOnTop", g->alwaysOnTop);
@@ -12167,7 +12308,13 @@ void saveHotkeySettings() {
       {"pdfTextLayer", g->pdfOpts.textLayer},
       {"pdfMergePages", g->pdfOpts.mergePages},
       {"pdfStripPageNoise", g->pdfOpts.stripPageNoise},
-      {"pdfDpi", std::clamp(g->pdfOpts.dpi, 72, 400)},
+      {"pdfDpi", std::clamp(g->pdfOpts.dpi, tr::kPdfDpiMin, tr::kPdfDpiMax)},
+      {"pdfMaxEdge",
+       g->pdfOpts.maxLongEdgePx <= 0
+           ? 0
+           : std::clamp(g->pdfOpts.maxLongEdgePx, tr::kPdfMaxEdgeMin, tr::kPdfMaxEdgeMax)},
+      {"detTiling", static_cast<int>(g->pdfOpts.detTiling)},
+      {"pdfRoiSupersample", g->pdfOpts.roiSupersample},
       {"sidebarCollapsed", g->sidebarCollapsed},
       {"advancedExpanded", g->advancedExpanded},
       {"alwaysOnTop", g->alwaysOnTop},
@@ -12381,6 +12528,9 @@ void resetCurrentSettingsTab() {
     g->pdfOpts.mergePages = true;
     g->pdfOpts.stripPageNoise = true;
     g->pdfOpts.dpi = 200;
+    g->pdfOpts.maxLongEdgePx = 0;
+    g->pdfOpts.detTiling = tr::DetTilingMode::Auto;
+    g->pdfOpts.roiSupersample = true;
     saveHotkeySettings();
     syncControlStates();
   } else if (g->settingsTab == kSettingsTabGeneral) {
@@ -17140,8 +17290,58 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
             g->pdfOpts.stripPageNoise = !g->pdfOpts.stripPageNoise;
             saveHotkeySettings();
             syncControlStates();
-          } else if (b >= kSetHitPdfDpiBase && b < kSetHitPdfDpiBase + 3) {
-            g->pdfOpts.dpi = segIndexToPdfDpi(b - kSetHitPdfDpiBase);
+          } else if (b >= kSetHitPdfDpiBase && b < kSetHitPdfDpiBase + 5) {
+            const int segIdx = b - kSetHitPdfDpiBase;
+            if (segIdx == 4) {
+              std::wstring entered;
+              if (runInputModal(hwnd, IconKind::Document, L"自定义 PDF 渲染分辨率 (DPI)",
+                                L"输入 72～600 之间的整数 DPI（A4 极小字可设 450～600，A3 推荐 300～450）：",
+                                L"例如：450", std::to_wstring(g->pdfOpts.dpi), L"", L"确定", L"取消",
+                                false, false, false, 0, 0, &entered)) {
+                const int d = _wtoi(trimWide(entered).c_str());
+                if (d >= tr::kPdfDpiMin && d <= tr::kPdfDpiMax) {
+                  g->pdfOpts.dpi = d;
+                  saveHotkeySettings();
+                  setInfoBar(InfoSeverity::Success,
+                             L"已将 PDF 渲染分辨率设为 " + std::to_wstring(d) + L" DPI。");
+                } else {
+                  setInfoBar(InfoSeverity::Warning, L"请输入 72～600 之间的有效整数 DPI。");
+                }
+              }
+            } else {
+              g->pdfOpts.dpi = segIndexToPdfDpi(segIdx);
+              saveHotkeySettings();
+            }
+          } else if (b >= kSetHitPdfMaxEdgeBase && b < kSetHitPdfMaxEdgeBase + 5) {
+            const int segIdx = b - kSetHitPdfMaxEdgeBase;
+            if (segIdx == 4) {
+              std::wstring entered;
+              if (runInputModal(hwnd, IconKind::Document, L"自定义最大长边像素上限",
+                                L"输入 0（自动按 DPI 与 64MP 内存预算）或 512～12000 之间的整数像素：",
+                                L"例如：0 或 8000", std::to_wstring(g->pdfOpts.maxLongEdgePx),
+                                L"", L"确定", L"取消", false, false, false, 0, 0, &entered)) {
+                const std::wstring trimmed = trimWide(entered);
+                const int px = trimmed.empty() ? 0 : _wtoi(trimmed.c_str());
+                if (px == 0 || (px >= tr::kPdfMaxEdgeMin && px <= tr::kPdfMaxEdgeMax)) {
+                  g->pdfOpts.maxLongEdgePx = px;
+                  saveHotkeySettings();
+                  setInfoBar(InfoSeverity::Success,
+                             px == 0 ? L"已将最大长边像素上限设为自动（跟随 DPI 与内存预算）。"
+                                     : L"已将最大长边像素上限设为 " + std::to_wstring(px) + L" px。");
+                } else {
+                  setInfoBar(InfoSeverity::Warning,
+                             L"请输入 0（自动）或 512～12000 之间的有效像素值。");
+                }
+              }
+            } else {
+              g->pdfOpts.maxLongEdgePx = segIndexToPdfMaxEdge(segIdx);
+              saveHotkeySettings();
+            }
+          } else if (b >= kSetHitPdfTilingBase && b < kSetHitPdfTilingBase + 3) {
+            g->pdfOpts.detTiling = static_cast<tr::DetTilingMode>(b - kSetHitPdfTilingBase);
+            saveHotkeySettings();
+          } else if (b == kSetHitPdfRoiSupersample) {
+            g->pdfOpts.roiSupersample = !g->pdfOpts.roiSupersample;
             saveHotkeySettings();
           } else if (b == kSetHitAutoCopyTsv) {
             toggleAutoCopyTsv();
@@ -17369,6 +17569,22 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
                 std::clamp(g->settingsEnhanceScrollY + step, 0.0f, g->settingsEnhanceMaxScrollY);
             if (next != g->settingsEnhanceScrollY) {
               g->settingsEnhanceScrollY = next;
+              layoutModals();
+              g->settingsHot = hitSettingsElement(dp.x, dp.y);
+              InvalidateRect(hwnd, nullptr, FALSE);
+            }
+          }
+        } else if (g->settingsTab == kSettingsTabPdf && g->settingsPdfMaxScrollY > 0.5f) {
+          POINT pt{GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)};
+          ScreenToClient(hwnd, &pt);
+          D2D1_POINT_2F dp = clientPxToDip(pt);
+          if (ptInRect(g->settingsPdfViewport, dp.x, dp.y)) {
+            int delta = GET_WHEEL_DELTA_WPARAM(wParam);
+            float step = (delta > 0 ? -1.0f : 1.0f) * 56.0f;
+            float next =
+                std::clamp(g->settingsPdfScrollY + step, 0.0f, g->settingsPdfMaxScrollY);
+            if (next != g->settingsPdfScrollY) {
+              g->settingsPdfScrollY = next;
               layoutModals();
               g->settingsHot = hitSettingsElement(dp.x, dp.y);
               InvalidateRect(hwnd, nullptr, FALSE);
@@ -19263,7 +19479,7 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR lpCmdLine, int nCmdSho
     const std::wstring pdfDpiArg = argValue(lpCmdLine, L"--pdf-dpi");
     if (!pdfDpiArg.empty()) {
       const int d = _wtoi(pdfDpiArg.c_str());
-      if (d >= 72 && d <= 400) g->pdfOpts.dpi = d;
+      if (d >= 72 && d <= 600) g->pdfOpts.dpi = d;
     }
     if (argValue(lpCmdLine, L"--pdf-no-merge") == L"1") g->pdfOpts.mergePages = false;
     loadImageFromPath(imageArg, !pdfPagesArg.empty());

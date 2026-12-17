@@ -291,6 +291,10 @@ class OcrPipeline {
     const std::vector<std::vector<cv::Point>>* precomputedPolys = nullptr;
     bool deferRecRelease = false;   // keep rec_ loaded across postprocess re-OCR until caller resets ocr
     bool enable2dTiling = false;    // adaptive 2D overlapping tile DBNet for dense large-format tables (e.g. A3 PDF)
+    bool force2dTiling = false;     // force 2D overlapping tile DBNet on images larger than 1440 px
+    // Optional callback to batch-render tiny/low-conf boxes at 600 DPI directly from PDFium.
+    std::function<std::vector<cv::Mat>(const std::vector<cv::Rect>&)> pdfRoiSupersampleFn;
+    int pdfRoiSupersampleMaxBoxes = 48;
   };
 
   // `refinePolys` runs on the detected polygons before cropping; the caller uses it
@@ -305,10 +309,13 @@ class OcrPipeline {
     std::vector<std::vector<cv::Point>> polys;
     const int longSide = std::max(bgr.rows, bgr.cols);
     const int effDetLimit = (longSide > 1600) ? highResDetLimit_ : 960;
+    const bool wants2dTiling =
+        !isExtremeTall(bgr.rows, bgr.cols) &&
+        ((runOpt.force2dTiling && longSide > 1440) ||
+         (runOpt.enable2dTiling && runOpt.precomputedPolys &&
+          needsDense2dTiling(bgr, *runOpt.precomputedPolys, effDetLimit)));
     const bool reusePrecomputed =
-        runOpt.precomputedPolys && !isExtremeTall(bgr.rows, bgr.cols) &&
-        !(runOpt.enable2dTiling &&
-          needsDense2dTiling(bgr, *runOpt.precomputedPolys, effDetLimit));
+        runOpt.precomputedPolys && !isExtremeTall(bgr.rows, bgr.cols) && !wants2dTiling;
     if (reusePrecomputed) {
       polys = *runOpt.precomputedPolys;
       if (refinePolys) polys = refinePolys(bgr, polys);
@@ -336,12 +343,12 @@ class OcrPipeline {
       std::vector<double> scores;
       {
         StageTimer rt("run_det");
-        if (runOpt.precomputedPolys && runOpt.enable2dTiling &&
-            !isExtremeTall(bgr.rows, bgr.cols)) {
+        if (runOpt.precomputedPolys && wants2dTiling) {
           polys = detectTextPolysTiled2d(bgr, *runOpt.precomputedPolys, cancel, refinePolys,
                                          &scores);
         } else {
-          polys = detectTextPolys(bgr, cancel, refinePolys, &scores, runOpt.enable2dTiling);
+          polys = detectTextPolys(bgr, cancel, refinePolys, &scores, runOpt.enable2dTiling,
+                                  runOpt.force2dTiling);
         }
       }
       if (!reuseModels_ || longSide > 1600) {
@@ -487,9 +494,75 @@ class OcrPipeline {
           }
         }
       }
+      // Adaptive 600 DPI PDFium local ROI supersampling for tiny or low-confidence text
+      // boxes on rasterized PDF pages: re-renders only the small failing boxes at 600 DPI
+      // directly from PDF vectors instead of rasterizing the entire page at 600 DPI.
+      if (runOpt.isPdfPage && runOpt.pdfRoiSupersampleFn && total > 0 &&
+          !(cancel && cancel->load())) {
+        struct SuperCand {
+          int idx;
+          int bh;
+          double score;
+          cv::Rect rect;
+        };
+        std::vector<SuperCand> cands;
+        for (int i = 0; i < (int)polys.size(); ++i) {
+          if (cropRotated[(size_t)i] || polys[(size_t)i].empty()) continue;
+          const cv::Rect bb = cv::boundingRect(polys[(size_t)i]) & cv::Rect(0, 0, bgr.cols, bgr.rows);
+          if (bb.width < 4 || bb.height < 4) continue;
+          const double sc = results[(size_t)i].score;
+          const bool emptyTxt = results[(size_t)i].text.empty();
+          const bool tinyGlyph = (bb.height < 20);
+          if (!emptyTxt && !tinyGlyph && sc >= runOpt.pdfRefineThresh) continue;
+          const int padX = std::clamp(bb.height / 4, 2, 8);
+          const int padY = std::clamp(bb.height / 5, 2, 6);
+          const int rx0 = std::max(0, bb.x - padX);
+          const int ry0 = std::max(0, bb.y - padY);
+          const int rx1 = std::min(bgr.cols, bb.x + bb.width + padX);
+          const int ry1 = std::min(bgr.rows, bb.y + bb.height + padY);
+          if (rx1 <= rx0 || ry1 <= ry0) continue;
+          cands.push_back({i, bb.height, emptyTxt ? 0.0 : sc, cv::Rect(rx0, ry0, rx1 - rx0, ry1 - ry0)});
+        }
+        if (!cands.empty()) {
+          std::sort(cands.begin(), cands.end(), [](const SuperCand& a, const SuperCand& b) {
+            if (std::fabs(a.score - b.score) > 0.02) return a.score < b.score;
+            return a.bh < b.bh;
+          });
+          const int maxSuper = std::clamp(runOpt.pdfRoiSupersampleMaxBoxes, 1, 96);
+          if ((int)cands.size() > maxSuper) cands.resize((size_t)maxSuper);
+          std::vector<cv::Rect> reqRects;
+          reqRects.reserve(cands.size());
+          for (const auto& c : cands) reqRects.push_back(c.rect);
+          StageTimer sst("pdf_roi_supersample");
+          sst.note("boxes=" + std::to_string(reqRects.size()));
+          std::vector<cv::Mat> rawSuper = runOpt.pdfRoiSupersampleFn(reqRects);
+          std::vector<int> validIdx;
+          std::vector<cv::Mat> validCrops;
+          validIdx.reserve(rawSuper.size());
+          validCrops.reserve(rawSuper.size());
+          for (size_t k = 0; k < rawSuper.size() && k < cands.size(); ++k) {
+            if (rawSuper[k].empty() || rawSuper[k].rows < 6 || rawSuper[k].cols < 6) continue;
+            validIdx.push_back(cands[k].idx);
+            validCrops.push_back(std::move(rawSuper[k]));
+          }
+          if (!validCrops.empty()) {
+            std::vector<RecModel::Result> superRes = rec_->recognizeMany(validCrops, cancel);
+            if (superRes.size() == validIdx.size()) {
+              for (size_t k = 0; k < validIdx.size(); ++k) {
+                const int idx = validIdx[k];
+                const bool wasEmpty = results[(size_t)idx].text.empty();
+                if (superRes[k].text.empty()) continue;
+                if ((wasEmpty && superRes[k].score >= 0.60) ||
+                    (!wasEmpty && superRes[k].score > results[(size_t)idx].score + 0.01)) {
+                  results[(size_t)idx] = std::move(superRes[k]);
+                }
+              }
+            }
+          }
+        }
+      }
 
       // Selective high-fidelity refinement for low-confidence crops.
-      // Runs on rasterized PDF pages, when --enhance-refine is opted in, OR automatically
       // when the recognizer's own CTC confidence distribution signals a genuinely degraded
       // image (blur, low-res downscale, heavy JPEG compression, or faded ink). Clean digital
       // screenshots and Golden Tests (mean score ~0.97+) never trip the degraded gate.
@@ -1370,8 +1443,8 @@ class OcrPipeline {
     const int H = bgr.rows;
     constexpr int kTargetCore = 1400;
     constexpr int kPad = 192;
-    int gridCols = std::clamp((W + kTargetCore - 1) / kTargetCore, 1, 5);
-    int gridRows = std::clamp((H + kTargetCore - 1) / kTargetCore, 1, 5);
+    int gridCols = std::clamp((W + kTargetCore - 1) / kTargetCore, 1, 8);
+    int gridRows = std::clamp((H + kTargetCore - 1) / kTargetCore, 1, 8);
     if (gridCols == 1 && gridRows == 1) {
       if (W >= H) gridCols = 2;
       else gridRows = 2;
@@ -1507,14 +1580,16 @@ class OcrPipeline {
   std::vector<std::vector<cv::Point>> detectTextPolys(
       const cv::Mat& bgr, const std::atomic<bool>* cancel,
       const PolyRefiner& refinePolys, std::vector<double>* scores,
-      bool enable2dTiling = false) {
+      bool enable2dTiling = false, bool force2dTiling = false) {
     if (!isExtremeTall(bgr.rows, bgr.cols)) {
       std::vector<std::vector<cv::Point>> out = det_->run(bgr, scores);
       if (cancel && cancel->load()) return {};
-      if (enable2dTiling && needsDense2dTiling(bgr, out, det_->config().limitSideLen)) {
+      const bool shouldTile =
+          (force2dTiling && std::max(bgr.rows, bgr.cols) > 1440) ||
+          (enable2dTiling && needsDense2dTiling(bgr, out, det_->config().limitSideLen));
+      if (shouldTile) {
         return detectTextPolysTiled2d(bgr, out, cancel, refinePolys, scores);
       }
-      repairVerticalClusterPolys(bgr, out, scores, cancel);
       if (cancel && cancel->load()) return {};
       if (refinePolys) out = refinePolys(bgr, out);
       return out;

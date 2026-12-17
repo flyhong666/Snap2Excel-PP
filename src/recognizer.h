@@ -332,21 +332,34 @@ struct EnhanceOptions {
   bool operator!=(const EnhanceOptions& o) const { return !(*this == o); }
 };
 
+// Policy for high-resolution 2D overlapping tile DBNet detection:
+//   Auto:   Automatically tile large/dense pages when downscaled text height <= 12 px
+//   Always: Force 2D overlapping tile detection on images larger than 1440 px
+//   Off:    Disable 2D tiling (single full-page DBNet pass)
+enum class DetTilingMode {
+  Auto = 0,
+  Always = 1,
+  Off = 2,
+};
+
 // Options for PDF document recognition (e.g. multi-page bank statements exported from
 // online banking apps or printed/scanned at offline self-service terminals).
 struct PdfOptions {
-  int dpi = 200;               // rasterization DPI (72..400); 200 DPI fits dense A4 statements
-  int maxLongEdgePx = 3200;    // clamp rendered page long edge to bound peak RAM
+  int dpi = 200;               // rasterization DPI (72..600); 200 DPI fits dense A4 statements
+  int maxLongEdgePx = 0;       // 0 = auto (DPI + 64MP budget); otherwise explicit clamp (512..12000)
   std::string pageRange;       // 1-based range e.g. "1-5,8"; empty = all pages
   std::string password;        // optional password for encrypted PDF statements
   bool mergePages = true;      // stitch compatible consecutive page tables & dedupe headers
   bool stripPageNoise = true;  // strip page-number / print-timestamp footer rows on merge
   bool textLayer = true;       // use the PDF text layer for electronic PDFs; false forces render+OCR
+  DetTilingMode detTiling = DetTilingMode::Auto;  // high-res 2D overlapping tile DBNet policy
+  bool roiSupersample = true;  // adaptive 600 DPI PDFium local re-render for tiny/low-conf text
 
   bool operator==(const PdfOptions& o) const {
     return dpi == o.dpi && maxLongEdgePx == o.maxLongEdgePx && pageRange == o.pageRange &&
            password == o.password && mergePages == o.mergePages &&
-           stripPageNoise == o.stripPageNoise && textLayer == o.textLayer;
+           stripPageNoise == o.stripPageNoise && textLayer == o.textLayer &&
+           detTiling == o.detTiling && roiSupersample == o.roiSupersample;
   }
   bool operator!=(const PdfOptions& o) const { return !(*this == o); }
 };

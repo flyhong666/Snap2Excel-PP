@@ -958,9 +958,11 @@ struct Recognizer::Impl {
   // One image end to end. `isPdfPage` enables PDF-tuned OCR detection resolution,
   // zero-blur axis-aligned cropping, parallel low-confidence refinement, and dense
   // A4 portrait row-band slicing without affecting ordinary image Golden Tests.
-  std::vector<TableResult> runImage(const cv::Mat& bgr, const ProgressFn& progress,
-                                    const std::atomic<bool>* cancel,
-                                    bool isPdfPage = false) const;
+  std::vector<TableResult> runImage(
+      const cv::Mat& bgr, const ProgressFn& progress, const std::atomic<bool>* cancel,
+      bool isPdfPage = false,
+      const std::function<std::vector<cv::Mat>(const std::vector<cv::Rect>&)>& pdfRoiSupersampleFn =
+          {}) const;
 
   // MinerU basic PP-OCR table pipeline (SLANet_plus TableMatch + wired TableRecover fallback).
   std::vector<TableResult> runImageMinerU(const cv::Mat& bgr, const ProgressFn& progress,
@@ -2761,6 +2763,7 @@ std::vector<TableResult> Recognizer::run(const std::string& imagePath,
     struct PreparedPdfPage {
       cv::Mat rawBgr;
       cv::Mat bgr;
+      PreprocessInfo ppInfo{};
       std::wstring error;
       bool ok = false;
       bool cancelled = false;
@@ -2797,7 +2800,7 @@ std::vector<TableResult> Recognizer::run(const std::string& imagePath,
       pp.rawBgr = raw;
       {
         StageTimer pt("preprocess_pdf_page");
-        pp.bgr = preprocessPdfPageImage(raw);
+        pp.bgr = preprocessPdfPageImage(raw, &pp.ppInfo);
       }
       pp.ok = !pp.bgr.empty();
       if (!pp.ok && pp.error.empty()) pp.error = L"PDF 页面预处理结果为空";
@@ -2876,6 +2879,39 @@ std::vector<TableResult> Recognizer::run(const std::string& imagePath,
         continue;
       }
 
+      auto makeRoiSupersampleFn =
+          [&](int rawW, int rawH, int offX, int offY,
+              bool deskewed) -> std::function<std::vector<cv::Mat>(const std::vector<cv::Rect>&)> {
+        if (!impl_->dirs.pdf.roiSupersample || deskewed || impl_->dirs.cleanup.isActive() ||
+            rawW <= 0 || rawH <= 0) {
+          return {};
+        }
+        double pw = 0.0, ph = 0.0;
+        if (doc.getPageSizePt(pageIdx, &pw, &ph) && pw > 0.0 && ph > 0.0) {
+          const double curLongDpi =
+              static_cast<double>(std::max(rawW, rawH)) * 72.0 / std::max(pw, ph);
+          if (curLongDpi >= 540.0) return {};
+        }
+        return [&doc, pageIdx, rawW, rawH, offX, offY,
+                cancel](const std::vector<cv::Rect>& rects) -> std::vector<cv::Mat> {
+          std::vector<PdfNormRegion> regs;
+          regs.reserve(rects.size());
+          for (const auto& r : rects) {
+            PdfNormRegion nr;
+            nr.x0 = static_cast<double>(r.x + offX) / static_cast<double>(rawW);
+            nr.y0 = static_cast<double>(r.y + offY) / static_cast<double>(rawH);
+            nr.x1 = static_cast<double>(r.x + r.width + offX) / static_cast<double>(rawW);
+            nr.y1 = static_cast<double>(r.y + r.height + offY) / static_cast<double>(rawH);
+            regs.push_back(nr);
+          }
+          std::vector<cv::Mat> crops;
+          if (!doc.renderPageRegionsBgr(pageIdx, regs, kPdfDpiMax, 1600, &crops, cancel)) {
+            return {};
+          }
+          return crops;
+        };
+      };
+
       std::vector<TableResult> pageResults;
       double electronicTblHeightFrac = 0.0;
       for (const auto& tb : pageLayout.tableBoxes) {
@@ -2899,9 +2935,15 @@ std::vector<TableResult> Recognizer::run(const std::string& imagePath,
           const int x1 = std::clamp((int)std::ceil(tb.x1 * imgW) + pad, x0 + 1, imgW);
           const int y1 = std::clamp((int)std::ceil(tb.y1 * imgH) + pad, y0 + 1, imgH);
           if (x1 - x0 < 32 || y1 - y0 < 24) continue;
-          cv::Mat tblCrop = preprocessPdfPageImage(srcPage(cv::Rect(x0, y0, x1 - x0, y1 - y0)).clone());
+          PreprocessInfo subInfo{};
+          cv::Mat tblCrop = preprocessPdfPageImage(
+              srcPage(cv::Rect(x0, y0, x1 - x0, y1 - y0)).clone(), &subInfo);
+          auto ssFn = !prepared.rawBgr.empty()
+                          ? makeRoiSupersampleFn(imgW, imgH, x0 + subInfo.cropX, y0 + subInfo.cropY,
+                                                 subInfo.deskewed)
+                          : std::function<std::vector<cv::Mat>(const std::vector<cv::Rect>&)>{};
           std::vector<TableResult> sub =
-              impl_->runImage(tblCrop, pageProgress, cancel, /*isPdfPage=*/true);
+              impl_->runImage(tblCrop, pageProgress, cancel, /*isPdfPage=*/true, ssFn);
           for (auto& sr : sub) pageResults.push_back(std::move(sr));
         }
       } else {
@@ -2971,13 +3013,21 @@ std::vector<TableResult> Recognizer::run(const std::string& imagePath,
             const int y0 = std::max(0, r.y - pad);
             const int x1 = std::min(srcPage.cols, r.x + r.width + pad);
             const int y1 = std::min(srcPage.rows, r.y + r.height + pad);
-            cv::Mat tblCrop = preprocessPdfPageImage(srcPage(cv::Rect(x0, y0, x1 - x0, y1 - y0)).clone());
+            PreprocessInfo subInfo{};
+            cv::Mat tblCrop = preprocessPdfPageImage(
+                srcPage(cv::Rect(x0, y0, x1 - x0, y1 - y0)).clone(), &subInfo);
+            auto ssFn = makeRoiSupersampleFn(srcPage.cols, srcPage.rows, x0 + subInfo.cropX,
+                                             y0 + subInfo.cropY, subInfo.deskewed);
             std::vector<TableResult> sub =
-                impl_->runImage(tblCrop, pageProgress, cancel, /*isPdfPage=*/true);
+                impl_->runImage(tblCrop, pageProgress, cancel, /*isPdfPage=*/true, ssFn);
             for (auto& sr : sub) pageResults.push_back(std::move(sr));
           }
         } else {
-          pageResults = impl_->runImage(prepared.bgr, pageProgress, cancel, /*isPdfPage=*/true);
+          auto ssFn = makeRoiSupersampleFn(prepared.rawBgr.cols, prepared.rawBgr.rows,
+                                           prepared.ppInfo.cropX, prepared.ppInfo.cropY,
+                                           prepared.ppInfo.deskewed);
+          pageResults =
+              impl_->runImage(prepared.bgr, pageProgress, cancel, /*isPdfPage=*/true, ssFn);
         }
       }
       for (auto& trRes : pageResults) {
@@ -3470,10 +3520,11 @@ std::vector<TableResult> Recognizer::Impl::runImageMinerUVlm(const cv::Mat& bgrI
   return tables;
 }
 
-std::vector<TableResult> Recognizer::Impl::runImage(const cv::Mat& bgrIn,
-                                                    const ProgressFn& progress,
-                                                    const std::atomic<bool>* cancel,
-                                                    bool isPdfPage) const {
+std::vector<TableResult> Recognizer::Impl::runImage(
+    const cv::Mat& bgrIn, const ProgressFn& progress, const std::atomic<bool>* cancel,
+    bool isPdfPage,
+    const std::function<std::vector<cv::Mat>(const std::vector<cv::Rect>&)>& pdfRoiSupersampleFn)
+    const {
   auto report = [&](int pct, const wchar_t* stage) {
     if (progress) progress(pct, stage);
   };
@@ -3505,6 +3556,7 @@ std::vector<TableResult> Recognizer::Impl::runImage(const cv::Mat& bgrIn,
 
   std::vector<std::vector<cv::Point>> precomputedOrientPolys;
   bool hasPrecomputedOrientPolys = false;
+  int orientDegrees = 0;
   if (dirs.enhance.autoOrient && !dirs.useCloudOcr) {
     if (!ocr)
       ocr = std::make_unique<OcrPipeline>(dirs.det, dirs.rec, reuseModels, engineOpts.det,
@@ -3522,6 +3574,7 @@ std::vector<TableResult> Recognizer::Impl::runImage(const cv::Mat& bgrIn,
     orientation::OrientationDecision dec =
         orientation::decideOrientation(bgr, detFn, recFn, orientCfg, cancel);
     if (dec.degrees != 0) {
+      orientDegrees = dec.degrees;
       TR_LOG_INFO("orient", "rotated degrees=%d reason=%s", dec.degrees, dec.reason);
       orientedIn = orientation::rotateMat(bgrIn, dec.degrees);
       std::wstring msg = L"正在校正页面方向(" + std::to_wstring(dec.degrees) + L"°)…";
@@ -3546,7 +3599,10 @@ std::vector<TableResult> Recognizer::Impl::runImage(const cv::Mat& bgrIn,
                      dec.stats.meanDb, dec.origScore, dec.candScore);
     }
   }
-
+  const bool geomPreserved =
+      (orientDegrees == 0 && !applied.info.cropped && !applied.info.deskewed &&
+       !applied.info.perspectiveDewarped && !applied.info.windowChromeStripped &&
+       !applied.info.tableRoiCropped && bgr.rows == bgrIn.rows && bgr.cols == bgrIn.cols);
   const bool effRefine = applied.refineLowConf;
   const bool effColorRules = applied.colorRules;
   const GridSensitivity effGridSens =
@@ -3612,11 +3668,15 @@ std::vector<TableResult> Recognizer::Impl::runImage(const cv::Mat& bgrIn,
       const GridSensitivity gridSens = effGridSens;
       OcrPipeline::RunOptions ocrOpt;
       ocrOpt.deferRecRelease = true;
-      ocrOpt.enable2dTiling = true;
+      ocrOpt.enable2dTiling = (dirs.pdf.detTiling != DetTilingMode::Off);
+      ocrOpt.force2dTiling = (dirs.pdf.detTiling == DetTilingMode::Always);
       if (isPdfPage) {
         ocrOpt.isPdfPage = true;
         ocrOpt.pdfDetLimit =
             hwProfile.lowMemory ? 1280 : (hwProfile.highMemory ? 1920 : 1600);
+        if (dirs.pdf.roiSupersample && pdfRoiSupersampleFn && geomPreserved) {
+          ocrOpt.pdfRoiSupersampleFn = pdfRoiSupersampleFn;
+        }
       }
       if (hasPrecomputedOrientPolys) {
         ocrOpt.precomputedPolys = &precomputedOrientPolys;

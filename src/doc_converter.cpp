@@ -1762,7 +1762,7 @@ void processRasterPage(const cv::Mat& pageBgr, const ModelDirs& dirs, const DocC
     }
     if (!crops.empty()) {
       auto recs = recModel->recognizeMany(crops, nullptr);
-      const double effDpi = (opt.renderDpi >= 72 && opt.renderDpi <= 400) ? opt.renderDpi : 200.0;
+      const double effDpi = (opt.renderDpi >= 72 && opt.renderDpi <= 600) ? opt.renderDpi : 200.0;
       for (size_t i = 0; i < recs.size() && i < boxes.size(); ++i) {
         std::string txt = trimUtf8(recs[i].text);
         if (txt.empty() || recs[i].score < 0.35) continue;
@@ -1840,7 +1840,7 @@ DocWriteStats convertDocumentToDocx(const std::string& inputPath, const std::str
     if (cancel && cancel->load()) throw Cancelled();
   };
 
-  const int effRenderDpi = (opt.renderDpi >= 72 && opt.renderDpi <= 400) ? opt.renderDpi : 200;
+  const int effRenderDpi = (opt.renderDpi >= 72 && opt.renderDpi <= 600) ? opt.renderDpi : 200;
   DocConvertOptions effOpt = opt;
   effOpt.renderDpi = effRenderDpi;
 
