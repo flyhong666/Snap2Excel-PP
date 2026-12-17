@@ -243,6 +243,7 @@ struct VectorBar {
 struct PageBlockItem {
   double sortY = 0.0;
   double sortX = 0.0;
+  RectD box;
   DocBlock block;
 };
 
@@ -315,7 +316,8 @@ DocChart tryExtractEditableChart(const RectD& region, const std::vector<TextLine
     const double aspect = (bh > 1e-6) ? (bw / bh) : 99.0;
     const bool smallSquare =
         (bw <= maxSwatchW && bh <= maxSwatchH && aspect >= 0.45 && aspect <= 2.4);
-    if (smallSquare) {
+    const bool lineSwatch = (bw >= 7.0 && bw <= 28.0 && bh <= 4.5);
+    if (smallSquare || lineSwatch) {
       std::string legName;
       double bestDx = 1e9;
       for (const auto& tl : labels) {
@@ -508,6 +510,7 @@ DocChart tryExtractEditableChart(const RectD& region, const std::vector<TextLine
         double bestD = 1e9;
         bool found = false;
         for (const auto& tl : labels) {
+          if (isLegendLabel(tl)) continue;
           if (tl.box.cy() > vb.box.y0 + vb.box.h() * 0.35) continue;
           if (tl.box.y1 < vb.box.y0 - region.h() * 0.14) continue;
           if (std::fabs(tl.box.cx() - vb.box.cx()) > std::max(vb.box.w() * 1.15, 14.0)) continue;
@@ -697,6 +700,7 @@ DocChart tryExtractEditableChart(const RectD& region, const std::vector<TextLine
         double bestD = 1e9;
         bool found = false;
         for (const auto& tl : labels) {
+          if (isLegendLabel(tl)) continue;
           if (tl.box.cx() < vb.box.x1 - vb.box.w() * 0.25) continue;
           if (tl.box.x0 > vb.box.x1 + region.w() * 0.16) continue;
           if (std::fabs(tl.box.cy() - vb.box.cy()) > std::max(vb.box.h() * 1.1, 12.0)) continue;
@@ -866,6 +870,61 @@ DocChart tryExtractEditableChart(const RectD& region, const std::vector<TextLine
         const int pyBot =
             std::clamp(static_cast<int>(std::round((yBot - region.y0) * pxPerUnitY)), pyTop + 1, cropBgr.rows - 1);
 
+        // Multi-series line chart extraction using legend swatch colors
+        if (legendEntries.size() >= 2 && hasYScale) {
+          std::vector<ChartSeries> multiSeries;
+          bool allSeriesOk = true;
+          const int maxDxM = std::max(4, static_cast<int>(std::round(7.0 * pxPerUnitX)));
+          for (const auto& le : legendEntries) {
+            ChartSeries ms;
+            ms.name = le.name;
+            ms.hexColor = rgbToHex(le.r, le.g, le.b);
+            int mHits = 0;
+            for (const auto& xl : xLabels) {
+              const int px = std::clamp(
+                  static_cast<int>(std::round((xl.box.cx() - region.x0) * pxPerUnitX)), 0,
+                  cropBgr.cols - 1);
+              std::vector<int> ys;
+              for (int absDx = 0; absDx <= maxDxM && ys.empty(); ++absDx) {
+                for (int sign = -1; sign <= 1 && ys.empty(); sign += (absDx == 0 ? 3 : 2)) {
+                  const int cx = px + sign * absDx;
+                  if (cx < 0 || cx >= cropBgr.cols) continue;
+                  for (int y = pyTop; y <= pyBot; ++y) {
+                    if (mask.at<uint8_t>(y, cx) == 0) continue;
+                    const cv::Vec3b bgr = cropBgr.at<cv::Vec3b>(y, cx);
+                    const int dr = static_cast<int>(bgr[2]) - static_cast<int>(le.r);
+                    const int dg = static_cast<int>(bgr[1]) - static_cast<int>(le.g);
+                    const int db = static_cast<int>(bgr[0]) - static_cast<int>(le.b);
+                    if (dr * dr + dg * dg + db * db <= 65 * 65) ys.push_back(y);
+                  }
+                }
+              }
+              if (!ys.empty()) {
+                const int medY = ys[ys.size() / 2];
+                const double docY = region.y0 + medY / pxPerUnitY;
+                const double ratio = (yBot - docY) / std::max(1.0, yBot - yTop);
+                const double val = vBot + ratio * (vTop - vBot);
+                ms.values.push_back(std::round(val * 100.0) / 100.0);
+                ++mHits;
+              }
+            }
+            if (mHits == static_cast<int>(xLabels.size()) && mHits >= 3) {
+              multiSeries.push_back(std::move(ms));
+            } else {
+              allSeriesOk = false;
+              break;
+            }
+          }
+          if (allSeriesOk && multiSeries.size() >= 2) {
+            chart.type = ChartType::Line;
+            chart.title = detectedTitle;
+            for (const auto& xl : xLabels) chart.categories.push_back(xl.text);
+            chart.series = std::move(multiSeries);
+            chart.confidence = 0.78;
+            return chart;
+          }
+        }
+
         ChartSeries ser;
         ser.name = legendEntries.size() == 1 ? legendEntries[0].name : "趋势";
         int hits = 0;
@@ -948,8 +1007,8 @@ DocChart tryExtractEditableChart(const RectD& region, const std::vector<TextLine
     }
   }
 
-  // 5) Try PIE CHART only when there is NO Cartesian X/Y axis scale and NO bar series
-  if (!hasLeftMonotonicYAxis && !hasCartesianAxisLines && bars.size() < 2) {
+  // 5) Try PIE CHART when there is NO Cartesian X/Y axis scale (bar/line checks already ran above)
+  if (!hasLeftMonotonicYAxis && !hasCartesianAxisLines) {
     struct PieSlice {
       std::string label;
       double pct = 0.0;
@@ -1243,6 +1302,19 @@ void inspectPdfObjectRecursive(FPDF_PAGEOBJECT obj, const Affine2D& parentCtm, c
       return;
     }
 
+    // Short saturated colored horizontal stroke (e.g., line-chart legend swatch "— 2025")
+    if (rc.h() <= 4.5 && rc.w() >= 8.0 && rc.w() <= 26.0) {
+      unsigned int sr = 0, sg = 0, sb = 0, sa = 0;
+      if (FPDFPageObj_GetStrokeColor(obj, &sr, &sg, &sb, &sa) && sa > 40) {
+        const unsigned int satDiff = std::max({sr, sg, sb}) - std::min({sr, sg, sb});
+        if (satDiff >= 35) {
+          vectorBars.push_back({rc, sr, sg, sb});
+          vectorGraphicRects.push_back(rc);
+          return;
+        }
+      }
+    }
+
     int fillMode = FPDF_FILLMODE_NONE;
     FPDF_BOOL stroke = FALSE;
     FPDFPath_GetDrawMode(obj, &fillMode, &stroke);
@@ -1309,6 +1381,137 @@ bool startsWithSectionPrefix(const std::string& raw) {
   return false;
 }
 
+bool startsWithListMarker(const std::string& raw) {
+  const std::string s = trimUtf8(raw);
+  if (s.empty()) return false;
+  if (startsWithSectionPrefix(s)) return true;
+  static const char* kBullets[] = {"•", "·", "▪", "■", "●", "○", "※", "- ", "* ", "— "};
+  for (const char* b : kBullets) {
+    const size_t n = std::strlen(b);
+    if (s.size() >= n && s.compare(0, n, b) == 0) return true;
+  }
+  if (s[0] == '[' || s[0] == '(') {
+    size_t k = 1;
+    while (k < s.size() && s[k] >= '0' && s[k] <= '9') ++k;
+    if (k > 1 && k < s.size() && (s[k] == ']' || s[k] == ')')) return true;
+  }
+  if (s.size() >= 6 && s.compare(0, 3, "（") == 0 && s[3] >= '0' && s[3] <= '9') return true;
+  return false;
+}
+
+bool isCaptionLine(const std::string& raw) {
+  const std::string s = trimUtf8(raw);
+  if (s.compare(0, 6, "Figure") == 0 || s.compare(0, 4, "Fig.") == 0 ||
+      s.compare(0, 5, "Table") == 0) {
+    return true;
+  }
+  if (s.size() >= 4 && (s.compare(0, 3, "图") == 0 || s.compare(0, 3, "表") == 0)) {
+    size_t k = 3;
+    while (k < s.size() && (s[k] == ' ' || s[k] == '\t' ||
+           (k + 1 < s.size() && static_cast<unsigned char>(s[k]) == 0xC2 &&
+            static_cast<unsigned char>(s[k + 1]) == 0xA0))) {
+      k += (static_cast<unsigned char>(s[k]) == 0xC2) ? 2 : 1;
+    }
+    if (k < s.size() && s[k] >= '0' && s[k] <= '9') return true;
+  }
+  return false;
+}
+
+// Band-wise XY-cut reading-order sort: keeps full-width spanning elements in top-to-bottom
+// order while emitting side-by-side multi-column bands column-by-column (left col then right col).
+void sortPageItemsReadingOrder(std::vector<PageBlockItem>& items, double pageW) {
+  if (items.size() <= 1) return;
+  auto cmpYX = [](const PageBlockItem& a, const PageBlockItem& b) {
+    if (std::fabs(a.sortY - b.sortY) > 6.0) return a.sortY < b.sortY;
+    return a.sortX < b.sortX;
+  };
+  std::sort(items.begin(), items.end(), cmpYX);
+  if (pageW <= 1.0) return;
+
+  auto isFullWidthSpan = [&](const PageBlockItem& it) -> bool {
+    const double w = it.box.w();
+    if (w <= 0.0) return true;
+    return (w >= pageW * 0.52 && it.box.x0 < pageW * 0.44 && it.box.x1 > pageW * 0.56);
+  };
+
+  std::vector<PageBlockItem> result;
+  result.reserve(items.size());
+
+  auto flushBand = [&](std::vector<PageBlockItem>& band) {
+    if (band.size() <= 1) {
+      for (auto& b : band) result.push_back(std::move(b));
+      band.clear();
+      return;
+    }
+    std::vector<double> edges;
+    for (const auto& it : band) {
+      edges.push_back(it.box.x0);
+      edges.push_back(it.box.x1);
+    }
+    std::sort(edges.begin(), edges.end());
+    double bestSplit = -1.0;
+    double bestGutter = 0.0;
+    for (size_t i = 0; i + 1 < edges.size(); ++i) {
+      const double mid = 0.5 * (edges[i] + edges[i + 1]);
+      if (mid < pageW * 0.34 || mid > pageW * 0.66) continue;
+      bool crosses = false;
+      int leftCnt = 0, rightCnt = 0;
+      double maxLeftX = -1e18, minRightX = 1e18;
+      for (const auto& it : band) {
+        if (it.box.x0 < mid - 2.0 && it.box.x1 > mid + 2.0) {
+          crosses = true;
+          break;
+        }
+        if (it.box.cx() < mid) {
+          ++leftCnt;
+          maxLeftX = std::max(maxLeftX, it.box.x1);
+        } else {
+          ++rightCnt;
+          minRightX = std::min(minRightX, it.box.x0);
+        }
+      }
+      if (!crosses && leftCnt >= 1 && rightCnt >= 1 && (leftCnt + rightCnt) >= 3) {
+        const double gutter = minRightX - maxLeftX;
+        if (gutter >= std::max(10.0, pageW * 0.016) && gutter > bestGutter) {
+          bestGutter = gutter;
+          bestSplit = mid;
+        }
+      }
+    }
+
+    if (bestSplit > 0.0) {
+      std::vector<PageBlockItem> leftCol, rightCol;
+      for (auto& it : band) {
+        if (it.box.cx() < bestSplit) {
+          leftCol.push_back(std::move(it));
+        } else {
+          rightCol.push_back(std::move(it));
+        }
+      }
+      std::sort(leftCol.begin(), leftCol.end(), cmpYX);
+      std::sort(rightCol.begin(), rightCol.end(), cmpYX);
+      for (auto& it : leftCol) result.push_back(std::move(it));
+      for (auto& it : rightCol) result.push_back(std::move(it));
+    } else {
+      std::sort(band.begin(), band.end(), cmpYX);
+      for (auto& it : band) result.push_back(std::move(it));
+    }
+    band.clear();
+  };
+
+  std::vector<PageBlockItem> curBand;
+  for (auto& it : items) {
+    if (isFullWidthSpan(it)) {
+      flushBand(curBand);
+      result.push_back(std::move(it));
+    } else {
+      curBand.push_back(std::move(it));
+    }
+  }
+  flushBand(curBand);
+  items = std::move(result);
+}
+
 // Emits clustered headings & body paragraphs, grouping lines within the same X-column so
 // multi-column document pages maintain natural column-wise paragraph coherence.
 void buildParagraphBlocks(const std::vector<TextLine>& lines, double pageW,
@@ -1337,20 +1540,26 @@ void buildParagraphBlocks(const std::vector<TextLine>& lines, double pageW,
     if (used[i]) continue;
     used[i] = 1;
     const TextLine& first = sorted[i];
+    const double lineUnit = std::max(first.box.h(), first.fontSize);
 
     int heading = 0;
     if (first.fontSize >= bodyFs * 1.36) {
       heading = 1;
     } else if (first.fontSize >= bodyFs * 1.15) {
       heading = 2;
-    } else if (first.bold && !mostlyBoldDoc && countCodepoints(first.text) <= 28 &&
-               first.box.w() < pageW * 0.72 &&
-               (first.fontSize >= bodyFs * 1.04 || startsWithSectionPrefix(first.text))) {
+    } else if (first.bold && !mostlyBoldDoc && countCodepoints(first.text) <= 36 &&
+               first.box.w() < pageW * 0.84 &&
+               (first.fontSize >= bodyFs * 1.02 || startsWithSectionPrefix(first.text))) {
+      heading = 3;
+    } else if (!first.bold && countCodepoints(first.text) <= 18 &&
+               first.fontSize >= bodyFs * 1.08 && first.box.w() < pageW * 0.45 &&
+               !isCaptionLine(first.text)) {
       heading = 3;
     }
 
     const bool isCentered =
         std::fabs(first.box.cx() - pageW * 0.5) < pageW * 0.08 && first.box.w() < pageW * 0.78;
+    const bool firstIsCaption = isCaptionLine(first.text) && countCodepoints(first.text) <= 45;
 
     DocBlock blk;
     blk.kind = DocBlock::Kind::Paragraph;
@@ -1360,26 +1569,28 @@ void buildParagraphBlocks(const std::vector<TextLine>& lines, double pageW,
     blk.para.align = isCentered ? CellAlign::Center : CellAlign::Left;
     blk.para.text = first.text;
 
+    RectD paraBox = first.box;
     double curBottom = first.box.y1;
     double colLeft = first.box.x0;
     double colRight = first.box.x1;
 
-    if (heading == 0 && !isCentered) {
+    if (heading == 0 && !isCentered && !firstIsCaption) {
       for (size_t j = i + 1; j < sorted.size(); ++j) {
         if (used[j]) continue;
         const TextLine& nxt = sorted[j];
         const double gapY = nxt.box.y0 - curBottom;
-        if (gapY > first.fontSize * 1.05) break;
-        if (gapY < -first.fontSize * 0.45) continue;
+        if (gapY > lineUnit * 1.20) break;
+        if (gapY < -lineUnit * 0.45) continue;
         // Skip lines belonging to a different side-by-side column (they will form their own paragraph).
-        if (nxt.box.x0 > colRight + first.fontSize * 2.2 ||
-            nxt.box.x1 < colLeft - first.fontSize * 2.2) {
+        if (nxt.box.x0 > colRight + lineUnit * 1.8 ||
+            nxt.box.x1 < colLeft - lineUnit * 1.8) {
           continue;
         }
-        if (std::fabs(nxt.box.x0 - colLeft) > first.fontSize * 3.5) break;
-        if (std::fabs(nxt.fontSize - first.fontSize) > 1.5) break;
+        if (std::fabs(nxt.box.x0 - colLeft) > lineUnit * 3.5) break;
+        if (std::fabs(nxt.fontSize - first.fontSize) > std::max(1.8, first.fontSize * 0.16)) break;
         if (nxt.bold != first.bold) break;
-        if (startsWithSectionPrefix(nxt.text) && nxt.bold) break;
+        if (startsWithListMarker(nxt.text)) break;
+        if (isCaptionLine(nxt.text) && countCodepoints(nxt.text) <= 45) break;
 
         if (!blk.para.text.empty() && !nxt.text.empty()) {
           const unsigned char lastCh = static_cast<unsigned char>(blk.para.text.back());
@@ -1387,13 +1598,14 @@ void buildParagraphBlocks(const std::vector<TextLine>& lines, double pageW,
           if (lastCh < 0x80 && firstCh < 0x80 && lastCh != '-') blk.para.text.push_back(' ');
         }
         blk.para.text += nxt.text;
+        paraBox = rectUnion(paraBox, nxt.box);
         curBottom = std::max(curBottom, nxt.box.y1);
         colRight = std::max(colRight, nxt.box.x1);
         used[j] = 1;
       }
     }
 
-    outItems.push_back({first.box.y0, first.box.x0, std::move(blk)});
+    outItems.push_back({paraBox.y0, paraBox.x0, paraBox, std::move(blk)});
   }
 }
 
@@ -1474,7 +1686,7 @@ void processRasterPage(const cv::Mat& pageBgr, const ModelDirs& dirs, const DocC
           blk.table.aligns = std::move(t.aligns);
           blk.table.colPx = std::move(t.colPx);
           blk.table.rowPx = std::move(t.rowPx);
-          outItems.push_back({trc.y0, trc.x0, std::move(blk)});
+          outItems.push_back({trc.y0, trc.x0, trc, std::move(blk)});
           anyAdded = true;
         }
         if (anyAdded) confirmedTableRects.push_back(trc);
@@ -1586,7 +1798,7 @@ void processRasterPage(const cv::Mat& pageBgr, const ModelDirs& dirs, const DocC
         DocBlock blk;
         blk.kind = DocBlock::Kind::Chart;
         blk.chart = std::move(ch);
-        outItems.push_back({gr.y0, gr.x0, std::move(blk)});
+        outItems.push_back({gr.y0, gr.x0, gr, std::move(blk)});
         continue;
       }
     }
@@ -1597,7 +1809,7 @@ void processRasterPage(const cv::Mat& pageBgr, const ModelDirs& dirs, const DocC
     blk.image.pixelH = crop.rows;
     blk.image.widthIn = widthIn;
     blk.image.heightIn = heightIn;
-    outItems.push_back({gr.y0, gr.x0, std::move(blk)});
+    outItems.push_back({gr.y0, gr.x0, gr, std::move(blk)});
   }
 
   // 5) Remaining OCR lines outside tables & graphics become headings / paragraphs
@@ -1766,11 +1978,12 @@ DocWriteStats convertDocumentToDocx(const std::string& inputPath, const std::str
           blk.table.spans = std::move(hit.table.spans);
           blk.table.colPx = std::move(hit.table.colPx);
           blk.table.rowPx = std::move(hit.table.rowPx);
-          pageItems.push_back({trc.y0, trc.x0, std::move(blk)});
+          pageItems.push_back({trc.y0, trc.x0, trc, std::move(blk)});
         }
 
-        // 2) Cluster vector graphic regions + embedded images outside table areas
-        std::vector<RectD> graphicRects;
+        // 2) Cluster vector graphic regions outside table areas (kept separate from pure embedded images
+        //    so embedded photos/diagrams are NEVER padded into surrounding headings or captions).
+        std::vector<RectD> vectorClusters;
         for (const auto& r : vectorGraphicRects) {
           bool inTbl = false;
           for (const auto& trc : tableRects) {
@@ -1779,7 +1992,7 @@ DocWriteStats convertDocumentToDocx(const std::string& inputPath, const std::str
               break;
             }
           }
-          if (!inTbl) graphicRects.push_back(r);
+          if (!inTbl) vectorClusters.push_back(r);
         }
         std::vector<AxisRuleSeg> nonTableAxes;
         for (const auto& al : axisLines) {
@@ -1791,19 +2004,41 @@ DocWriteStats convertDocumentToDocx(const std::string& inputPath, const std::str
             }
           }
           if (!inTbl) {
-            // Skip page header/footer rules near extreme top/bottom edges
+            // Skip page header/footer rules and section divider rules
             const double ny = al.box.cy() / pageH;
-            if (al.horiz && al.box.w() > pageW * 0.72 && (ny < 0.08 || ny > 0.92)) continue;
-            graphicRects.push_back(al.box);
+            if (al.horiz && al.box.w() > pageW * 0.72 && (ny < 0.14 || ny > 0.88)) continue;
+            vectorClusters.push_back(al.box);
             nonTableAxes.push_back(al);
           }
         }
-        clusterGraphicRects(graphicRects, 44.0);
-        graphicRects.erase(
-            std::remove_if(graphicRects.begin(), graphicRects.end(),
-                           [](const RectD& r) { return r.w() < 65.0 || r.h() < 45.0; }),
-            graphicRects.end());
+        clusterGraphicRects(vectorClusters, 44.0);
+        // Absorb nearby small legend swatches (e.g., pie/line legend to the right or top of a chart)
+        std::vector<RectD> mainChartRects;
+        for (const auto& r : vectorClusters) {
+          if (r.w() >= 65.0 && r.h() >= 45.0) mainChartRects.push_back(r);
+        }
+        for (auto& gr : mainChartRects) {
+          for (const auto& vb : vectorBars) {
+            const bool isSmallSwatch = (vb.box.w() <= 32.0 && vb.box.h() <= 24.0);
+            if (!isSmallSwatch) continue;
+            const bool rightNear = (vb.box.x0 >= gr.x1 - 4.0 && vb.box.x0 <= gr.x1 + 80.0 &&
+                                    vb.box.cy() >= gr.y0 - 16.0 && vb.box.cy() <= gr.y1 + 16.0);
+            const bool topNear = (vb.box.y1 <= gr.y0 + 4.0 && vb.box.y0 >= gr.y0 - 32.0 &&
+                                  vb.box.cx() >= gr.x0 - 20.0 && vb.box.cx() <= gr.x1 + 40.0);
+            if (rightNear || topNear) {
+              gr = rectUnion(gr, vb.box);
+              for (const auto& tl : pdfLines) {
+                if (tl.box.x0 >= vb.box.x1 - 2.0 && tl.box.x0 <= vb.box.x1 + 24.0 &&
+                    std::fabs(tl.box.cy() - vb.box.cy()) <= std::max(10.0, tl.fontSize * 0.9)) {
+                  gr = rectUnion(gr, tl.box);
+                }
+              }
+            }
+          }
+        }
 
+        // Pure embedded images (not overlapping tables or vector charts) keep their EXACT bounds
+        std::vector<RectD> pureImageRects;
         for (const auto& ir : imageRects) {
           bool inTbl = false;
           for (const auto& trc : tableRects) {
@@ -1813,43 +2048,62 @@ DocWriteStats convertDocumentToDocx(const std::string& inputPath, const std::str
             }
           }
           if (inTbl) continue;
-          bool merged = false;
-          for (auto& gr : graphicRects) {
+          bool mergedIntoChart = false;
+          for (auto& gr : mainChartRects) {
             if (rectsOverlap(ir, gr, 12.0)) {
               gr = rectUnion(gr, ir);
-              merged = true;
+              mergedIntoChart = true;
               break;
             }
           }
-          if (!merged) graphicRects.push_back(ir);
+          if (!mergedIntoChart) pureImageRects.push_back(ir);
         }
 
-        std::vector<RectD> expandedGraphics;
-        expandedGraphics.reserve(graphicRects.size());
-        for (const auto& gr : graphicRects) {
-          RectD ex = {std::max(0.0, gr.x0 - 64.0), std::max(0.0, gr.y0 - 28.0),
-                      std::min(pageW, gr.x1 + 28.0), std::min(pageH, gr.y1 + 34.0)};
-          expandedGraphics.push_back(ex);
+        std::vector<RectD> expandedCharts;
+        expandedCharts.reserve(mainChartRects.size());
+        for (const auto& gr : mainChartRects) {
+          RectD ex = {std::max(0.0, gr.x0 - 64.0), std::max(0.0, gr.y0 - 16.0),
+                      std::min(pageW, gr.x1 + 24.0), std::min(pageH, gr.y1 + 28.0)};
+          expandedCharts.push_back(ex);
         }
 
         cv::Mat pageBgr;
-        if (!expandedGraphics.empty()) {
+        if (!expandedCharts.empty() || !pureImageRects.empty()) {
           std::wstring rwhy;
           pdfDoc.renderPageBgr(page0, effRenderDpi, 3200, &pageBgr, &rwhy, cancel);
         }
 
-        for (size_t gi = 0; gi < expandedGraphics.size(); ++gi) {
-          const RectD& gr = expandedGraphics[gi];
-          cv::Mat cropBgr;
-          if (!pageBgr.empty()) {
-            const double sx = static_cast<double>(pageBgr.cols) / pageW;
-            const double sy = static_cast<double>(pageBgr.rows) / pageH;
-            const int x0 = std::clamp(static_cast<int>(std::floor(gr.x0 * sx)), 0, pageBgr.cols - 1);
-            const int y0 = std::clamp(static_cast<int>(std::floor(gr.y0 * sy)), 0, pageBgr.rows - 1);
-            const int x1 = std::clamp(static_cast<int>(std::ceil(gr.x1 * sx)), x0 + 1, pageBgr.cols);
-            const int y1 = std::clamp(static_cast<int>(std::ceil(gr.y1 * sy)), y0 + 1, pageBgr.rows);
-            cropBgr = pageBgr(cv::Rect(x0, y0, x1 - x0, y1 - y0));
-          }
+        auto cropPageRegion = [&](const RectD& r) -> cv::Mat {
+          if (pageBgr.empty()) return {};
+          const double sx = static_cast<double>(pageBgr.cols) / pageW;
+          const double sy = static_cast<double>(pageBgr.rows) / pageH;
+          const int x0 = std::clamp(static_cast<int>(std::floor(r.x0 * sx)), 0, pageBgr.cols - 1);
+          const int y0 = std::clamp(static_cast<int>(std::floor(r.y0 * sy)), 0, pageBgr.rows - 1);
+          const int x1 = std::clamp(static_cast<int>(std::ceil(r.x1 * sx)), x0 + 1, pageBgr.cols);
+          const int y1 = std::clamp(static_cast<int>(std::ceil(r.y1 * sy)), y0 + 1, pageBgr.rows);
+          return pageBgr(cv::Rect(x0, y0, x1 - x0, y1 - y0));
+        };
+
+        // Emit pure embedded images with exact bounds (no padding, no chart misdetection)
+        for (const auto& ir : pureImageRects) {
+          cv::Mat cropBgr = cropPageRegion(ir);
+          if (cropBgr.empty()) continue;
+          const double widthIn = std::clamp((ir.w() / pageW) * 6.2, 1.5, 6.1);
+          const double heightIn =
+              std::clamp(widthIn * (ir.h() / std::max(1.0, ir.w())), 0.8, 5.5);
+          DocBlock blk;
+          blk.kind = DocBlock::Kind::Image;
+          encodeMatToPng(cropBgr, blk.image.pngBytes);
+          blk.image.pixelW = cropBgr.cols;
+          blk.image.pixelH = cropBgr.rows;
+          blk.image.widthIn = widthIn;
+          blk.image.heightIn = heightIn;
+          pageItems.push_back({ir.y0, ir.x0, ir, std::move(blk)});
+        }
+
+        for (size_t gi = 0; gi < expandedCharts.size(); ++gi) {
+          const RectD& gr = expandedCharts[gi];
+          cv::Mat cropBgr = cropPageRegion(gr);
 
           const double widthIn = std::clamp((gr.w() / pageW) * 6.2, 2.0, 6.1);
           const double heightIn =
@@ -1892,7 +2146,7 @@ DocWriteStats convertDocumentToDocx(const std::string& inputPath, const std::str
               DocBlock blk;
               blk.kind = DocBlock::Kind::Chart;
               blk.chart = std::move(ch);
-              pageItems.push_back({gr.y0, gr.x0, std::move(blk)});
+              pageItems.push_back({gr.y0, gr.x0, gr, std::move(blk)});
               continue;
             }
           }
@@ -1905,11 +2159,11 @@ DocWriteStats convertDocumentToDocx(const std::string& inputPath, const std::str
             blk.image.pixelH = cropBgr.rows;
             blk.image.widthIn = widthIn;
             blk.image.heightIn = heightIn;
-            pageItems.push_back({gr.y0, gr.x0, std::move(blk)});
+            pageItems.push_back({gr.y0, gr.x0, gr, std::move(blk)});
           }
         }
 
-        // 3) Remaining text lines outside exact table boxes & chart boxes => headings & paragraphs
+        // 3) Remaining text lines outside exact table boxes, pure images & chart boxes => headings & paragraphs
         std::vector<TextLine> bodyLines;
         for (const auto& tl : pdfLines) {
           bool covered = false;
@@ -1920,7 +2174,15 @@ DocWriteStats convertDocumentToDocx(const std::string& inputPath, const std::str
             }
           }
           if (!covered) {
-            for (const auto& gr : expandedGraphics) {
+            for (const auto& ir : pureImageRects) {
+              if (rectOverlapRatio(tl.box, ir) > 0.55) {
+                covered = true;
+                break;
+              }
+            }
+          }
+          if (!covered) {
+            for (const auto& gr : expandedCharts) {
               if (rectOverlapRatio(tl.box, gr) > 0.45) {
                 covered = true;
                 break;
@@ -1941,14 +2203,11 @@ DocWriteStats convertDocumentToDocx(const std::string& inputPath, const std::str
           }
           ensureOcrModels();
           processRasterPage(pageBgr, dirs, effOpt, detModel.get(), recModel.get(), cancel, pageItems);
+          pageW = static_cast<double>(pageBgr.cols);
         }
       }
 
-      std::sort(pageItems.begin(), pageItems.end(),
-                [](const PageBlockItem& a, const PageBlockItem& b) {
-                  if (std::fabs(a.sortY - b.sortY) > 12.0) return a.sortY < b.sortY;
-                  return a.sortX < b.sortX;
-                });
+      sortPageItemsReadingOrder(pageItems, pageW);
       for (auto& item : pageItems) doc.blocks.push_back(std::move(item.block));
     }
   } else {
@@ -1966,11 +2225,7 @@ DocWriteStats convertDocumentToDocx(const std::string& inputPath, const std::str
     ensureOcrModels();
     std::vector<PageBlockItem> pageItems;
     processRasterPage(bgr, dirs, effOpt, detModel.get(), recModel.get(), cancel, pageItems);
-    std::sort(pageItems.begin(), pageItems.end(),
-              [](const PageBlockItem& a, const PageBlockItem& b) {
-                if (std::fabs(a.sortY - b.sortY) > 12.0) return a.sortY < b.sortY;
-                return a.sortX < b.sortX;
-              });
+    sortPageItemsReadingOrder(pageItems, static_cast<double>(bgr.cols));
     for (auto& item : pageItems) doc.blocks.push_back(std::move(item.block));
   }
 
