@@ -24,6 +24,7 @@
 
 #include "pipeline.h"
 #include "recognizer.h"
+#include "table_scorer.h"
 
 namespace tr {
 
@@ -1261,24 +1262,26 @@ inline void populateAndBuildHtml(
 
 }  // namespace wired_detail
 
-// Rebuilds a wired table from its own rules, reusing the pipeline's OCR boxes.
-// Returns false unless the grid is a strict rectangle that recovers rows or columns
-// the structure model merged away and keeps essentially all recognised text; the
-// caller then keeps its previous result.
+// Rebuilds a wired table from its own rules and compares the CV candidate against the
+// neural candidate using unified physical-evidence scoring (cross-rule merges, spatial
+// order violations, OCR fidelity, and interior blank rows).
 inline bool reconstructWiredTableFromGridLines(
-    const cv::Mat& bgr, const std::vector<OcrBox>& ocrBoxes, int outerRows, int outerCols,
-    int ocrRows, int outerMatchedOcrCount, int outerChars, TableResult* out,
-    bool colorRules = false, const WiredGridConfig& cfg = {},
+    const cv::Mat& bgr, const std::vector<OcrBox>& ocrBoxes, const TableResult& neuralRes,
+    int ocrRows, TableResult* out, bool colorRules = false, const WiredGridConfig& cfg = {},
     GridSensitivity sensitivity = GridSensitivity::Auto, bool allowRowReduction = false,
     int outerDenseRows = 0,
     const std::function<std::vector<std::string>(const std::vector<cv::Mat>&)>& recBatch =
         nullptr,
-    int outerNonEmptyCells = 0, int outerNonEmptyRows = 0) {
-  if (bgr.empty() || bgr.type() != CV_8UC3) return false;
+    table_scorer::TableEvidenceReport* neuralEvOut = nullptr,
+    table_scorer::TableEvidenceReport* cvEvOut = nullptr) {
+  if (bgr.empty() || bgr.type() != CV_8UC3 || neuralRes.grid.empty() || neuralRes.grid[0].empty())
+    return false;
 
+  const int outerCols = static_cast<int>(neuralRes.grid[0].size());
   cv::Mat gray;
   cv::cvtColor(bgr, gray, cv::COLOR_BGR2GRAY);
 
+  bool neuralHealthyAtStandard = false;
   auto tryTier = [&](wired_detail::MaskTier tier) -> bool {
     cv::Mat hMask, vMask;
     wired_detail::GridContrastProfile prof;
@@ -1286,37 +1289,22 @@ inline bool reconstructWiredTableFromGridLines(
                                                /*suppressDarkHalo=*/true);
     const WiredGridConfig tierCfg = wired_detail::makeAdaptiveConfig(cfg, prof, tier);
 
+    const table_scorer::TableEvidenceReport neuralEv = table_scorer::evaluateTableEvidence(
+        neuralRes, ocrBoxes, hMask, vMask, bgr.cols, bgr.rows);
+    if (neuralEvOut) *neuralEvOut = neuralEv;
+
+    // Model-first fast exit: when the neural grid has zero physical defects (no cross-rule
+    // merges, no spatial inversions, no dropped OCR boxes, no interior blank rows) and
+    // matches the OCR row count, preserve it directly without escalating CV sensitivity.
+    const bool rowsCollapsed = static_cast<double>(neuralEv.rows) < static_cast<double>(ocrRows) * 0.85;
+    if (!neuralEv.hasPhysicalDefect() && !allowRowReduction && !rowsCollapsed) {
+      if (tier == wired_detail::MaskTier::Standard) neuralHealthyAtStandard = true;
+      return false;
+    }
+
     std::vector<int> xs, ys;
     if (!wired_detail::detectGridCoordinates(hMask, vMask, ocrBoxes, outerCols, &xs, &ys, tierCfg))
       return false;
-
-    const int R = (int)ys.size() - 1;
-    const int C = (int)xs.size() - 1;
-    const int gainedRows = R - outerRows;
-    const int gainedCols = C - outerCols;
-    // The structure model can merge rows (the dense-sheet case this path was built for),
-    // lose columns (a tall page shrunk to SLANet's 488-px budget), OVER-segment a
-    // multi-line cell into one row per visual line, or keep nominal R/C while crushing
-    // multiple real cells into one cell alongside ghost blank rows/columns (structuralRepair).
-    const bool rowReduction = allowRowReduction && gainedRows <= -2;
-    const bool structuralRepair =
-        (gainedRows < 2 && gainedCols < 2 && !rowReduction) &&
-        outerNonEmptyCells > 0 && R >= 2 && C >= 2 &&
-        gainedRows >= -2 && gainedRows <= 1 && gainedCols >= -1 && gainedCols <= 1;
-    if (gainedRows < 2 && gainedCols < 2 && !rowReduction && !structuralRepair) return false;
-    if (gainedRows >= 2) {
-      // Row-recovery keeps the original sanity bound; it compares against OCR text rows.
-      if (R < (int)(ocrRows * 0.85) || R > (int)(ocrRows * 1.5 + 4)) return false;
-    } else if (rowReduction) {
-      // Merging over-split rows must not drop columns and must never go below the count
-      // of genuinely populated rows (a floor the caller computed from the outer grid).
-      if (gainedCols < 0) return false;
-      if (outerDenseRows > 0 && R < outerDenseRows) return false;
-      if (R < 2) return false;
-    } else if (!structuralRepair && R < outerRows - 1) {
-      // Column-recovery may merge one header split, but must not lose the body.
-      return false;
-    }
 
     std::vector<wired_detail::CellRegion> regions;
     if (!wired_detail::buildMergedCellsFromMasks(hMask, vMask, gray, xs, ys, tierCfg, &regions))
@@ -1327,71 +1315,13 @@ inline bool reconstructWiredTableFromGridLines(
     wired_detail::populateAndBuildHtml(regions, ocrBoxes, xs, ys, &res, &matched, &bgr, recBatch);
     if (res.grid.empty()) return false;
 
-    const int newChars = wired_detail::textCharCount(res.grid);
-    int newNonEmptyCells = 0;
-    int newNonEmptyRows = 0;
-    int newFirstPopRow = -1, newLastPopRow = -1;
-    int newSparseRows = 0;
-    const int sparseRowCap = std::max(1, C / 3);
-    for (int r = 0; r < (int)res.grid.size(); ++r) {
-      int rowCells = 0;
-      for (const auto& cellText : res.grid[(size_t)r]) {
-        if (!cellText.empty()) {
-          ++newNonEmptyCells;
-          ++rowCells;
-        }
-      }
-      if (rowCells > 0) {
-        ++newNonEmptyRows;
-        if (newFirstPopRow < 0) newFirstPopRow = r;
-        newLastPopRow = r;
-        if (rowCells <= sparseRowCap) ++newSparseRows;
-      }
-    }
-    const int newInteriorBlankRows =
-        newFirstPopRow >= 0 ? (newLastPopRow - newFirstPopRow + 1 - newNonEmptyRows) : 0;
-    if (structuralRepair) {
-      const bool uncrushedCells =
-          newNonEmptyCells >= outerNonEmptyCells + std::max(3, outerNonEmptyCells / 12);
-      const bool recoveredPopulatedRow =
-          outerNonEmptyRows > 0 && outerNonEmptyRows < outerRows &&
-          newNonEmptyRows >= outerNonEmptyRows + 1 &&
-          newNonEmptyCells >= outerNonEmptyCells + 2;
-      const bool recoveredCollapsedRow =
-          gainedRows == 1 && R >= 2 &&
-          newNonEmptyRows >= outerNonEmptyRows + 1 &&
-          newNonEmptyCells >= outerNonEmptyCells + 1 &&
-          newInteriorBlankRows == 0;
-      const bool smallTableUncrushed =
-          outerNonEmptyCells > 0 && outerNonEmptyCells <= 16 &&
-          newNonEmptyCells >= outerNonEmptyCells + 1 &&
-          newNonEmptyRows >= outerNonEmptyRows &&
-          newInteriorBlankRows == 0;
-      if (matched < outerMatchedOcrCount || newChars < outerChars) return false;
-      if (!uncrushedCells && !recoveredPopulatedRow && !recoveredCollapsedRow &&
-          !smallTableUncrushed) {
-        return false;
-      }
-    } else {
-      if (matched < outerMatchedOcrCount * 0.95) return false;
-      // A row merge may reorder/reflow text; allow it to keep slightly more conservative
-      // text preservation than a pure row/column addition.
-      if (newChars < outerChars * (rowReduction ? 0.98 : 0.95)) return false;
-      // Never accept a CV grid that crushes populated neural cells together.
-      if (!rowReduction && outerNonEmptyCells > 0 &&
-          newNonEmptyCells < (int)(outerNonEmptyCells * 0.85)) {
-        return false;
-      }
-      // When CV adds rows over a neural grid, reject grids that introduce interior blank
-      // rows or slice wrapped multi-line paragraphs into sparse continuation rows.
-      if (!rowReduction && gainedRows >= 2) {
-        if (newInteriorBlankRows > 0) return false;
-        if (gainedCols <= 0 && outerNonEmptyCells > 0 &&
-            newSparseRows >= std::max(2, gainedRows) &&
-            newNonEmptyCells < outerNonEmptyCells + gainedRows * std::max(2, C / 2)) {
-          return false;
-        }
-      }
+    const table_scorer::TableEvidenceReport cvEv = table_scorer::evaluateTableEvidence(
+        res, ocrBoxes, hMask, vMask, bgr.cols, bgr.rows);
+    if (cvEvOut) *cvEvOut = cvEv;
+
+    if (!table_scorer::shouldPreferCvCandidate(neuralEv, cvEv, ocrRows, allowRowReduction,
+                                               outerDenseRows)) {
+      return false;
     }
 
     *out = std::move(res);
@@ -1399,8 +1329,8 @@ inline bool reconstructWiredTableFromGridLines(
   };
 
   // Progressive sensitivity escalation: Standard runs first for zero-overhead Golden
-  // Test parity; Adaptive and High only run when earlier tiers cannot recover a valid,
-  // strictly rectangular grid that preserves >= 95% of recognised text.
+  // Test parity; Adaptive and High only run when neural evidence shows a defect and
+  // earlier tiers could not produce a strictly better rectangular grid.
   if (sensitivity == GridSensitivity::Standard) {
     return tryTier(wired_detail::MaskTier::Standard);
   }
@@ -1410,9 +1340,9 @@ inline bool reconstructWiredTableFromGridLines(
   if (sensitivity == GridSensitivity::High) {
     return tryTier(wired_detail::MaskTier::High);
   }
-  return tryTier(wired_detail::MaskTier::Standard) ||
-         tryTier(wired_detail::MaskTier::Adaptive) ||
-         tryTier(wired_detail::MaskTier::High);
+  if (tryTier(wired_detail::MaskTier::Standard)) return true;
+  if (neuralHealthyAtStandard) return false;
+  return tryTier(wired_detail::MaskTier::Adaptive) || tryTier(wired_detail::MaskTier::High);
 }
 
 // Merges adjacent neural rows in a wired table that were falsely split across a

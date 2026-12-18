@@ -1,0 +1,559 @@
+#pragma once
+// Unified physical-evidence table scorer for candidate reranking.
+//
+// Evaluates any TableResult candidate (neural SLANet+RT-DETR, full-resolution CV wired grid,
+// etc.) against verifiable image & OCR axioms instead of brittle row/column-count heuristics:
+//   1. Cross-rule cell merges: two OCR boxes placed in the same cell despite a continuous
+//      drawn horizontal or vertical grid rule separating them in the image.
+//   2. Spatial-topological order violations: same-row cells vertically separated into
+//      distinct physical rows, inverted row order, or inverted column order within a row.
+//   3. OCR box & character fidelity: matched OCR boxes and non-whitespace character count.
+//   4. Interior blank rows: empty rows sandwiched between populated rows.
+#include <opencv2/core.hpp>
+
+#include <algorithm>
+#include <cmath>
+#include <cstddef>
+#include <limits>
+#include <string>
+#include <utility>
+#include <vector>
+
+#include "pipeline.h"
+#include "recognizer.h"
+
+namespace tr {
+namespace table_scorer {
+
+struct TableEvidenceReport {
+  int rows = 0;
+  int cols = 0;
+  int nonEmptyRows = 0;
+  int nonEmptyCells = 0;
+  int totalChars = 0;
+  int totalNonEmptyOcr = 0;
+  int matchedOcrBoxes = 0;
+  int unmatchedOcrBoxes = 0;
+  int crossRuleCellMerges = 0;
+  int spatialOrderViolations = 0;
+  int interiorBlankRows = 0;
+  int sparseRows = 0;
+
+  // Lower energy means higher physical consistency with the image and OCR boxes.
+  double energy() const {
+    return crossRuleCellMerges * 10.0 + spatialOrderViolations * 8.0 +
+           unmatchedOcrBoxes * 6.0 + interiorBlankRows * 4.0;
+  }
+
+  bool hasPhysicalDefect() const {
+    return crossRuleCellMerges > 0 || spatialOrderViolations > 0 ||
+           unmatchedOcrBoxes > 0 || interiorBlankRows > 0;
+  }
+};
+
+namespace detail {
+
+inline std::string stripWs(const std::string& s) {
+  std::string out;
+  out.reserve(s.size());
+  for (unsigned char ch : s) {
+    if (ch > ' ') out.push_back(static_cast<char>(ch));
+  }
+  return out;
+}
+
+inline double medianOr(std::vector<double> vals, double fallback) {
+  if (vals.empty()) return fallback;
+  std::sort(vals.begin(), vals.end());
+  return vals[vals.size() / 2];
+}
+
+// Aligns non-empty OCR boxes to anchor cells (r, c) in a TableResult.
+// Uses normalized substring matching disambiguated by expected cell geometry when
+// identical text appears in multiple cells.
+inline std::vector<std::pair<int, int>> alignOcrBoxesToGrid(
+    const TableResult& res, const std::vector<OcrBox>& ocrBoxes, int imgW, int imgH) {
+  std::vector<std::pair<int, int>> assign(ocrBoxes.size(), {-1, -1});
+  const int R = static_cast<int>(res.grid.size());
+  if (R <= 0 || res.grid[0].empty()) return assign;
+  const int C = static_cast<int>(res.grid[0].size());
+  const bool hasSpans = static_cast<int>(res.spans.size()) == R &&
+                        static_cast<int>(res.spans[0].size()) == C;
+
+  // Compute approximate cell center coordinates in image pixels for duplicate-text tie-breaking.
+  std::vector<double> colEdges(static_cast<size_t>(C + 1), 0.0);
+  std::vector<double> rowEdges(static_cast<size_t>(R + 1), 0.0);
+  {
+    double sumW = 0.0;
+    if (static_cast<int>(res.colPx.size()) == C) {
+      for (double v : res.colPx) sumW += std::max(1.0, v);
+    }
+    if (sumW > 0.0) {
+      double acc = 0.0;
+      for (int c = 0; c < C; ++c) {
+        colEdges[static_cast<size_t>(c)] = (acc / sumW) * imgW;
+        acc += std::max(1.0, res.colPx[static_cast<size_t>(c)]);
+      }
+      colEdges[static_cast<size_t>(C)] = static_cast<double>(imgW);
+    } else {
+      for (int c = 0; c <= C; ++c)
+        colEdges[static_cast<size_t>(c)] = (static_cast<double>(c) / C) * imgW;
+    }
+
+    double sumH = 0.0;
+    if (static_cast<int>(res.rowPx.size()) == R) {
+      for (double v : res.rowPx) sumH += std::max(1.0, v);
+    }
+    if (sumH > 0.0) {
+      double acc = 0.0;
+      for (int r = 0; r < R; ++r) {
+        rowEdges[static_cast<size_t>(r)] = (acc / sumH) * imgH;
+        acc += std::max(1.0, res.rowPx[static_cast<size_t>(r)]);
+      }
+      rowEdges[static_cast<size_t>(R)] = static_cast<double>(imgH);
+    } else {
+      for (int r = 0; r <= R; ++r)
+        rowEdges[static_cast<size_t>(r)] = (static_cast<double>(r) / R) * imgH;
+    }
+  }
+
+  struct AnchorCell {
+    int r = 0;
+    int c = 0;
+    double cx = 0.0;
+    double cy = 0.0;
+    std::string norm;
+    std::string remaining;
+  };
+  std::vector<AnchorCell> anchors;
+  anchors.reserve(static_cast<size_t>(R * C));
+  for (int r = 0; r < R; ++r) {
+    for (int c = 0; c < C; ++c) {
+      if (hasSpans && res.spans[static_cast<size_t>(r)][static_cast<size_t>(c)].anchorRow >= 0)
+        continue;
+      const std::string norm = stripWs(res.grid[static_cast<size_t>(r)][static_cast<size_t>(c)]);
+      if (norm.empty()) continue;
+      const int rs = hasSpans ? std::max(1, res.spans[static_cast<size_t>(r)][static_cast<size_t>(c)].rowspan) : 1;
+      const int cs = hasSpans ? std::max(1, res.spans[static_cast<size_t>(r)][static_cast<size_t>(c)].colspan) : 1;
+      const int rEnd = std::min(R, r + rs);
+      const int cEnd = std::min(C, c + cs);
+      AnchorCell ac;
+      ac.r = r;
+      ac.c = c;
+      ac.cx = 0.5 * (colEdges[static_cast<size_t>(c)] + colEdges[static_cast<size_t>(cEnd)]);
+      ac.cy = 0.5 * (rowEdges[static_cast<size_t>(r)] + rowEdges[static_cast<size_t>(rEnd)]);
+      ac.norm = norm;
+      ac.remaining = norm;
+      anchors.push_back(std::move(ac));
+    }
+  }
+  if (anchors.empty()) return assign;
+
+  // Match longer OCR texts first so short tokens (e.g. "1") do not steal from longer cells.
+  std::vector<size_t> order;
+  order.reserve(ocrBoxes.size());
+  for (size_t b = 0; b < ocrBoxes.size(); ++b) {
+    if (!stripWs(ocrBoxes[b].text).empty()) order.push_back(b);
+  }
+  std::stable_sort(order.begin(), order.end(), [&](size_t a, size_t b) {
+    return ocrBoxes[a].text.size() > ocrBoxes[b].text.size();
+  });
+
+  for (size_t b : order) {
+    const std::string t = stripWs(ocrBoxes[b].text);
+    const double bx = 0.5 * (ocrBoxes[b].rect.x1 + ocrBoxes[b].rect.x2);
+    const double by = 0.5 * (ocrBoxes[b].rect.y1 + ocrBoxes[b].rect.y2);
+
+    int bestIdx = -1;
+    double bestDist2 = std::numeric_limits<double>::infinity();
+    bool bestFromRemaining = false;
+
+    for (size_t i = 0; i < anchors.size(); ++i) {
+      const bool inRem = anchors[i].remaining.find(t) != std::string::npos;
+      const bool inFull = inRem || (anchors[i].norm.find(t) != std::string::npos);
+      if (!inFull) continue;
+      if (bestFromRemaining && !inRem) continue;
+      const double dx = anchors[i].cx - bx;
+      const double dy = anchors[i].cy - by;
+      const double d2 = dx * dx + dy * dy;
+      if ((!bestFromRemaining && inRem) || d2 < bestDist2) {
+        bestIdx = static_cast<int>(i);
+        bestDist2 = d2;
+        bestFromRemaining = inRem;
+      }
+    }
+
+    if (bestIdx >= 0) {
+      auto& ac = anchors[static_cast<size_t>(bestIdx)];
+      assign[b] = {ac.r, ac.c};
+      const size_t pos = ac.remaining.find(t);
+      if (pos != std::string::npos) ac.remaining.erase(pos, t.size());
+    }
+  }
+  return assign;
+}
+
+}  // namespace detail
+
+inline TableEvidenceReport evaluateTableEvidence(
+    const TableResult& res, const std::vector<OcrBox>& ocrBoxes,
+    const cv::Mat& hMask, const cv::Mat& vMask, int imgW, int imgH) {
+  TableEvidenceReport ev;
+  ev.rows = static_cast<int>(res.grid.size());
+  ev.cols = (ev.rows > 0) ? static_cast<int>(res.grid[0].size()) : 0;
+  if (ev.rows <= 0 || ev.cols <= 0) return ev;
+
+  const int R = ev.rows;
+  const int C = ev.cols;
+  const bool hasSpans = static_cast<int>(res.spans.size()) == R &&
+                        static_cast<int>(res.spans[0].size()) == C;
+
+  // Basic cell / row / char counts.
+  int firstPopRow = -1, lastPopRow = -1;
+  const int sparseCap = std::max(1, C / 3);
+  for (int r = 0; r < R; ++r) {
+    int rowCells = 0;
+    for (int c = 0; c < C; ++c) {
+      const std::string& cellText = res.grid[static_cast<size_t>(r)][static_cast<size_t>(c)];
+      if (!cellText.empty()) {
+        ++ev.nonEmptyCells;
+        ++rowCells;
+        for (unsigned char ch : cellText) {
+          if (ch > ' ') ++ev.totalChars;
+        }
+      }
+    }
+    if (rowCells > 0) {
+      ++ev.nonEmptyRows;
+      if (firstPopRow < 0) firstPopRow = r;
+      lastPopRow = r;
+      if (rowCells <= sparseCap) ++ev.sparseRows;
+    }
+  }
+  if (firstPopRow >= 0) {
+    ev.interiorBlankRows = (lastPopRow - firstPopRow + 1) - ev.nonEmptyRows;
+  }
+
+  // Median OCR box height for scale-invariant geometric tolerances.
+  std::vector<double> heights;
+  heights.reserve(ocrBoxes.size());
+  for (const auto& b : ocrBoxes) {
+    if (detail::stripWs(b.text).empty()) continue;
+    ++ev.totalNonEmptyOcr;
+    heights.push_back(std::max(1.0, b.rect.y2 - b.rect.y1));
+  }
+  const double medH = detail::medianOr(heights, 12.0);
+
+  // Align OCR boxes to anchor cells.
+  const auto assign = detail::alignOcrBoxesToGrid(res, ocrBoxes, imgW, imgH);
+  std::vector<std::vector<std::vector<int>>> cellMembers(
+      static_cast<size_t>(R), std::vector<std::vector<int>>(static_cast<size_t>(C)));
+  for (size_t b = 0; b < ocrBoxes.size(); ++b) {
+    if (detail::stripWs(ocrBoxes[b].text).empty()) continue;
+    const auto [r, c] = assign[b];
+    if (r >= 0 && r < R && c >= 0 && c < C) {
+      ++ev.matchedOcrBoxes;
+      cellMembers[static_cast<size_t>(r)][static_cast<size_t>(c)].push_back(static_cast<int>(b));
+    } else {
+      ++ev.unmatchedOcrBoxes;
+    }
+  }
+
+  // 1. Cross-rule cell merges (only when valid horizontal/vertical rule masks are present).
+  if (!hMask.empty() && !vMask.empty() && hMask.rows == imgH && hMask.cols == imgW &&
+      vMask.rows == imgH && vMask.cols == imgW) {
+    std::vector<int> rowProj(static_cast<size_t>(imgH), 0);
+    std::vector<int> colProj(static_cast<size_t>(imgW), 0);
+    for (int y = 0; y < imgH; ++y) rowProj[static_cast<size_t>(y)] = cv::countNonZero(hMask.row(y));
+    for (int x = 0; x < imgW; ++x) colProj[static_cast<size_t>(x)] = cv::countNonZero(vMask.col(x));
+
+    int yFirst = -1, yLast = -1, xFirst = -1, xLast = -1;
+    for (int y = 0; y < imgH; ++y) {
+      if (rowProj[static_cast<size_t>(y)] >= imgW / 4) {
+        if (yFirst < 0) yFirst = y;
+        yLast = y;
+      }
+    }
+    for (int x = 0; x < imgW; ++x) {
+      if (colProj[static_cast<size_t>(x)] >= imgH / 4) {
+        if (xFirst < 0) xFirst = x;
+        xLast = x;
+      }
+    }
+    const int effW = (xFirst >= 0) ? (xLast - xFirst + 1) : 0;
+    const int effH = (yFirst >= 0) ? (yLast - yFirst + 1) : 0;
+
+    if (effW >= 40 && effH >= 20) {
+      const int minGlobalH = std::max(24, static_cast<int>(effW * 0.25));
+      const int minGlobalV = std::max(24, static_cast<int>(std::lround(medH * 1.4)));
+
+      auto hasRealHorizontalRuleBetween = [&](const OcrBox& topBox, const OcrBox& botBox) -> bool {
+        const int yStart = std::clamp(static_cast<int>(std::floor(topBox.rect.y2)) - 2, 0, imgH - 1);
+        const int yEnd = std::clamp(static_cast<int>(std::ceil(botBox.rect.y1)) + 2, 0, imgH - 1);
+        if (yEnd < yStart) return false;
+        int x0 = static_cast<int>(std::floor(std::min(topBox.rect.x1, botBox.rect.x1)));
+        int x1 = static_cast<int>(std::ceil(std::max(topBox.rect.x2, botBox.rect.x2)));
+        if (x1 - x0 < 24) {
+          const int pad = (24 - (x1 - x0) + 1) / 2;
+          x0 -= pad;
+          x1 += pad;
+        }
+        x0 = std::clamp(x0, 0, imgW - 1);
+        x1 = std::clamp(x1, x0 + 1, imgW);
+        const int spanX = x1 - x0;
+        if (spanX < 12) return false;
+
+        for (int y = yStart; y <= yEnd; ++y) {
+          int globalBest = rowProj[static_cast<size_t>(y)];
+          if (y > 0) globalBest = std::max(globalBest, rowProj[static_cast<size_t>(y - 1)]);
+          if (y + 1 < imgH) globalBest = std::max(globalBest, rowProj[static_cast<size_t>(y + 1)]);
+          if (globalBest < minGlobalH) continue;
+
+          int hits = 0;
+          const int ry0 = std::max(0, y - 1);
+          const int ry1 = std::min(imgH - 1, y + 1);
+          for (int x = x0; x < x1; ++x) {
+            bool on = false;
+            for (int ry = ry0; ry <= ry1; ++ry) {
+              if (hMask.at<uchar>(ry, x)) {
+                on = true;
+                break;
+              }
+            }
+            if (on) ++hits;
+          }
+          if (static_cast<double>(hits) / static_cast<double>(spanX) >= 0.75) return true;
+        }
+        return false;
+      };
+
+      auto hasRealVerticalRuleBetween = [&](const OcrBox& leftBox, const OcrBox& rightBox) -> bool {
+        const int xStart = std::clamp(static_cast<int>(std::floor(leftBox.rect.x2)) - 2, 0, imgW - 1);
+        const int xEnd = std::clamp(static_cast<int>(std::ceil(rightBox.rect.x1)) + 2, 0, imgW - 1);
+        if (xEnd < xStart) return false;
+        const int y0 = std::clamp(static_cast<int>(std::floor(std::min(leftBox.rect.y1, rightBox.rect.y1))),
+                                  0, imgH - 1);
+        const int y1 = std::clamp(static_cast<int>(std::ceil(std::max(leftBox.rect.y2, rightBox.rect.y2))),
+                                  y0 + 1, imgH);
+        const int spanY = y1 - y0;
+        if (spanY < 8) return false;
+
+        for (int x = xStart; x <= xEnd; ++x) {
+          int globalBest = colProj[static_cast<size_t>(x)];
+          if (x > 0) globalBest = std::max(globalBest, colProj[static_cast<size_t>(x - 1)]);
+          if (x + 1 < imgW) globalBest = std::max(globalBest, colProj[static_cast<size_t>(x + 1)]);
+          if (globalBest < minGlobalV) continue;
+
+          int hits = 0;
+          const int rx0 = std::max(0, x - 1);
+          const int rx1 = std::min(imgW - 1, x + 1);
+          for (int y = y0; y < y1; ++y) {
+            const uchar* vp = vMask.ptr<uchar>(y);
+            bool on = false;
+            for (int rx = rx0; rx <= rx1; ++rx) {
+              if (vp[rx]) {
+                on = true;
+                break;
+              }
+            }
+            if (on) ++hits;
+          }
+          if (static_cast<double>(hits) / static_cast<double>(spanY) >= 0.80) return true;
+        }
+        return false;
+      };
+
+      for (int r = 0; r < R; ++r) {
+        for (int c = 0; c < C; ++c) {
+          auto& mem = cellMembers[static_cast<size_t>(r)][static_cast<size_t>(c)];
+          if (mem.size() < 2) continue;
+
+          // Sort by vertical center to test consecutive vertical layers inside this cell.
+          std::vector<int> byY = mem;
+          std::sort(byY.begin(), byY.end(), [&](int a, int b) {
+            const double cya = 0.5 * (ocrBoxes[static_cast<size_t>(a)].rect.y1 +
+                                      ocrBoxes[static_cast<size_t>(a)].rect.y2);
+            const double cyb = 0.5 * (ocrBoxes[static_cast<size_t>(b)].rect.y1 +
+                                      ocrBoxes[static_cast<size_t>(b)].rect.y2);
+            return cya < cyb;
+          });
+          for (size_t i = 0; i + 1 < byY.size(); ++i) {
+            const OcrBox& topB = ocrBoxes[static_cast<size_t>(byY[i])];
+            const OcrBox& botB = ocrBoxes[static_cast<size_t>(byY[i + 1])];
+            const double cya = 0.5 * (topB.rect.y1 + topB.rect.y2);
+            const double cyb = 0.5 * (botB.rect.y1 + botB.rect.y2);
+            if (cyb - cya < medH * 0.65) continue;
+            if (hasRealHorizontalRuleBetween(topB, botB)) ++ev.crossRuleCellMerges;
+          }
+
+          // Sort by horizontal center to test same-line pairs separated by a vertical rule.
+          std::vector<int> byX = mem;
+          std::sort(byX.begin(), byX.end(), [&](int a, int b) {
+            const double cxa = 0.5 * (ocrBoxes[static_cast<size_t>(a)].rect.x1 +
+                                      ocrBoxes[static_cast<size_t>(a)].rect.x2);
+            const double cxb = 0.5 * (ocrBoxes[static_cast<size_t>(b)].rect.x1 +
+                                      ocrBoxes[static_cast<size_t>(b)].rect.x2);
+            return cxa < cxb;
+          });
+          for (size_t i = 0; i + 1 < byX.size(); ++i) {
+            const OcrBox& leftB = ocrBoxes[static_cast<size_t>(byX[i])];
+            const OcrBox& rightB = ocrBoxes[static_cast<size_t>(byX[i + 1])];
+            const double yOv = std::min(leftB.rect.y2, rightB.rect.y2) -
+                               std::max(leftB.rect.y1, rightB.rect.y1);
+            const double minH = std::min(leftB.rect.y2 - leftB.rect.y1,
+                                         rightB.rect.y2 - rightB.rect.y1);
+            if (minH <= 0.0 || yOv < 0.45 * minH) continue;
+            if (leftB.rect.x2 > rightB.rect.x1 + 4.0) continue;
+            if (hasRealVerticalRuleBetween(leftB, rightB)) ++ev.crossRuleCellMerges;
+          }
+        }
+      }
+    }
+  }
+
+  // 2. Spatial-topological order violations (row/column misalignment).
+  std::vector<double> rowMedY(static_cast<size_t>(R), -1.0);
+  const double rowSepTol = std::max(8.0, medH * 0.85);
+  const double colInvTol = std::max(8.0, medH * 0.60);
+
+  for (int r = 0; r < R; ++r) {
+    struct ColGeom {
+      int c = 0;
+      double minY = 1e18;
+      double maxY = -1e18;
+      double meanCx = 0.0;
+    };
+    std::vector<ColGeom> rowCols;
+    std::vector<double> rowYs;
+
+    for (int c = 0; c < C; ++c) {
+      if (hasSpans) {
+        const auto& sp = res.spans[static_cast<size_t>(r)][static_cast<size_t>(c)];
+        if (sp.anchorRow >= 0 || sp.rowspan > 1) continue;
+      }
+      const auto& mem = cellMembers[static_cast<size_t>(r)][static_cast<size_t>(c)];
+      if (mem.empty()) continue;
+      ColGeom cg;
+      cg.c = c;
+      for (int bi : mem) {
+        const auto& rect = ocrBoxes[static_cast<size_t>(bi)].rect;
+        cg.minY = std::min(cg.minY, rect.y1);
+        cg.maxY = std::max(cg.maxY, rect.y2);
+        cg.meanCx += 0.5 * (rect.x1 + rect.x2);
+        rowYs.push_back(0.5 * (rect.y1 + rect.y2));
+      }
+      cg.meanCx /= static_cast<double>(mem.size());
+      rowCols.push_back(cg);
+    }
+
+    if (!rowYs.empty()) rowMedY[static_cast<size_t>(r)] = detail::medianOr(rowYs, -1.0);
+
+    // Same logical row, two different columns vertically disjoint by > rowSepTol.
+    bool rowHasVerticalSplit = false;
+    for (size_t i = 0; i < rowCols.size(); ++i) {
+      for (size_t j = i + 1; j < rowCols.size(); ++j) {
+        if (!rowHasVerticalSplit) {
+          const double gap = std::max(rowCols[j].minY - rowCols[i].maxY,
+                                      rowCols[i].minY - rowCols[j].maxY);
+          if (gap > rowSepTol) {
+            ++ev.spatialOrderViolations;
+            rowHasVerticalSplit = true;
+          }
+        }
+        // Column order inversion within the same row (c_i < c_j but cx_i > cx_j).
+        if (rowCols[i].meanCx > rowCols[j].meanCx + colInvTol) {
+          ++ev.spatialOrderViolations;
+        }
+      }
+    }
+  }
+
+  // Row order inversion across consecutive populated non-rowspanning rows.
+  int prevR = -1;
+  for (int r = 0; r < R; ++r) {
+    if (rowMedY[static_cast<size_t>(r)] < 0.0) continue;
+    if (prevR >= 0 &&
+        rowMedY[static_cast<size_t>(prevR)] > rowMedY[static_cast<size_t>(r)] + rowSepTol) {
+      ++ev.spatialOrderViolations;
+    }
+    prevR = r;
+  }
+
+  return ev;
+}
+
+// Decides whether a full-resolution CV wired grid candidate strictly improves over the
+// neural candidate based on physical evidence, preserving Model-First parity when the
+// neural result has zero physical defects.
+inline bool shouldPreferCvCandidate(const TableEvidenceReport& neuralEv,
+                                    const TableEvidenceReport& cvEv, int ocrRows,
+                                    bool allowRowReduction, int outerDenseRows) {
+  if (cvEv.rows < 2 || cvEv.cols < 2) return false;
+
+  const int gainedRows = cvEv.rows - neuralEv.rows;
+  const int gainedCols = cvEv.cols - neuralEv.cols;
+  const bool isRowReduction = allowRowReduction && gainedRows <= -2;
+
+  // Hard fidelity guardrails: never drop significant OCR text or invent interior blank rows.
+  if (neuralEv.matchedOcrBoxes > 0 &&
+      cvEv.matchedOcrBoxes < static_cast<int>(neuralEv.matchedOcrBoxes * 0.95)) {
+    return false;
+  }
+  const double charKeepRatio = isRowReduction ? 0.98 : 0.95;
+  if (neuralEv.totalChars > 0 &&
+      cvEv.totalChars < static_cast<int>(neuralEv.totalChars * charKeepRatio)) {
+    return false;
+  }
+  if (cvEv.interiorBlankRows > neuralEv.interiorBlankRows) return false;
+  if (!isRowReduction && neuralEv.nonEmptyCells > 0 &&
+      cvEv.nonEmptyCells < static_cast<int>(neuralEv.nonEmptyCells * 0.85)) {
+    return false;
+  }
+
+  // Guard against over-splitting wrapped multi-line paragraphs into sparse continuation rows.
+  if (!isRowReduction && gainedRows >= 2) {
+    if (cvEv.interiorBlankRows > 0) return false;
+    if (cvEv.rows < static_cast<int>(ocrRows * 0.85) ||
+        cvEv.rows > static_cast<int>(ocrRows * 1.5 + 4)) {
+      return false;
+    }
+    if (gainedCols <= 0 && neuralEv.nonEmptyCells > 0 &&
+        cvEv.sparseRows >= std::max(2, gainedRows) &&
+        cvEv.nonEmptyCells < neuralEv.nonEmptyCells + gainedRows * std::max(2, cvEv.cols / 2)) {
+      return false;
+    }
+  }
+
+  if (isRowReduction) {
+    if (gainedCols < 0) return false;
+    if (outerDenseRows > 0 && cvEv.rows < outerDenseRows) return false;
+    return cvEv.energy() <= neuralEv.energy() + 1e-6;
+  }
+
+  const double eNeural = neuralEv.energy();
+  const double eCv = cvEv.energy();
+
+  // Primary rule: strictly lower physical-violation energy.
+  if (eCv < eNeural - 1e-6) {
+    // When neural has hard structural violations (cross-rule merges or spatial order errors),
+    // accept CV as long as it reduces energy and keeps all text (never crushing cells).
+    if (neuralEv.crossRuleCellMerges > 0 || neuralEv.spatialOrderViolations > 0) {
+      return cvEv.matchedOcrBoxes >= neuralEv.matchedOcrBoxes &&
+             cvEv.totalChars >= static_cast<int>(neuralEv.totalChars * 0.95);
+    }
+    // Otherwise (only unmatched boxes or interior blank rows), require equal or finer cells.
+    return cvEv.matchedOcrBoxes >= neuralEv.matchedOcrBoxes &&
+           cvEv.nonEmptyCells >= neuralEv.nonEmptyCells;
+  }
+
+  // Secondary rule: large row/column recovery on dense tables without increasing violations.
+  if ((gainedRows >= 2 || gainedCols >= 2) && eCv <= eNeural + 1e-6) {
+    if (gainedCols >= 2 && gainedRows < 0 && cvEv.rows < neuralEv.rows - 1) return false;
+    return true;
+  }
+
+  return false;
+}
+
+}  // namespace table_scorer
+}  // namespace tr

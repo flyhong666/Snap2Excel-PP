@@ -3873,58 +3873,7 @@ std::vector<TableResult> Recognizer::Impl::runImage(
     }
     int outerDenseRows = 0;
     const bool allowRowReduction = isOverSegmented(result.grid, &outerDenseRows);
-    // Model-first quality gate: in RawModel mode skip CV grid replacement completely;
-    // otherwise only let OpenCV wired_grid replace the neural (SLANet+RT-DETR) result
-    // when the neural output shows concrete structural degradation (collapsed rows/cols,
-    // crushed columns, ghost blank rows, severe over-segmentation, or dropped OCR boxes).
-    // Healthy neural grids are preserved instead of being shattered by aggressive CV lines.
-    bool allowCvGridOverride = false;
-    int gateNonEmptyCells = 0;
-    int gateNonEmptyRows = 0;
-    if (dirs.enhance.mode != PreprocessMode::RawModel) {
-      int nonEmptyOcr = 0;
-      for (const auto& b : ocrBoxes) {
-        if (!b.text.empty()) ++nonEmptyOcr;
-      }
-      int firstNonEmptyRow = -1, lastNonEmptyRow = -1;
-      for (int r = 0; r < (int)result.grid.size(); ++r) {
-        bool rowHasText = false;
-        for (const auto& cellText : result.grid[(size_t)r]) {
-          if (!cellText.empty()) {
-            ++gateNonEmptyCells;
-            rowHasText = true;
-          }
-        }
-        if (rowHasText) {
-          ++gateNonEmptyRows;
-          if (firstNonEmptyRow < 0) firstNonEmptyRow = r;
-          lastNonEmptyRow = r;
-        }
-      }
-      const bool outerHasBlankRow =
-          firstNonEmptyRow >= 0 &&
-          (lastNonEmptyRow - firstNonEmptyRow + 1) > gateNonEmptyRows;
-      const double ocrCoverage =
-          nonEmptyOcr > 0 ? (double)matchedOcr / (double)nonEmptyOcr : 1.0;
-      const bool rowsCollapsed = (double)outerRows < (double)ocrRows * 0.85;
-      const bool colsCollapsed = outerCols <= 1 && ocrRows >= 6;
-      const bool colsCrushedNeural =
-          nonEmptyOcr >= 10 && gateNonEmptyCells > 0 &&
-          (nonEmptyOcr > (int)(gateNonEmptyCells * 1.25) ||
-           nonEmptyOcr >= gateNonEmptyCells + 3);
-      const bool smallWiredCrushed =
-          result.tableCls == "wired_table" && nonEmptyOcr >= 4 && nonEmptyOcr < 10 &&
-          gateNonEmptyCells > 0 && nonEmptyOcr > gateNonEmptyCells;
-      const bool lowOcrCoverage = nonEmptyOcr >= 8 && ocrCoverage < 0.88;
-      allowCvGridOverride =
-          rowsCollapsed || colsCollapsed || colsCrushedNeural || smallWiredCrushed ||
-          allowRowReduction || lowOcrCoverage || outerHasBlankRow;
-      if (!allowCvGridOverride) {
-        TR_LOG_INFO("pipeline",
-                    "model_first: keep neural grid (rows=%d/%d cols=%d ocr_cov=%.2f), skip CV override",
-                    outerRows, ocrRows, outerCols, ocrCoverage);
-      }
-    }
+    const bool allowCvGridEval = (dirs.enhance.mode != PreprocessMode::RawModel);
     auto lazyRecBatch = [&](const std::vector<cv::Mat>& crops) -> std::vector<std::string> {
       if (crops.empty()) return {};
       if (!ocr)
@@ -4008,15 +3957,35 @@ std::vector<TableResult> Recognizer::Impl::runImage(
         }
       }
     }
-    if (!improved && allowCvGridOverride &&
-        reconstructWiredTableFromGridLines(bgr, ocrBoxes, outerRows, outerCols, ocrRows,
-                                           matchedOcr, outerChars, &rebuilt,
+    table_scorer::TableEvidenceReport neuralEv, cvEv;
+    if (!improved && allowCvGridEval &&
+        reconstructWiredTableFromGridLines(bgr, ocrBoxes, result, ocrRows, &rebuilt,
                                            effColorRules, {}, effGridSens,
                                            allowRowReduction, outerDenseRows, lazyRecBatch,
-                                           gateNonEmptyCells, gateNonEmptyRows)) {
+                                           &neuralEv, &cvEv)) {
+      TR_LOG_INFO("scorer",
+                  "neural(R=%d,C=%d,cross=%d,order=%d,unmatched=%d,blank=%d,E=%.1f) vs "
+                  "cv(R=%d,C=%d,cross=%d,order=%d,unmatched=%d,blank=%d,E=%.1f) -> pick=cv",
+                  neuralEv.rows, neuralEv.cols, neuralEv.crossRuleCellMerges,
+                  neuralEv.spatialOrderViolations, neuralEv.unmatchedOcrBoxes,
+                  neuralEv.interiorBlankRows, neuralEv.energy(),
+                  cvEv.rows, cvEv.cols, cvEv.crossRuleCellMerges,
+                  cvEv.spatialOrderViolations, cvEv.unmatchedOcrBoxes,
+                  cvEv.interiorBlankRows, cvEv.energy());
       result = std::move(rebuilt);
       improved = true;
-    } else if (!improved && result.tableCls == "wired_table" &&
+    } else if (!improved && allowCvGridEval && neuralEv.rows > 0) {
+      TR_LOG_INFO("scorer",
+                  "neural(R=%d,C=%d,cross=%d,order=%d,unmatched=%d,blank=%d,E=%.1f) vs "
+                  "cv(R=%d,C=%d,cross=%d,order=%d,unmatched=%d,blank=%d,E=%.1f) -> pick=neural",
+                  neuralEv.rows, neuralEv.cols, neuralEv.crossRuleCellMerges,
+                  neuralEv.spatialOrderViolations, neuralEv.unmatchedOcrBoxes,
+                  neuralEv.interiorBlankRows, neuralEv.energy(),
+                  cvEv.rows, cvEv.cols, cvEv.crossRuleCellMerges,
+                  cvEv.spatialOrderViolations, cvEv.unmatchedOcrBoxes,
+                  cvEv.interiorBlankRows, cvEv.energy());
+    }
+    if (!improved && result.tableCls == "wired_table" &&
                outerRows < (int)(ocrRows * 0.85) && outerCols >= 9) {
       report(94, L"正在重建密集表格网格…");
       const std::vector<int> lines =
