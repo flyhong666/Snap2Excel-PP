@@ -6968,7 +6968,7 @@ void startConvertToDocxDialog() {
     if (hasReadySub("PP-LCNet_x1_0_doc_ori")) dirs.docOri = base8 + "/PP-LCNet_x1_0_doc_ori";
     if (hasReadySub("PP-DocLayout_plus-L")) dirs.layoutDet = base8 + "/PP-DocLayout_plus-L";
     if (hasReadySub("SLANeXt_wired")) dirs.wiredStructure = base8 + "/SLANeXt_wired";
-    // Wireless tables intentionally stay on SLANet_plus (tighter cell bboxes than SLANeXt_wireless).
+    if (hasReadySub("SLANeXt_wireless")) dirs.wirelessStructure = base8 + "/SLANeXt_wireless";
   }
   dirs.enhance = g->enhance;
   dirs.pdf = g->pdfOpts;
@@ -7101,7 +7101,7 @@ void startRecognition() {
     if (hasReadyModel("PP-LCNet_x1_0_doc_ori")) dirs.docOri = join("PP-LCNet_x1_0_doc_ori");
     if (hasReadyModel("PP-DocLayout_plus-L")) dirs.layoutDet = join("PP-DocLayout_plus-L");
     if (hasReadyModel("SLANeXt_wired")) dirs.wiredStructure = join("SLANeXt_wired");
-    // Wireless tables intentionally stay on SLANet_plus (tighter cell bboxes than SLANeXt_wireless).
+    if (hasReadyModel("SLANeXt_wireless")) dirs.wirelessStructure = join("SLANeXt_wireless");
   }
 
   if (tencent) {

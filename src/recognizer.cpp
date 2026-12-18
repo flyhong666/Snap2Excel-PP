@@ -958,8 +958,7 @@ struct Recognizer::Impl {
   mutable std::string cellDir_;
   mutable std::unique_ptr<mineru::VlmEngine> vlmEngine;
 
-  const std::string& resolvePrimaryStructureDir(const std::string& tableCls) const {
-    if (tableCls == "wireless_table" && !dirs.wirelessStructure.empty()) return dirs.wirelessStructure;
+  const std::string& resolvePrimaryStructureDir(const std::string&) const {
     return dirs.structure;
   }
 
@@ -3963,11 +3962,17 @@ std::vector<TableResult> Recognizer::Impl::runImage(
   }
 
   // Model-first escalation: SLANet_plus (~9.5 MB, tight cell bboxes) runs first.
-  // When a wired table still has structural defects (unmatched OCR, order inversions,
-  // blank rows/cols, or under-segmented rows), escalate to SLANeXt_wired before any
-  // CV fallback and keep whichever neural prediction aligns better with OCR evidence.
-  if (result.tableCls == "wired_table" && !dirs.wiredStructure.empty() &&
-      dirs.wiredStructure != dirs.structure && !result.grid.empty() &&
+  // - Wired tables: escalate to SLANeXt_wired on any structural defect (guarded against
+  //   column explosion on semi-wired tables).
+  // - Wireless tables: escalate to SLANeXt_wireless ONLY on catastrophic structural
+  //   collapse (E >= 24.0) and accept only when it cuts defect score by at least half.
+  const bool isWiredEsc =
+      result.tableCls == "wired_table" && !dirs.wiredStructure.empty() &&
+      dirs.wiredStructure != dirs.structure;
+  const bool isWirelessEsc =
+      result.tableCls == "wireless_table" && !dirs.wirelessStructure.empty() &&
+      dirs.wirelessStructure != dirs.structure;
+  if ((isWiredEsc || isWirelessEsc) && !result.grid.empty() &&
       !result.grid[0].empty() && !ocrBoxes.empty()) {
     auto countBlankCols = [](const std::vector<std::vector<std::string>>& g) -> int {
       if (g.empty() || g[0].empty()) return 0;
@@ -3989,20 +3994,22 @@ std::vector<TableResult> Recognizer::Impl::runImage(
         table_scorer::evaluateTableEvidence(result, ocrBoxes, cv::Mat(), cv::Mat(),
                                             bgr.cols, bgr.rows);
     const int totalOcr = (int)ocrBoxes.size();
-    const bool needsEscalation =
-        evPlus.hasPhysicalDefect() || baseBlankCols > 0 ||
-        matchedOcr < totalOcr ||
-        (baseOcrRows >= 4 && baseRows < (int)(baseOcrRows * 0.90));
+    const bool needsEscalation = isWiredEsc
+        ? (evPlus.hasPhysicalDefect() || baseBlankCols > 0 ||
+           matchedOcr < totalOcr ||
+           (baseOcrRows >= 4 && baseRows < (int)(baseOcrRows * 0.90)))
+        : (evPlus.energy() >= 24.0);
     if (needsEscalation) {
+      const std::string& escDir = isWiredEsc ? dirs.wiredStructure : dirs.wirelessStructure;
       checkCancel(cancel);
       report(93, L"正在用高精度结构模型复核…");
       StructResult nextStruct;
       {
-        if (!structure || structureDir_ != dirs.wiredStructure) {
+        if (!structure || structureDir_ != escDir) {
           StageTimer lt("load_slanext");
           structure.reset();
-          structure = std::make_unique<StructModel>(dirs.wiredStructure, engineOpts.structure);
-          structureDir_ = dirs.wiredStructure;
+          structure = std::make_unique<StructModel>(escDir, engineOpts.structure);
+          structureDir_ = escDir;
         }
         StageTimer rt("run_slanext");
         nextStruct = structure->run(bgr);
@@ -4024,19 +4031,29 @@ std::vector<TableResult> Recognizer::Impl::runImage(
             evPlus.energy() + baseBlankCols * 6.0 + std::max(0, totalOcr - matchedOcr) * 4.0;
         const double scoreNext =
             evNext.energy() + nextBlankCols * 6.0 + std::max(0, totalOcr - nextMatchedOcr) * 4.0;
-        const bool keepsText = evNext.totalChars >= (int)(evPlus.totalChars * 0.95);
-        const bool betterScore = scoreNext < scorePlus - 0.5;
-        const bool betterRows =
-            std::abs(scoreNext - scorePlus) <= 0.5 &&
-            (int)nextRes.grid.size() > baseRows && baseRows < baseOcrRows &&
-            (int)nextRes.grid.size() <= baseOcrRows + 1;
-        const bool pickNext = keepsText && (betterScore || betterRows);
+        const bool colExplosion =
+            evPlus.cols >= 4 && evNext.cols > evPlus.cols + std::max(2, evPlus.cols / 4) &&
+            evNext.rows <= evPlus.rows + 2;
+        bool pickNext = false;
+        if (isWiredEsc) {
+          const bool keepsText = evNext.totalChars >= (int)(evPlus.totalChars * 0.95);
+          const bool betterScore = scoreNext < scorePlus - 0.5;
+          const bool betterRows =
+              std::abs(scoreNext - scorePlus) <= 0.5 &&
+              (int)nextRes.grid.size() > baseRows && baseRows < baseOcrRows &&
+              (int)nextRes.grid.size() <= baseOcrRows + 1;
+          pickNext = keepsText && !colExplosion && (betterScore || betterRows);
+        } else {
+          const bool keepsText = evNext.totalChars >= (int)(evPlus.totalChars * 0.90);
+          pickNext = keepsText && !colExplosion && scoreNext <= scorePlus * 0.70;
+        }
         TR_LOG_INFO("slanext_escalate",
-                    "plus(R=%d,C=%d,E=%.1f,bC=%d,m=%d/%d,S=%.1f) vs "
-                    "next(R=%d,C=%d,E=%.1f,bC=%d,m=%d/%d,S=%.1f) -> pick=%s",
-                    evPlus.rows, evPlus.cols, evPlus.energy(), baseBlankCols, matchedOcr, totalOcr,
-                    scorePlus, evNext.rows, evNext.cols, evNext.energy(), nextBlankCols,
-                    nextMatchedOcr, totalOcr, scoreNext, pickNext ? "slanext" : "slanet_plus");
+                    "cls=%s plus(R=%d,C=%d,E=%.1f,bC=%d,m=%d/%d,S=%.1f) vs "
+                    "next(R=%d,C=%d,E=%.1f,bC=%d,m=%d/%d,S=%.1f) colExp=%d -> pick=%s",
+                    result.tableCls.c_str(), evPlus.rows, evPlus.cols, evPlus.energy(),
+                    baseBlankCols, matchedOcr, totalOcr, scorePlus, evNext.rows, evNext.cols,
+                    evNext.energy(), nextBlankCols, nextMatchedOcr, totalOcr, scoreNext,
+                    colExplosion ? 1 : 0, pickNext ? "slanext" : "slanet_plus");
         if (pickNext) {
           result = std::move(nextRes);
           matchedOcr = nextMatchedOcr;

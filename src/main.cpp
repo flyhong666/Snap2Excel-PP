@@ -455,10 +455,8 @@ int main(int argc, char** argv) {
     }
     if (args.useSlaNext) {
       const std::string pw = joinPath(args.models, "SLANeXt_wired");
-      if (hasModelReady(pw)) dirs.wiredStructure = pw;
-    }
-    if (args.useWirelessSlaNext) {
       const std::string pwl = joinPath(args.models, "SLANeXt_wireless");
+      if (hasModelReady(pw)) dirs.wiredStructure = pw;
       if (hasModelReady(pwl)) dirs.wirelessStructure = pwl;
     }
     if (!args.highAccRec.empty()) {

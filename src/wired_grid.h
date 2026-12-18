@@ -1408,6 +1408,10 @@ inline bool mergePhantomSplitWiredRows(const cv::Mat& bgr, const std::vector<Ocr
   if (ys.back() < h - 1 && ocrMaxY > ys.back() + margin) ys.push_back(h - 1);
   const int physRows = (int)ys.size() - 1;
   if (physRows < 2 || R <= physRows) return false;
+  // Only merge phantom-split rows in genuinely row-ruled tables (where most rows have
+  // horizontal borders). Section-ruled / three-line tables (e.g. top/header/bottom rules
+  // only, physRows << R) legitimately have multiple unruled data rows inside one band.
+  if (physRows * 100 < R * 65) return false;
 
   auto stripSpaces = [](const std::string& s) {
     std::string out;
@@ -1513,6 +1517,18 @@ inline bool mergePhantomSplitWiredRows(const cv::Mat& bgr, const std::vector<Ocr
       }
     }
     if (hasPartialRule) continue;
+
+    // Do not merge two dense independent data rows (both populated across >=50% of columns
+    // with >=2 overlapping non-empty columns); a genuine wrapped continuation row is sparse.
+    int ne0 = 0, ne1 = 0, bothNe = 0;
+    for (int c = 0; c < C; ++c) {
+      const bool a = !res->grid[(size_t)r][(size_t)c].empty();
+      const bool b = !res->grid[(size_t)(r + 1)][(size_t)c].empty();
+      if (a) ++ne0;
+      if (b) ++ne1;
+      if (a && b) ++bothNe;
+    }
+    if (ne0 * 2 >= C && ne1 * 2 >= C && bothNe >= std::min(2, C)) continue;
 
     // Merge row r+1 into row r.
     for (int c = 0; c < C; ++c) {
