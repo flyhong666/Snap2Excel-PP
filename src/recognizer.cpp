@@ -3858,13 +3858,13 @@ std::vector<TableResult> Recognizer::Impl::runImage(
   // rules are visible is judged by the rules themselves. It is a few ms of CV and
   // reuses the OCR boxes, so the strict checks inside (strictly rectangular merges,
   // rows or columns recovered, >=95% of the text kept) are what decide.
-  if (!result.grid.empty() && !result.grid[0].empty() && ocrRows >= 5) {
+  if (!result.grid.empty() && !result.grid[0].empty() && ocrRows >= 2) {
     const int outerChars = wired_detail::textCharCount(result.grid);
     bool improved = false;
     TableResult rebuilt;
     // Wireless tables: recover columns crammed together by the structure model, using the
     // OCR boxes' own horizontal clustering (no gridlines exist to count them).
-    if (result.tableCls == "wireless_table") {
+    if (result.tableCls == "wireless_table" && ocrRows >= 5) {
       TableResult wr;
       if (refineWirelessColumnsByOcr(bgr, ocrBoxes, result, &wr)) {
         result = std::move(wr);
@@ -3906,16 +3906,19 @@ std::vector<TableResult> Recognizer::Impl::runImage(
           (lastNonEmptyRow - firstNonEmptyRow + 1) > gateNonEmptyRows;
       const double ocrCoverage =
           nonEmptyOcr > 0 ? (double)matchedOcr / (double)nonEmptyOcr : 1.0;
-      const bool rowsCollapsed = outerRows < (int)(ocrRows * 0.85);
+      const bool rowsCollapsed = (double)outerRows < (double)ocrRows * 0.85;
       const bool colsCollapsed = outerCols <= 1 && ocrRows >= 6;
       const bool colsCrushedNeural =
           nonEmptyOcr >= 10 && gateNonEmptyCells > 0 &&
           (nonEmptyOcr > (int)(gateNonEmptyCells * 1.25) ||
            nonEmptyOcr >= gateNonEmptyCells + 3);
+      const bool smallWiredCrushed =
+          result.tableCls == "wired_table" && nonEmptyOcr >= 4 && nonEmptyOcr < 10 &&
+          gateNonEmptyCells > 0 && nonEmptyOcr > gateNonEmptyCells;
       const bool lowOcrCoverage = nonEmptyOcr >= 8 && ocrCoverage < 0.88;
       allowCvGridOverride =
-          rowsCollapsed || colsCollapsed || colsCrushedNeural || allowRowReduction ||
-          lowOcrCoverage || outerHasBlankRow;
+          rowsCollapsed || colsCollapsed || colsCrushedNeural || smallWiredCrushed ||
+          allowRowReduction || lowOcrCoverage || outerHasBlankRow;
       if (!allowCvGridOverride) {
         TR_LOG_INFO("pipeline",
                     "model_first: keep neural grid (rows=%d/%d cols=%d ocr_cov=%.2f), skip CV override",

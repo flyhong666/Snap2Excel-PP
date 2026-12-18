@@ -534,7 +534,40 @@ inline bool detectGridCoordinates(const cv::Mat& hMask, const cv::Mat& vMask,
   for (int x = xFirst; x <= xLast; ++x) colKeep[(size_t)x] = colProj[(size_t)x] >= colThresh;
 
   *ys = clusterProjectionPeaks(rowProj, rowKeep, effMinRowGap);
-  *xs = clusterProjectionPeaks(colProj, colKeep, cfg.minColGapPx);
+
+  // Preserve single-row partial vertical rules (e.g. a form where only 1-2 rows split
+  // into sub-columns while the other rows span full width) so DSU keeps them where drawn
+  // and merges elsewhere. Require the row band to be clearly taller than a single line of
+  // text and the vertical rule to span >= 90% of that row band.
+  std::vector<int> colProjForCluster = colProj;
+  std::vector<char> colKeepAll = colKeep;
+  std::vector<char> partialVCols((size_t)w, 0);
+  if (ys->size() >= 3) {
+    const int minPartialBandH = std::max(24, (int)std::lround(medH * 1.4));
+    std::vector<int> colBandCount((size_t)w, 0);
+    for (size_t ri = 0; ri + 1 < ys->size(); ++ri) {
+      const int y0 = (*ys)[ri], y1 = (*ys)[ri + 1];
+      const int bandH = y1 - y0;
+      if (bandH < minPartialBandH) continue;
+      const int need = (int)(bandH * 0.90);
+      std::fill(colBandCount.begin() + xFirst, colBandCount.begin() + xLast + 1, 0);
+      for (int y = y0; y < y1; ++y) {
+        const uchar* vp = vMask.ptr<uchar>(y);
+        for (int x = xFirst; x <= xLast; ++x) colBandCount[(size_t)x] += vp[x] ? 1 : 0;
+      }
+      for (int x = xFirst; x <= xLast; ++x) {
+        const int best = std::max({colBandCount[(size_t)x],
+                                   x > xFirst ? colBandCount[(size_t)x - 1] : 0,
+                                   x < xLast ? colBandCount[(size_t)x + 1] : 0});
+        if (best >= need) {
+          colKeepAll[(size_t)x] = 1;
+          partialVCols[(size_t)x] = 1;
+          if (colProjForCluster[(size_t)x] < 1) colProjForCluster[(size_t)x] = 1;
+        }
+      }
+    }
+  }
+  *xs = clusterProjectionPeaks(colProjForCluster, colKeepAll, cfg.minColGapPx);
 
   // Reject phantom vertical rules caused by vertically aligned character strokes across
   // rows with repeated prefixes (e.g. CJK radicals or aligned punctuation). A genuine
@@ -548,6 +581,13 @@ inline bool detectGridCoordinates(const cv::Mat& hMask, const cv::Mat& vMask,
     for (size_t idx = 0; idx < xs->size(); ++idx) {
       const int x = (*xs)[idx];
       const int lx0 = std::max(0, x - 2), lx1 = std::min(w, x + 3);
+      bool isConfirmedPartialV = false;
+      for (int xx = lx0; xx < lx1; ++xx) {
+        if (partialVCols[(size_t)xx]) {
+          isConfirmedPartialV = true;
+          break;
+        }
+      }
       int bestRun = 0, curRun = 0, gap = 0;
       for (int y = yFirst; y <= yLast; ++y) {
         bool hit = false;
@@ -570,7 +610,7 @@ inline bool detectGridCoordinates(const cv::Mat& hMask, const cv::Mat& vMask,
           }
         }
       }
-      if (bestRun < minContigV) continue;
+      if (!isConfirmedPartialV && bestRun < minContigV) continue;
 
       // For interior vertical rules, if the line cuts strictly through the interior of
       // >= 2 OCR text boxes while having almost no support in the whitespace outside
@@ -620,10 +660,11 @@ inline bool detectGridCoordinates(const cv::Mat& hMask, const cv::Mat& vMask,
   }
 
   // A grid with far fewer columns than the structure model cannot be trusted
-  // (a three-line table has no internal vertical rules at all). More columns are
-  // the column merge this path recovers, but a wildly larger count is noise.
+  // (a three-line table has no internal vertical rules at all, so C <= 1). Two-column
+  // wired forms have 3 vertical rules (left border, divider, right border -> C == 2).
   const int C = (int)xs->size() - 1;
-  if (C < 3) return false;
+  if (C < 2) return false;
+  if (C == 2 && outerCols > 3) return false;
   // outerCols <= 0 means "no structure-model hint": trust a self-consistent rule grid.
   if (outerCols > 0 && (C < outerCols / 2 || C > outerCols * 2 + 6)) return false;
   return true;
@@ -1316,8 +1357,21 @@ inline bool reconstructWiredTableFromGridLines(
           outerNonEmptyRows > 0 && outerNonEmptyRows < outerRows &&
           newNonEmptyRows >= outerNonEmptyRows + 1 &&
           newNonEmptyCells >= outerNonEmptyCells + 2;
+      const bool recoveredCollapsedRow =
+          gainedRows == 1 && R >= 2 &&
+          newNonEmptyRows >= outerNonEmptyRows + 1 &&
+          newNonEmptyCells >= outerNonEmptyCells + 1 &&
+          newInteriorBlankRows == 0;
+      const bool smallTableUncrushed =
+          outerNonEmptyCells > 0 && outerNonEmptyCells <= 16 &&
+          newNonEmptyCells >= outerNonEmptyCells + 1 &&
+          newNonEmptyRows >= outerNonEmptyRows &&
+          newInteriorBlankRows == 0;
       if (matched < outerMatchedOcrCount || newChars < outerChars) return false;
-      if (!uncrushedCells && !recoveredPopulatedRow) return false;
+      if (!uncrushedCells && !recoveredPopulatedRow && !recoveredCollapsedRow &&
+          !smallTableUncrushed) {
+        return false;
+      }
     } else {
       if (matched < outerMatchedOcrCount * 0.95) return false;
       // A row merge may reorder/reflow text; allow it to keep slightly more conservative
