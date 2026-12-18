@@ -739,6 +739,10 @@ inline cv::Mat maybeRemoveDiagonalWatermark(const cv::Mat& bgr, PreprocessInfo* 
   cv::Mat gray;
   cv::cvtColor(bgr, gray, cv::COLOR_BGR2GRAY);
   cv::Mat out = bgr.clone();
+  if (editor_detail::detectAndRemoveChromaticWatermark(out, gray, /*probeOnly=*/false)) {
+    if (info) info->watermarkRemoved = true;
+    return out;
+  }
   const cv::Mat guard = editor_detail::buildTextAndGridGuard(out, gray);
   if (editor_detail::detectAndRemovePeriodicWatermark(out, cv::Mat(), gray, cv::Mat(), guard,
                                                       /*probeOnly=*/false, userExplicit)) {
@@ -1274,8 +1278,11 @@ inline bool probeWatermarkFast(const cv::Mat& bgr, const cv::Mat& /*smallBgr*/, 
   cv::cvtColor(bgr, gray, cv::COLOR_BGR2GRAY);
   if (!editor_detail::isDarkBackgroundTable(gray) && bgLum < 165) return false;
 
-  const cv::Mat guard = editor_detail::buildTextAndGridGuard(bgr, gray);
   cv::Mat probe = bgr;
+  if (editor_detail::detectAndRemoveChromaticWatermark(probe, gray, /*probeOnly=*/true)) {
+    return true;
+  }
+  const cv::Mat guard = editor_detail::buildTextAndGridGuard(bgr, gray);
   if (editor_detail::detectAndRemovePeriodicWatermark(probe, cv::Mat(), gray, cv::Mat(), guard,
                                                       /*probeOnly=*/true)) {
     return true;

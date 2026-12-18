@@ -1873,6 +1873,229 @@ inline bool detectAndRemoveNonPeriodicWatermark(cv::Mat& img, const cv::Mat& gra
   return true;
 }
 
+// Hue-agnostic closed-form removal of page-wide translucent chromatic diagonal watermarks
+// (e.g. pink/red, blue, teal, green, or purple tiled overlays). Strictly gated by paper-relative
+// chromatic darkening, 6x6 spatial spread, oblique gradient energy (excluding solid colored
+// headers/zebra rows and axis-aligned colored grid rules), and dominant chroma direction
+// consistency so clean tables, warm scanned paper, and localized seals pass untouched.
+inline bool detectAndRemoveChromaticWatermark(cv::Mat& img, const cv::Mat& grayIn,
+                                              bool probeOnly = false) {
+  const int h = img.rows, w = img.cols;
+  if (img.empty() || img.type() != CV_8UC3 || w < 140 || h < 140) return false;
+
+  cv::Mat gray = grayIn;
+  if (gray.empty() || gray.size() != img.size()) cv::cvtColor(img, gray, cv::COLOR_BGR2GRAY);
+  if (isDarkBackgroundTable(gray)) return false;
+
+  // Estimate paper tint (85th percentile per channel on bright pixels) so warm scanned paper
+  // contributes ~0 relative chroma.
+  std::vector<int> brB, brG, brR;
+  const int step = std::max(1, std::min(h, w) / 220);
+  brB.reserve(4096);
+  brG.reserve(4096);
+  brR.reserve(4096);
+  for (int y = 0; y < h; y += step) {
+    const uchar* p = img.ptr<uchar>(y);
+    const uchar* gp = gray.ptr<uchar>(y);
+    for (int x = 0; x < w; x += step) {
+      if (gp[x] >= 180) {
+        brB.push_back((int)p[3 * x]);
+        brG.push_back((int)p[3 * x + 1]);
+        brR.push_back((int)p[3 * x + 2]);
+      }
+    }
+  }
+  if (brB.size() < 64) return false;
+  auto pct85 = [](std::vector<int>& v) -> float {
+    const size_t idx = (v.size() * 85) / 100;
+    std::nth_element(v.begin(), v.begin() + (std::ptrdiff_t)idx, v.end());
+    return (float)v[idx];
+  };
+  const float paper[3] = {pct85(brB), pct85(brG), pct85(brR)};
+
+  cv::Mat dSpread(h, w, CV_32F, cv::Scalar(0.0f));
+  cv::Mat cand(h, w, CV_8U, cv::Scalar(0));
+  std::vector<int> rowCandCount((size_t)h, 0);
+  int rawCand = 0;
+  for (int y = 0; y < h; ++y) {
+    const uchar* p = img.ptr<uchar>(y);
+    float* dsp = dSpread.ptr<float>(y);
+    uchar* cp = cand.ptr<uchar>(y);
+    int rCnt = 0;
+    for (int x = 0; x < w; ++x) {
+      const float b = (float)p[3 * x];
+      const float g = (float)p[3 * x + 1];
+      const float r = (float)p[3 * x + 2];
+      const float db = std::max(0.0f, paper[0] - b);
+      const float dg = std::max(0.0f, paper[1] - g);
+      const float dr = std::max(0.0f, paper[2] - r);
+      const float dmx = std::max({db, dg, dr});
+      const float dmn = std::min({db, dg, dr});
+      const float sp = dmx - dmn;
+      dsp[x] = sp;
+      const float mn = std::min({b, g, r});
+      const float mx = std::max({b, g, r});
+      if (sp >= 24.0f && mn >= 110.0f && mx >= 160.0f) {
+        cp[x] = 255;
+        ++rCnt;
+      }
+    }
+    rowCandCount[(size_t)y] = rCnt;
+    rawCand += rCnt;
+  }
+  if (rawCand < 200) return false;
+
+  // Exclude solid colored header / zebra rows (> 40% chromatic pixels).
+  std::vector<uint8_t> solidRow((size_t)h, 0);
+  for (int y = 0; y < h; ++y) {
+    if (rowCandCount[(size_t)y] * 100 > w * 40) {
+      solidRow[(size_t)y] = 1;
+      cand.row(y).setTo(0);
+    }
+  }
+
+  // Exclude thick solid colored fills (9x9) and pure H/V colored grid rules (1x21, 21x1).
+  cv::Mat excl;
+  cv::morphologyEx(cand, excl, cv::MORPH_OPEN,
+                   cv::getStructuringElement(cv::MORPH_RECT, cv::Size(9, 9)));
+  cv::Mat hvH, hvV;
+  cv::morphologyEx(cand, hvH, cv::MORPH_OPEN,
+                   cv::getStructuringElement(cv::MORPH_RECT, cv::Size(21, 1)));
+  cv::morphologyEx(cand, hvV, cv::MORPH_OPEN,
+                   cv::getStructuringElement(cv::MORPH_RECT, cv::Size(1, 21)));
+  cv::bitwise_or(excl, hvH, excl);
+  cv::bitwise_or(excl, hvV, excl);
+  cand.setTo(0, excl);
+
+  int xBins[6] = {0, 0, 0, 0, 0, 0};
+  int yBins[6] = {0, 0, 0, 0, 0, 0};
+  int candCnt = 0;
+  std::vector<float> dB, dG, dR;
+  dB.reserve(16384);
+  dG.reserve(16384);
+  dR.reserve(16384);
+  for (int y = 0; y < h; ++y) {
+    const uchar* cp = cand.ptr<uchar>(y);
+    const uchar* p = img.ptr<uchar>(y);
+    const int yb = std::min(5, (y * 6) / h);
+    for (int x = 0; x < w; ++x) {
+      if (cp[x] == 0) continue;
+      ++candCnt;
+      ++xBins[std::min(5, (x * 6) / w)];
+      ++yBins[yb];
+      dB.push_back(std::max(0.0f, paper[0] - (float)p[3 * x]));
+      dG.push_back(std::max(0.0f, paper[1] - (float)p[3 * x + 1]));
+      dR.push_back(std::max(0.0f, paper[2] - (float)p[3 * x + 2]));
+    }
+  }
+  const double frac = (double)candCnt / (double)((int64_t)h * (int64_t)w);
+  if (frac < 0.012 || frac > 0.28) return false;
+
+  int actX = 0, actY = 0;
+  for (int i = 0; i < 6; ++i) {
+    if (xBins[i] >= 15) ++actX;
+    if (yBins[i] >= 15) ++actY;
+  }
+  if (actX < 3 || actY < 3) return false;
+
+  // Oblique gradient ratio on chromatic strokes (separates diagonal watermarks from dashed H/V rules).
+  cv::Mat gx, gy;
+  cv::Sobel(dSpread, gx, CV_32F, 1, 0, 3);
+  cv::Sobel(dSpread, gy, CV_32F, 0, 1, 3);
+  int edgeCnt = 0, obliqCnt = 0;
+  constexpr float kRad2Deg = 57.2957795f;
+  for (int y = 0; y < h; ++y) {
+    const uchar* cp = cand.ptr<uchar>(y);
+    const float* gxp = gx.ptr<float>(y);
+    const float* gyp = gy.ptr<float>(y);
+    for (int x = 0; x < w; ++x) {
+      if (cp[x] == 0) continue;
+      const float ax = std::fabs(gxp[x]), ay = std::fabs(gyp[x]);
+      if (ax * ax + ay * ay <= 625.0f) continue;
+      ++edgeCnt;
+      const float ang = std::atan2(ay, ax) * kRad2Deg;
+      if (ang >= 15.0f && ang <= 75.0f) ++obliqCnt;
+    }
+  }
+  if (edgeCnt < 100 || (double)obliqCnt / (double)edgeCnt < 0.45) return false;
+
+  // Dominant chromatic darkening vector & directional consistency.
+  auto medianVal = [](std::vector<float> v) -> float {
+    const size_t mid = v.size() / 2;
+    std::nth_element(v.begin(), v.begin() + (std::ptrdiff_t)mid, v.end());
+    return v[mid];
+  };
+  const float dMed[3] = {medianVal(dB), medianVal(dG), medianVal(dR)};
+  const float medMax = std::max({dMed[0], dMed[1], dMed[2]});
+  const float medMin = std::min({dMed[0], dMed[1], dMed[2]});
+  if (medMax - medMin < 26.0f) return false;
+  const float uNorm = std::max(1e-3f, std::sqrt(dMed[0] * dMed[0] + dMed[1] * dMed[1] + dMed[2] * dMed[2]));
+  const float u[3] = {dMed[0] / uNorm, dMed[1] / uNorm, dMed[2] / uNorm};
+
+  int consHits = 0;
+  const size_t nPix = dB.size();
+  for (size_t i = 0; i < nPix; ++i) {
+    const float vb = dB[i], vg = dG[i], vr = dR[i];
+    const float vn = std::max(1e-3f, std::sqrt(vb * vb + vg * vg + vr * vr));
+    if ((vb * u[0] + vg * u[1] + vr * u[2]) / vn >= 0.92f) ++consHits;
+  }
+  if ((double)consHits / (double)nPix < 0.80) return false;
+
+  if (probeOnly) return true;
+
+  // Closed-form hue-agnostic alpha unblending:
+  // For any neutral gray v in [0,255] blended with watermark color W at alpha a:
+  //   O_c = (1 - a)*v + a*W_c  =>  O_cmax - O_cmin = a*(W_cmax - W_cmin)  (independent of v!).
+  int cMin = 0, cMax = 0;
+  for (int c = 1; c < 3; ++c) {
+    if (dMed[c] > dMed[cMin]) cMin = c;  // most-darkened channel
+    if (dMed[c] < dMed[cMax]) cMax = c;  // least-darkened (dominant hue) channel
+  }
+  if (cMin == cMax) return false;
+
+  const float scale[3] = {255.0f / std::max(paper[0], 1.0f),
+                          255.0f / std::max(paper[1], 1.0f),
+                          255.0f / std::max(paper[2], 1.0f)};
+  const float alpha0 = std::clamp(dMed[cMin] / std::max(paper[cMin], 1.0f), 0.05f, 0.85f);
+  const float wCmax = std::max(30.0f, paper[cMax] - dMed[cMax] / alpha0);
+  const float wCmaxWb = std::max(30.0f, wCmax * scale[cMax]);
+
+  const float medWb[3] = {std::clamp((paper[0] - dMed[0]) * scale[0], 0.0f, 255.0f),
+                          std::clamp((paper[1] - dMed[1]) * scale[1], 0.0f, 255.0f),
+                          std::clamp((paper[2] - dMed[2]) * scale[2], 0.0f, 255.0f)};
+  const float medWbMin = std::min({medWb[0], medWb[1], medWb[2]});
+  const float tgtC[3] = {medWb[0] - medWbMin, medWb[1] - medWbMin, medWb[2] - medWbMin};
+  const float tgtNorm = std::max(1e-3f, std::sqrt(tgtC[0] * tgtC[0] + tgtC[1] * tgtC[1] + tgtC[2] * tgtC[2]));
+  const float tgtU[3] = {tgtC[0] / tgtNorm, tgtC[1] / tgtNorm, tgtC[2] / tgtNorm};
+
+  int cleaned = 0;
+  for (int y = 0; y < h; ++y) {
+    if (solidRow[(size_t)y]) continue;
+    uchar* p = img.ptr<uchar>(y);
+    const uchar* ep = excl.ptr<uchar>(y);
+    for (int x = 0; x < w; ++x) {
+      if (ep[x] != 0) continue;
+      const float wb[3] = {std::clamp((float)p[3 * x] * scale[0], 0.0f, 255.0f),
+                           std::clamp((float)p[3 * x + 1] * scale[1], 0.0f, 255.0f),
+                           std::clamp((float)p[3 * x + 2] * scale[2], 0.0f, 255.0f)};
+      const float diff = wb[cMax] - wb[cMin];
+      if (diff < 12.0f) continue;
+      const float wbMin = std::min({wb[0], wb[1], wb[2]});
+      const float cv0 = wb[0] - wbMin, cv1 = wb[1] - wbMin, cv2 = wb[2] - wbMin;
+      const float cn = std::max(1e-3f, std::sqrt(cv0 * cv0 + cv1 * cv1 + cv2 * cv2));
+      if ((cv0 * tgtU[0] + cv1 * tgtU[1] + cv2 * tgtU[2]) / cn < 0.88f) continue;
+
+      const float a = std::clamp(diff / wCmaxWb, 0.0f, 0.85f);
+      const float v = std::clamp((wb[cMax] - a * wCmaxWb) / std::max(1.0f - a, 0.15f), 0.0f, 255.0f);
+      for (int c = 0; c < 3; ++c) {
+        p[3 * x + c] = (uchar)std::clamp((int)std::lround(v / scale[c]), 0, 255);
+      }
+      ++cleaned;
+    }
+  }
+  return cleaned >= 100;
+}
+
 // Exact non-destructive removal of periodic watermarks — covering 2D axis-aligned tiles,
 // brick-staggered grids, arbitrary rotated <canvas> 2D Bravais lattices, colored / heavy-alpha /
 // gradient / multiply / dual-polarity / multi-layer / dark-mode watermarks, AND dual-regime
