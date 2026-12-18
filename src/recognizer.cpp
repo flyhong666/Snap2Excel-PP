@@ -3057,15 +3057,65 @@ std::vector<TableResult> Recognizer::run(const std::string& imagePath,
           for (auto& sr : sub) pageResults.push_back(std::move(sr));
         }
       } else {
-        // Scanned PDF (no text layer): detect wired table grids via morphology so mixed
-        // scanned prose+table pages crop out each table cleanly without touching full-page
-        // or borderless scanned tables.
+        // Non-electronic-cropped PDF page (scanned PDF or --pdf-force-ocr):
+        // Prefer PP-DocLayout_plus-L to isolate each table and strip page headers/footers/
+        // seals/prose cleanly (including borderless tables), falling back to morphology
+        // when the layout model is unavailable or detects no table.
         std::vector<cv::Rect> scannedBoxes;
-        if (!pageLayout.hasTextLayer && !impl_->dirs.cleanup.isActive() && !prepared.rawBgr.empty()) {
+        if (!impl_->dirs.cleanup.isActive() && !prepared.rawBgr.empty()) {
           const cv::Mat& srcPage = prepared.rawBgr;
           const int imgW = srcPage.cols;
           const int imgH = srcPage.rows;
-          if (imgW >= 400 && imgH >= 400) {
+          const double pageArea = (double)imgW * (double)imgH;
+          bool usedLayoutDet = false;
+          if (!impl_->dirs.useCloudOcr &&
+              impl_->ensureOptionalModel(impl_->dirs.layoutDet, "layout", cancel)) {
+            if (!impl_->layoutDet) {
+              StageTimer lt("load_layout");
+              impl_->layoutDet = std::make_unique<LayoutDetModel>(
+                  impl_->dirs.layoutDet, impl_->engineOpts.cell);
+            }
+            std::vector<LayoutRegion> allRegions;
+            std::vector<LayoutRegion> rawTables;
+            {
+              StageTimer rt("run_layout");
+              allRegions = impl_->layoutDet->detect(srcPage, 0.50);
+              rawTables = LayoutDetModel::filterTables(allRegions);
+            }
+            if (!impl_->reuseModels) impl_->layoutDet.reset();
+            checkCancel(cancel);
+
+            std::vector<LayoutRegion> validTables;
+            for (const auto& t : rawTables) {
+              const double bw = t.box.x2 - t.box.x1;
+              const double bh = t.box.y2 - t.box.y1;
+              const double frac = pageArea > 0.0 ? (bw * bh) / pageArea : 0.0;
+              if (bw >= 40.0 && bh >= 40.0 && frac >= 0.03) validTables.push_back(t);
+            }
+            if (validTables.size() >= 2) {
+              usedLayoutDet = true;
+              for (const auto& t : validTables) {
+                const int rx = std::clamp((int)std::floor(t.box.x1), 0, std::max(0, imgW - 1));
+                const int ry = std::clamp((int)std::floor(t.box.y1), 0, std::max(0, imgH - 1));
+                const int rx2 = std::clamp((int)std::ceil(t.box.x2), rx + 1, imgW);
+                const int ry2 = std::clamp((int)std::ceil(t.box.y2), ry + 1, imgH);
+                scannedBoxes.emplace_back(rx, ry, rx2 - rx, ry2 - ry);
+              }
+            } else if (validTables.size() == 1) {
+              const Box& b = validTables[0].box;
+              const double frac =
+                  pageArea > 0.0 ? ((b.x2 - b.x1) * (b.y2 - b.y1)) / pageArea : 1.0;
+              if (validTables[0].score >= 0.85 && frac < 0.88) {
+                usedLayoutDet = true;
+                const int rx = std::clamp((int)std::floor(b.x1), 0, std::max(0, imgW - 1));
+                const int ry = std::clamp((int)std::floor(b.y1), 0, std::max(0, imgH - 1));
+                const int rx2 = std::clamp((int)std::ceil(b.x2), rx + 1, imgW);
+                const int ry2 = std::clamp((int)std::ceil(b.y2), ry + 1, imgH);
+                scannedBoxes.emplace_back(rx, ry, rx2 - rx, ry2 - ry);
+              }
+            }
+          }
+          if (!usedLayoutDet && !pageLayout.hasTextLayer && imgW >= 400 && imgH >= 400) {
             cv::Mat gray, bin;
             cv::cvtColor(srcPage, gray, cv::COLOR_BGR2GRAY);
             cv::adaptiveThreshold(gray, bin, 255, cv::ADAPTIVE_THRESH_MEAN_C,
