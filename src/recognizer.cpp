@@ -853,7 +853,8 @@ void normalizeTableColumns(TableResult& res) {
     if (canDrop) {
       if (isWireless || emptiedByMerge[(size_t)c]) {
         dropCol[(size_t)c] = true;
-      } else if (c > 0 && c + 1 < C && C >= 6 && emptyInterior >= 2) {
+      } else if (c > 0 && c + 1 < C && C >= 6 && emptyInterior >= 2 &&
+                 emptyInterior * 2 < C) {
         dropCol[(size_t)c] = true;
       }
     }

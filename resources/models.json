@@ -357,13 +357,13 @@
       "files": [
         {
           "name": "model.onnx",
-          "url": "https://www.modelscope.cn/api/v1/models/PaddlePaddle/PP-LCNet_x1_0_doc_ori_onnx/repo?Revision=master&FilePath=inference.onnx",
+          "url": "https://www.modelscope.cn/api/v1/models/x5005x/Snap2Excel-PP-ONNX/repo?Revision=master&FilePath=PP-LCNet_x1_0_doc_ori/model.onnx",
           "size": 6788069,
           "sha256": "af9a0a4f317ff0709ce752067807f819cb15d883f8ecad89f28df1c6ee2d9c92"
         },
         {
           "name": "inference.yml",
-          "url": "https://www.modelscope.cn/api/v1/models/PaddlePaddle/PP-LCNet_x1_0_doc_ori_onnx/repo?Revision=master&FilePath=inference.yml",
+          "url": "https://www.modelscope.cn/api/v1/models/x5005x/Snap2Excel-PP-ONNX/repo?Revision=master&FilePath=PP-LCNet_x1_0_doc_ori/inference.yml",
           "size": 766,
           "sha256": "9e195eb729a8173588cd0e8a852c8b373aa606e79e77b4ac7d8346f5426caf26"
         }
@@ -378,13 +378,13 @@
       "files": [
         {
           "name": "model.onnx",
-          "url": "https://www.modelscope.cn/api/v1/models/PaddlePaddle/PP-DocLayout_plus-L_onnx/repo?Revision=master&FilePath=inference.onnx",
+          "url": "https://www.modelscope.cn/api/v1/models/x5005x/Snap2Excel-PP-ONNX/repo?Revision=master&FilePath=PP-DocLayout_plus-L/model.onnx",
           "size": 129736329,
           "sha256": "77afb2caa74dd13240d087d2eced91d7fcd2caebd16006a0a66162fc8707ff0e"
         },
         {
           "name": "inference.yml",
-          "url": "https://www.modelscope.cn/api/v1/models/PaddlePaddle/PP-DocLayout_plus-L_onnx/repo?Revision=master&FilePath=inference.yml",
+          "url": "https://www.modelscope.cn/api/v1/models/x5005x/Snap2Excel-PP-ONNX/repo?Revision=master&FilePath=PP-DocLayout_plus-L/inference.yml",
           "size": 1838,
           "sha256": "d60f782a16f96afb27e8280399899a94c3e9ffc694ffb2f913ea00af1c522f1e"
         }

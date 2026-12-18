@@ -493,6 +493,13 @@ inline bool shouldPreferCvCandidate(const TableEvidenceReport& neuralEv,
   const int gainedRows = cvEv.rows - neuralEv.rows;
   const int gainedCols = cvEv.cols - neuralEv.cols;
   const bool isRowReduction = allowRowReduction && gainedRows <= -2;
+  const bool fixesCrossRuleOverSplit =
+      neuralEv.crossRuleCellMerges >= 2 && cvEv.crossRuleCellMerges == 0 &&
+      cvEv.cols == neuralEv.cols && cvEv.rows >= 2 && cvEv.rows < neuralEv.rows &&
+      cvEv.energy() <= neuralEv.energy() * 0.60 &&
+      cvEv.totalChars >= static_cast<int>(neuralEv.totalChars * 0.98) &&
+      (neuralEv.matchedOcrBoxes == 0 ||
+       cvEv.matchedOcrBoxes >= static_cast<int>(neuralEv.matchedOcrBoxes * 0.95));
 
   // Hard fidelity guardrails: never drop significant OCR text or invent interior blank rows.
   if (neuralEv.matchedOcrBoxes > 0 &&
@@ -505,7 +512,7 @@ inline bool shouldPreferCvCandidate(const TableEvidenceReport& neuralEv,
     return false;
   }
   if (cvEv.interiorBlankRows > neuralEv.interiorBlankRows) return false;
-  if (!isRowReduction && neuralEv.nonEmptyCells > 0 &&
+  if (!isRowReduction && !fixesCrossRuleOverSplit && neuralEv.nonEmptyCells > 0 &&
       cvEv.nonEmptyCells < static_cast<int>(neuralEv.nonEmptyCells * 0.85)) {
     return false;
   }
@@ -537,6 +544,7 @@ inline bool shouldPreferCvCandidate(const TableEvidenceReport& neuralEv,
   if (eCv < eNeural - 1e-6) {
     // When neural has hard structural violations (cross-rule merges or spatial order errors),
     // accept CV as long as it reduces energy and keeps all text (never crushing cells).
+    if (fixesCrossRuleOverSplit) return true;
     if (neuralEv.crossRuleCellMerges > 0 || neuralEv.spatialOrderViolations > 0) {
       return cvEv.matchedOcrBoxes >= neuralEv.matchedOcrBoxes &&
              cvEv.totalChars >= static_cast<int>(neuralEv.totalChars * 0.95);
