@@ -57,29 +57,35 @@ std::string buildDocxTableXml(const DocTable& tbl) {
 
   // Compute proportional column widths in twips (total printable width = 9000 twips ~ 6.25 in)
   const int totalTwips = 9000;
-  std::vector<int> colTwips(maxCols, std::max(360, totalTwips / (int)maxCols));
+  const int minColTwips = std::min(360, std::max(120, totalTwips / std::max<int>(1, (int)maxCols)));
+  std::vector<int> colTwips(maxCols, std::max(minColTwips, totalTwips / (int)maxCols));
   if (tbl.colPx.size() == maxCols) {
     double sumPx = 0.0;
     for (double v : tbl.colPx) sumPx += std::max(1.0, v);
     if (sumPx > 1.0) {
       int assigned = 0;
+      const int minPropTwips = std::min(420, std::max(140, totalTwips / std::max<int>(1, (int)maxCols)));
       for (size_t c = 0; c < maxCols; ++c) {
-        int w = std::max(420, (int)std::round((std::max(1.0, tbl.colPx[c]) / sumPx) * totalTwips));
+        int w = std::max(minPropTwips,
+                         (int)std::round((std::max(1.0, tbl.colPx[c]) / sumPx) * totalTwips));
         colTwips[c] = w;
         assigned += w;
       }
       if (assigned > 0 && assigned != totalTwips) {
         double scale = (double)totalTwips / (double)assigned;
         for (size_t c = 0; c < maxCols; ++c) {
-          colTwips[c] = std::max(360, (int)std::round(colTwips[c] * scale));
+          colTwips[c] = std::max(minColTwips, (int)std::round(colTwips[c] * scale));
         }
       }
     }
   }
+  int sumColTwips = 0;
+  for (int w : colTwips) sumColTwips += w;
+  if (sumColTwips <= 0) sumColTwips = totalTwips;
 
   std::string xml;
   xml += "<w:tbl><w:tblPr>"
-         "<w:tblW w:w=\"" + std::to_string(totalTwips) + "\" w:type=\"dxa\"/>"
+         "<w:tblW w:w=\"" + std::to_string(sumColTwips) + "\" w:type=\"dxa\"/>"
          "<w:jc w:val=\"center\"/>"
          "<w:tblBorders>"
          "<w:top w:val=\"single\" w:sz=\"4\" w:space=\"0\" w:color=\"BFBFBF\"/>"
@@ -105,15 +111,8 @@ std::string buildDocxTableXml(const DocTable& tbl) {
     size_t c = 0;
     while (c < maxCols) {
       const CellSpan sp = spanAt(r, c);
-      if (sp.anchorRow >= 0) {
-        if ((size_t)sp.anchorRow == r && (size_t)sp.anchorCol < c) {
-          ++c;
-          continue;
-        }
-        if ((size_t)sp.anchorCol < c) {
-          ++c;
-          continue;
-        }
+      if (sp.anchorRow >= 0 && (size_t)sp.anchorRow < r && (size_t)sp.anchorCol == c) {
+        // Legitimate vertical continuation of a rowspan anchor in an earlier row.
         const CellSpan anchorSp = spanAt((size_t)sp.anchorRow, (size_t)sp.anchorCol);
         const int cs = std::clamp(anchorSp.colspan, 1, (int)(maxCols - c));
         int wSum = 0;
@@ -122,6 +121,15 @@ std::string buildDocxTableXml(const DocTable& tbl) {
         if (cs > 1) xml += "<w:gridSpan w:val=\"" + std::to_string(cs) + "\"/>";
         xml += "<w:vMerge/><w:vAlign w:val=\"center\"/></w:tcPr><w:p/></w:tc>";
         c += (size_t)cs;
+        continue;
+      }
+      if (sp.anchorRow >= 0) {
+        // Defensive fallback: any horizontally-covered cell should already have been jumped over
+        // by `c += cs` on its anchor. If an inconsistent span matrix lands here, emit a 1-col
+        // empty cell so row gridSpan sum ALWAYS equals maxCols in Word.
+        xml += "<w:tc><w:tcPr><w:tcW w:w=\"" + std::to_string(colTwips[c]) +
+               "\" w:type=\"dxa\"/><w:vAlign w:val=\"center\"/></w:tcPr><w:p/></w:tc>";
+        ++c;
         continue;
       }
 
@@ -578,18 +586,10 @@ DocWriteStats writeRichDocx(const std::string& outPath, const RichDocument& doc)
   const std::string docRels =
       "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n"
       "<Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\">"
-      "<Relationship Id=\"rId1\" "
-      "Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/footer\" "
-      "Target=\"footer1.xml\"/>"
       "<Relationship Id=\"rId2\" "
       "Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/settings\" "
       "Target=\"settings.xml\"/>" +
       extraDocRels + "</Relationships>";
-
-  const std::string footerXml =
-      "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n"
-      "<w:ftr xmlns:w=\"http://schemas.openxmlformats.org/wordprocessingml/2006/main\">"
-      "<w:p><w:pPr><w:jc w:val=\"center\"/></w:pPr></w:p></w:ftr>";
 
   std::string contentTypes =
       "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n"
@@ -605,18 +605,16 @@ DocWriteStats writeRichDocx(const std::string& outPath, const RichDocument& doc)
   }
   contentTypes +=
       "<Override PartName=\"/word/document.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml\"/>"
-      "<Override PartName=\"/word/footer1.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.wordprocessingml.footer+xml\"/>"
       "<Override PartName=\"/word/settings.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.wordprocessingml.settings+xml\"/>" +
       extraContentTypes + "</Types>";
 
   std::vector<ooxml::ZipEntry> entries;
-  entries.reserve(6 + extraEntries.size());
+  entries.reserve(5 + extraEntries.size());
   entries.push_back({"[Content_Types].xml", contentTypes});
   entries.push_back({"_rels/.rels", rootRels});
   entries.push_back({"word/_rels/document.xml.rels", docRels});
   entries.push_back({"word/document.xml", md.GetDocumentXml()});
   entries.push_back({"word/settings.xml", md.GetSettingsXml()});
-  entries.push_back({"word/footer1.xml", footerXml});
   for (auto& e : extraEntries) entries.push_back(std::move(e));
 
   ooxml::writeZipFile(outPath, entries);

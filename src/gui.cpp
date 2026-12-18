@@ -105,6 +105,7 @@ constexpr UINT WM_APP_CLEANUP_DONE = WM_APP + 12;
 constexpr UINT WM_APP_OFFLINE_PROGRESS = WM_APP + 13;
 constexpr UINT WM_APP_OFFLINE_DONE = WM_APP + 14;
 constexpr UINT WM_APP_DOCX_DONE = WM_APP + 15;
+constexpr UINT WM_APP_DOCX_PROGRESS = WM_APP + 16;
 
 // Global hotkey (Ctrl+Win+V), tray icon and its context menu. The hotkey id is
 // thread-local to this process; menu ids live well above the control ids (101-122).
@@ -1550,6 +1551,7 @@ struct AppState {
   std::thread wpsWriter;
   bool wpsWriting = false;
   std::thread docxWorker;
+  std::atomic<bool> docxCancel{false};
   bool docxConverting = false;
   bool wpsReturnToTray = false;
   std::wstring modelsDir;
@@ -1639,6 +1641,7 @@ struct AppState {
       worker.join();
     }
     if (wpsWriter.joinable()) wpsWriter.join();
+    docxCancel.store(true);
     if (docxWorker.joinable()) docxWorker.join();
     updateCancel = true;
     if (updater.joinable()) updater.join();
@@ -6987,18 +6990,29 @@ void startConvertToDocxDialog() {
   docOpt.renderDpi = (dirs.pdf.dpi >= 72 && dirs.pdf.dpi <= 600) ? dirs.pdf.dpi : 200;
 
   if (g->docxWorker.joinable()) g->docxWorker.join();
+  g->docxCancel.store(false);
   g->docxConverting = true;
   syncControlStates();
   setInfoBar(InfoSeverity::Info, L"正在将整页文档还原为 Word (.docx)（解析文字、表格与图表）...");
   InvalidateRect(g->hwnd, nullptr, FALSE);
   HWND hwnd = g->hwnd;
+  std::atomic<bool>* cancelPtr = &g->docxCancel;
 
-  g->docxWorker = std::thread([inUtf8, outUtf8, outPath, dirs, docOpt, hwnd]() {
+  g->docxWorker = std::thread([inUtf8, outUtf8, outPath, dirs, docOpt, hwnd, cancelPtr]() {
     auto* res = new DocxConvertAsyncResult();
     res->outPath = outPath;
+    auto progFn = [hwnd](int pct, const std::wstring& msg) {
+      auto* text = new std::wstring(L"正在转 Word (" + std::to_wstring(std::clamp(pct, 0, 100)) +
+                                    L"%)：" + msg);
+      if (!PostMessageW(hwnd, WM_APP_DOCX_PROGRESS, 0, reinterpret_cast<LPARAM>(text))) {
+        delete text;
+      }
+    };
     try {
-      res->stats = tr::convertDocumentToDocx(inUtf8, outUtf8, dirs, docOpt, nullptr, nullptr);
+      res->stats = tr::convertDocumentToDocx(inUtf8, outUtf8, dirs, docOpt, progFn, cancelPtr);
       res->ok = true;
+    } catch (const tr::Cancelled&) {
+      res->error = L"已取消转换";
     } catch (const std::exception& e) {
       res->error = utf8ToWide(e.what());
     } catch (...) {
@@ -18780,6 +18794,15 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
         }
       }
       InvalidateRect(g->hwnd, nullptr, FALSE);
+      return 0;
+    }
+
+    case WM_APP_DOCX_PROGRESS: {
+      std::unique_ptr<std::wstring> progMsg(reinterpret_cast<std::wstring*>(lParam));
+      if (progMsg && g->docxConverting && !g->docxCancel.load()) {
+        setInfoBar(InfoSeverity::Info, *progMsg);
+        InvalidateRect(g->hwnd, nullptr, FALSE);
+      }
       return 0;
     }
 

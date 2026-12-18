@@ -32,6 +32,7 @@
 #include "pdf_merge.h"
 #include "pdf_render.h"
 #include "pdf_text.h"
+#include "pipeline.h"
 #include "win_path.h"
 
 namespace tr {
@@ -1356,6 +1357,32 @@ void clusterGraphicRects(std::vector<RectD>& rects, double mergePad) {
   }
 }
 
+void clusterGraphicRectsAvoidTables(std::vector<RectD>& rects, double mergePad,
+                                    const std::vector<RectD>& tableRects) {
+  auto hitsTable = [&](const RectD& u) -> bool {
+    for (const auto& trc : tableRects) {
+      if (rectOverlapRatio(trc, u) > 0.15 || rectOverlapRatio(u, trc) > 0.25) return true;
+    }
+    return false;
+  };
+  bool merged = true;
+  while (merged) {
+    merged = false;
+    for (size_t i = 0; i < rects.size() && !merged; ++i) {
+      for (size_t j = i + 1; j < rects.size(); ++j) {
+        if (rectsOverlap(rects[i], rects[j], mergePad)) {
+          const RectD u = rectUnion(rects[i], rects[j]);
+          if (hitsTable(u)) continue;
+          rects[i] = u;
+          rects.erase(rects.begin() + static_cast<ptrdiff_t>(j));
+          merged = true;
+          break;
+        }
+      }
+    }
+  }
+}
+
 bool startsWithSectionPrefix(const std::string& raw) {
   const std::string s = trimUtf8(raw);
   if (s.empty()) return false;
@@ -1613,16 +1640,94 @@ void buildParagraphBlocks(const std::vector<TextLine>& lines, double pageW,
 // Scanned PDF / Standalone Image Page Analyzer (CV + PP-OCR + Table Rec)
 // ---------------------------------------------------------------------------
 
-void processRasterPage(const cv::Mat& pageBgr, const ModelDirs& dirs, const DocConvertOptions& opt,
-                       DetModel* detModel, RecModel* recModel, const std::atomic<bool>* cancel,
-                       std::vector<PageBlockItem>& outItems) {
-  if (pageBgr.empty()) return;
+void processRasterPage(const cv::Mat& pageBgrIn, const DocConvertOptions& opt,
+                       DetModel* detModel, RecModel* recModel, ClsModel* docOriModel,
+                       LayoutDetModel* layoutModel, Recognizer* tableRec,
+                       const std::atomic<bool>* cancel, std::vector<PageBlockItem>& outItems) {
+  if (pageBgrIn.empty()) return;
+
+  // 0) Optional document orientation correction (PP-LCNet_x1_0_doc_ori)
+  cv::Mat pageBgr = pageBgrIn;
+  if (docOriModel) {
+    try {
+      const auto [oriLbl, oriScore] = docOriModel->classifyWithScore(pageBgr);
+      if (oriScore >= 0.80) {
+        if (oriLbl == "90") {
+          cv::Mat rot;
+          cv::rotate(pageBgr, rot, cv::ROTATE_90_COUNTERCLOCKWISE);
+          pageBgr = std::move(rot);
+        } else if (oriLbl == "180") {
+          cv::Mat rot;
+          cv::rotate(pageBgr, rot, cv::ROTATE_180);
+          pageBgr = std::move(rot);
+        } else if (oriLbl == "270") {
+          cv::Mat rot;
+          cv::rotate(pageBgr, rot, cv::ROTATE_90_CLOCKWISE);
+          pageBgr = std::move(rot);
+        }
+      }
+    } catch (...) {
+    }
+  }
+
   const int W = pageBgr.cols;
   const int H = pageBgr.rows;
 
-  // 1) Detect wired table regions using OpenCV morphology (horizontal + vertical rulings)
+  // 1) Detect table & graphic regions: prefer PP-DocLayout_plus-L (handles wired, wireless,
+  //    three-line, dotted-grid tables, charts, and figures), falling back to OpenCV morphology.
   std::vector<RectD> tableRects;
-  {
+  std::vector<RectD> layoutGraphicRects;
+  bool usedLayoutModel = false;
+  if (layoutModel) {
+    try {
+      auto regions = layoutModel->detect(pageBgr, 0.35);
+      usedLayoutModel = true;
+      std::vector<std::pair<double, RectD>> candTables;
+      std::vector<std::pair<double, RectD>> candGraphics;
+      for (const auto& reg : regions) {
+        RectD r = {std::clamp(reg.box.x1, 0.0, static_cast<double>(W)),
+                   std::clamp(reg.box.y1, 0.0, static_cast<double>(H)),
+                   std::clamp(reg.box.x2, 0.0, static_cast<double>(W)),
+                   std::clamp(reg.box.y2, 0.0, static_cast<double>(H))};
+        if (r.w() < 24.0 || r.h() < 20.0) continue;
+        if (reg.label == "table" && reg.score >= 0.45) {
+          candTables.push_back({reg.score, r});
+        } else if ((reg.label == "chart" || reg.label == "image") && reg.score >= 0.45) {
+          if (!(r.w() > W * 0.95 && r.h() > H * 0.92)) {
+            candGraphics.push_back({reg.score, r});
+          }
+        }
+      }
+      auto nmsPush = [](std::vector<std::pair<double, RectD>>& cands, std::vector<RectD>& dst) {
+        std::sort(cands.begin(), cands.end(),
+                  [](const auto& a, const auto& b) { return a.first > b.first; });
+        for (const auto& kv : cands) {
+          const RectD& r = kv.second;
+          bool dup = false;
+          for (const auto& ex : dst) {
+            if (rectOverlapRatio(r, ex) > 0.55 || rectOverlapRatio(ex, r) > 0.55) {
+              dup = true;
+              break;
+            }
+          }
+          if (!dup) dst.push_back(r);
+        }
+      };
+      nmsPush(candTables, tableRects);
+      nmsPush(candGraphics, layoutGraphicRects);
+      std::sort(tableRects.begin(), tableRects.end(), [](const RectD& a, const RectD& b) {
+        if (std::fabs(a.y0 - b.y0) > 16.0) return a.y0 < b.y0;
+        return a.x0 < b.x0;
+      });
+    } catch (...) {
+      usedLayoutModel = false;
+      tableRects.clear();
+      layoutGraphicRects.clear();
+    }
+  }
+
+  // Morphological fallback when layout model is unavailable or detected no tables
+  if (tableRects.empty()) {
     cv::Mat gray, bin;
     cv::cvtColor(pageBgr, gray, cv::COLOR_BGR2GRAY);
     cv::adaptiveThreshold(~gray, bin, 255, cv::ADAPTIVE_THRESH_MEAN_C, cv::THRESH_BINARY, 15, -6);
@@ -1659,23 +1764,23 @@ void processRasterPage(const cv::Mat& pageBgr, const ModelDirs& dirs, const DocC
     });
   }
 
-  // Run Recognizer directly in memory via runMat (zero temporary disk files or races).
+  // Run reusable Recognizer directly in memory via runMat (zero temporary disk files or reloads).
   std::vector<RectD> confirmedTableRects;
-  if (!tableRects.empty() && (!dirs.det.empty() || dirs.useTencentOcr || dirs.useCloudOcr)) {
-    ModelDirs tableDirs = dirs;
-    tableDirs.cleanup = ImageCleanupConfig{};  // pageBgr is already cleaned if active
-    tableDirs.tableAlgorithm = TableAlgorithm::SelfDeveloped;
-    Recognizer rec(tableDirs, nullptr, tableRects.size() > 1);
+  if (!tableRects.empty() && tableRec) {
     for (const RectD& trc : tableRects) {
       if (cancel && cancel->load()) throw Cancelled();
-      const int x0 = std::max(0, static_cast<int>(std::floor(trc.x0)) - 8);
-      const int y0 = std::max(0, static_cast<int>(std::floor(trc.y0)) - 8);
-      const int x1 = std::min(W, static_cast<int>(std::ceil(trc.x1)) + 8);
-      const int y1 = std::min(H, static_cast<int>(std::ceil(trc.y1)) + 8);
+      const int padX = 10;
+      const int padY = 10;
+      const int x0 = std::max(0, static_cast<int>(std::floor(trc.x0)) - padX);
+      const int y0 = std::max(0, static_cast<int>(std::floor(trc.y0)) - padY);
+      const int x1 = std::min(W, static_cast<int>(std::ceil(trc.x1)) + padX);
+      const int y1 = std::min(H, static_cast<int>(std::ceil(trc.y1)) + padY);
       if (x1 - x0 < 32 || y1 - y0 < 24) continue;
+      const RectD paddedRect = {static_cast<double>(x0), static_cast<double>(y0),
+                                static_cast<double>(x1), static_cast<double>(y1)};
       cv::Mat crop = pageBgr(cv::Rect(x0, y0, x1 - x0, y1 - y0)).clone();
       try {
-        auto tables = rec.runMat(crop, nullptr, cancel);
+        auto tables = tableRec->runMat(crop, nullptr, cancel);
         bool anyAdded = false;
         for (auto& t : tables) {
           if (t.grid.empty()) continue;
@@ -1686,10 +1791,10 @@ void processRasterPage(const cv::Mat& pageBgr, const ModelDirs& dirs, const DocC
           blk.table.aligns = std::move(t.aligns);
           blk.table.colPx = std::move(t.colPx);
           blk.table.rowPx = std::move(t.rowPx);
-          outItems.push_back({trc.y0, trc.x0, trc, std::move(blk)});
+          outItems.push_back({paddedRect.y0, paddedRect.x0, paddedRect, std::move(blk)});
           anyAdded = true;
         }
-        if (anyAdded) confirmedTableRects.push_back(trc);
+        if (anyAdded) confirmedTableRects.push_back(paddedRect);
       } catch (const Cancelled&) {
         throw;
       } catch (...) {
@@ -1698,9 +1803,22 @@ void processRasterPage(const cv::Mat& pageBgr, const ModelDirs& dirs, const DocC
     }
   }
 
-  // 2) Detect large graphic / chart regions outside confirmed tables
+  // 2) Graphic / chart regions outside confirmed tables:
+  //    Use PP-DocLayout_plus-L chart/image boxes when available (avoids turning colored headers
+  //    or red seals into images); fall back to HSV saturation grouping only without layout model.
   std::vector<RectD> graphicRects;
-  {
+  if (usedLayoutModel) {
+    for (const auto& gr : layoutGraphicRects) {
+      bool inTable = false;
+      for (const auto& trc : confirmedTableRects) {
+        if (rectOverlapRatio(gr, trc) > 0.30 || rectOverlapRatio(trc, gr) > 0.30) {
+          inTable = true;
+          break;
+        }
+      }
+      if (!inTable) graphicRects.push_back(gr);
+    }
+  } else {
     cv::Mat hsv, satMask;
     cv::cvtColor(pageBgr, hsv, cv::COLOR_BGR2HSV);
     cv::inRange(hsv, cv::Scalar(0, 48, 40), cv::Scalar(180, 255, 245), satMask);
@@ -1730,7 +1848,7 @@ void processRasterPage(const cv::Mat& pageBgr, const ModelDirs& dirs, const DocC
                   static_cast<double>(std::min(H, rc.y + rc.height + padY))};
       graphicRects.push_back(gr);
     }
-    clusterGraphicRects(graphicRects, 20.0);
+    clusterGraphicRectsAvoidTables(graphicRects, 20.0, confirmedTableRects);
   }
 
   // 3) Run local OCR on the page to recover body text and chart axis labels
@@ -1751,7 +1869,7 @@ void processRasterPage(const cv::Mat& pageBgr, const ModelDirs& dirs, const DocC
                         static_cast<double>(rc.y + rc.height)};
       bool inTable = false;
       for (const auto& trc : confirmedTableRects) {
-        if (rectOverlapRatio(rb, trc) > 0.5) {
+        if (rectOverlapRatio(rb, trc) > 0.35) {
           inTable = true;
           break;
         }
@@ -1847,15 +1965,39 @@ DocWriteStats convertDocumentToDocx(const std::string& inputPath, const std::str
   RichDocument doc;
   std::unique_ptr<DetModel> detModel;
   std::unique_ptr<RecModel> recModel;
-  auto ensureOcrModels = [&]() {
-    if (!detModel && !dirs.det.empty() && !dirs.rec.empty()) {
-      EngineOptions eopt;
-      eopt.device = (dirs.ocrDevice == OcrDevice::Cpu)
-                        ? PaddleDevice::Cpu
-                        : (dirs.ocrDevice == OcrDevice::Gpu ? PaddleDevice::Gpu : PaddleDevice::Auto);
-      eopt.gpuId = dirs.ocrGpuId;
+  std::unique_ptr<ClsModel> docOriModel;
+  std::unique_ptr<LayoutDetModel> layoutModel;
+  std::unique_ptr<Recognizer> tableRec;
+  bool rasterModelsInit = false;
+  auto ensureRasterModels = [&]() {
+    if (rasterModelsInit) return;
+    rasterModelsInit = true;
+    EngineOptions eopt;
+    eopt.device = (dirs.ocrDevice == OcrDevice::Cpu)
+                      ? PaddleDevice::Cpu
+                      : (dirs.ocrDevice == OcrDevice::Gpu ? PaddleDevice::Gpu : PaddleDevice::Auto);
+    eopt.gpuId = dirs.ocrGpuId;
+    if (!dirs.det.empty() && !dirs.rec.empty()) {
       detModel = std::make_unique<DetModel>(dirs.det, eopt);
       recModel = std::make_unique<RecModel>(dirs.rec, eopt);
+    }
+    if (!dirs.docOri.empty()) {
+      try {
+        docOriModel = std::make_unique<ClsModel>(dirs.docOri, eopt);
+      } catch (...) {
+      }
+    }
+    if (!dirs.layoutDet.empty()) {
+      try {
+        layoutModel = std::make_unique<LayoutDetModel>(dirs.layoutDet, eopt);
+      } catch (...) {
+      }
+    }
+    if (!dirs.det.empty() || dirs.useTencentOcr || dirs.useCloudOcr) {
+      ModelDirs tableDirs = dirs;
+      tableDirs.cleanup = ImageCleanupConfig{};  // pageBgr is already cleaned if active
+      tableDirs.tableAlgorithm = TableAlgorithm::SelfDeveloped;
+      tableRec = std::make_unique<Recognizer>(tableDirs, nullptr, /*multiTable=*/true);
     }
   };
 
@@ -2011,11 +2153,19 @@ DocWriteStats convertDocumentToDocx(const std::string& inputPath, const std::str
             nonTableAxes.push_back(al);
           }
         }
-        clusterGraphicRects(vectorClusters, 44.0);
+        clusterGraphicRectsAvoidTables(vectorClusters, 18.0, tableRects);
         // Absorb nearby small legend swatches (e.g., pie/line legend to the right or top of a chart)
         std::vector<RectD> mainChartRects;
         for (const auto& r : vectorClusters) {
-          if (r.w() >= 65.0 && r.h() >= 45.0) mainChartRects.push_back(r);
+          if (r.w() < 65.0 || r.h() < 45.0) continue;
+          bool hitsTbl = false;
+          for (const auto& trc : tableRects) {
+            if (rectOverlapRatio(trc, r) > 0.20 || rectOverlapRatio(r, trc) > 0.25) {
+              hitsTbl = true;
+              break;
+            }
+          }
+          if (!hitsTbl) mainChartRects.push_back(r);
         }
         for (auto& gr : mainChartRects) {
           for (const auto& vb : vectorBars) {
@@ -2039,6 +2189,7 @@ DocWriteStats convertDocumentToDocx(const std::string& inputPath, const std::str
 
         // Pure embedded images (not overlapping tables or vector charts) keep their EXACT bounds
         std::vector<RectD> pureImageRects;
+        std::vector<bool> chartHasEmbeddedImage(mainChartRects.size(), false);
         for (const auto& ir : imageRects) {
           bool inTbl = false;
           for (const auto& trc : tableRects) {
@@ -2049,9 +2200,10 @@ DocWriteStats convertDocumentToDocx(const std::string& inputPath, const std::str
           }
           if (inTbl) continue;
           bool mergedIntoChart = false;
-          for (auto& gr : mainChartRects) {
-            if (rectsOverlap(ir, gr, 12.0)) {
-              gr = rectUnion(gr, ir);
+          for (size_t ci = 0; ci < mainChartRects.size(); ++ci) {
+            if (rectsOverlap(ir, mainChartRects[ci], 12.0)) {
+              mainChartRects[ci] = rectUnion(mainChartRects[ci], ir);
+              chartHasEmbeddedImage[ci] = true;
               mergedIntoChart = true;
               break;
             }
@@ -2101,6 +2253,7 @@ DocWriteStats convertDocumentToDocx(const std::string& inputPath, const std::str
           pageItems.push_back({ir.y0, ir.x0, ir, std::move(blk)});
         }
 
+        std::vector<RectD> consumedChartRects;
         for (size_t gi = 0; gi < expandedCharts.size(); ++gi) {
           const RectD& gr = expandedCharts[gi];
           cv::Mat cropBgr = cropPageRegion(gr);
@@ -2147,6 +2300,28 @@ DocWriteStats convertDocumentToDocx(const std::string& inputPath, const std::str
               blk.kind = DocBlock::Kind::Chart;
               blk.chart = std::move(ch);
               pageItems.push_back({gr.y0, gr.x0, gr, std::move(blk)});
+              consumedChartRects.push_back(gr);
+              continue;
+            }
+          }
+
+          // Guard against turning decorative page banners, info cards, or table-overlapping
+          // vector backgrounds into static PNG screenshots that swallow editable PDF text.
+          if (!chartHasEmbeddedImage[gi]) {
+            bool overlapsTbl = false;
+            for (const auto& trc : tableRects) {
+              if (rectOverlapRatio(trc, gr) > 0.15 || rectOverlapRatio(gr, trc) > 0.25) {
+                overlapsTbl = true;
+                break;
+              }
+            }
+            size_t totalCp = 0;
+            for (const auto& tl : regionLabels) totalCp += countCodepoints(tl.text);
+            const bool hugePageWrap = (gr.w() > pageW * 0.85 && gr.h() > pageH * 0.50);
+            const bool textBannerOrCard =
+                (regionLabels.size() >= 2 && totalCp >= 12 &&
+                 !(hasHorizAxis && hasVertAxis) && regionBars.size() <= 4);
+            if (overlapsTbl || hugePageWrap || textBannerOrCard) {
               continue;
             }
           }
@@ -2160,10 +2335,11 @@ DocWriteStats convertDocumentToDocx(const std::string& inputPath, const std::str
             blk.image.widthIn = widthIn;
             blk.image.heightIn = heightIn;
             pageItems.push_back({gr.y0, gr.x0, gr, std::move(blk)});
+            consumedChartRects.push_back(gr);
           }
         }
 
-        // 3) Remaining text lines outside exact table boxes, pure images & chart boxes => headings & paragraphs
+        // 3) Remaining text lines outside exact table boxes, pure images & consumed chart boxes => headings & paragraphs
         std::vector<TextLine> bodyLines;
         for (const auto& tl : pdfLines) {
           bool covered = false;
@@ -2182,7 +2358,7 @@ DocWriteStats convertDocumentToDocx(const std::string& inputPath, const std::str
             }
           }
           if (!covered) {
-            for (const auto& gr : expandedCharts) {
+            for (const auto& gr : consumedChartRects) {
               if (rectOverlapRatio(tl.box, gr) > 0.45) {
                 covered = true;
                 break;
@@ -2201,8 +2377,9 @@ DocWriteStats convertDocumentToDocx(const std::string& inputPath, const std::str
           if (cleanupThisPage) {
             pageBgr = applyImageCleanup(pageBgr, dirs.cleanup, /*applyCrop=*/true);
           }
-          ensureOcrModels();
-          processRasterPage(pageBgr, dirs, effOpt, detModel.get(), recModel.get(), cancel, pageItems);
+          ensureRasterModels();
+          processRasterPage(pageBgr, effOpt, detModel.get(), recModel.get(), docOriModel.get(),
+                            layoutModel.get(), tableRec.get(), cancel, pageItems);
           pageW = static_cast<double>(pageBgr.cols);
         }
       }
@@ -2222,9 +2399,10 @@ DocWriteStats convertDocumentToDocx(const std::string& inputPath, const std::str
       bgr = applyImageCleanup(bgr, dirs.cleanup, /*applyCrop=*/true);
     }
     report(30, L"正在分析版面（文字、表格与图表）...");
-    ensureOcrModels();
+    ensureRasterModels();
     std::vector<PageBlockItem> pageItems;
-    processRasterPage(bgr, dirs, effOpt, detModel.get(), recModel.get(), cancel, pageItems);
+    processRasterPage(bgr, effOpt, detModel.get(), recModel.get(), docOriModel.get(),
+                      layoutModel.get(), tableRec.get(), cancel, pageItems);
     sortPageItemsReadingOrder(pageItems, static_cast<double>(bgr.cols));
     for (auto& item : pageItems) doc.blocks.push_back(std::move(item.block));
   }
