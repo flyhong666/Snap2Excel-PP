@@ -374,6 +374,11 @@ struct ModelDirs {
   std::string tableCls;    // PP-LCNet_x1_0_table_cls
   std::string wiredCell;   // RT-DETR-L_wired_table_cell_det
   std::string wirelessCell;  // RT-DETR-L_wireless_table_cell_det
+  // Optional SelfDeveloped full-model pipeline extensions (empty = fallback to legacy).
+  std::string docOri;             // PP-LCNet_x1_0_doc_ori (document orientation)
+  std::string layoutDet;          // PP-DocLayout_plus-L (table region localization / multi-table split)
+  std::string wiredStructure;     // SLANeXt_wired (wired table structure)
+  std::string wirelessStructure;  // SLANeXt_wireless (wireless table structure)
 
   // Optional cloud OCR (PP-OCRv5 / PP-OCRv6). When enabled, det/rec are not loaded
   // and the OCR stage calls the PaddleOCR AI Studio API instead.
@@ -426,9 +431,11 @@ struct ModelDirs {
   // image-enhancement flags that can be updated in place without reloading models).
   bool sameModels(const ModelDirs& o) const {
     return modelsRoot == o.modelsRoot && structure == o.structure && det == o.det &&
-           rec == o.rec && tableCls == o.tableCls && wiredCell == o.wiredCell &&
-           wirelessCell == o.wirelessCell && useCloudOcr == o.useCloudOcr &&
-           cloudToken == o.cloudToken && cloudModel == o.cloudModel &&
+           rec == o.rec && highAccRec == o.highAccRec && tableCls == o.tableCls &&
+           wiredCell == o.wiredCell && wirelessCell == o.wirelessCell &&
+           docOri == o.docOri && layoutDet == o.layoutDet &&
+           wiredStructure == o.wiredStructure && wirelessStructure == o.wirelessStructure &&
+           useCloudOcr == o.useCloudOcr &&
            useTencentOcr == o.useTencentOcr && tencentVersion == o.tencentVersion &&
            tencentSecretId == o.tencentSecretId && tencentSecretKey == o.tencentSecretKey &&
            tencentRegion == o.tencentRegion && ocrDevice == o.ocrDevice &&

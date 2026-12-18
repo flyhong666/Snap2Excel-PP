@@ -950,10 +950,18 @@ struct Recognizer::Impl {
   // reloads it when the table type changes rather than holding both 123 MB models.
   mutable std::unique_ptr<OcrPipeline> ocr;
   mutable std::unique_ptr<ClsModel> cls;
+  mutable std::unique_ptr<ClsModel> docOri;
+  mutable std::unique_ptr<LayoutDetModel> layoutDet;
   mutable std::unique_ptr<StructModel> structure;
+  mutable std::string structureDir_;
   mutable std::unique_ptr<CellDetModel> cell;
   mutable std::string cellDir_;
   mutable std::unique_ptr<mineru::VlmEngine> vlmEngine;
+
+  const std::string& resolvePrimaryStructureDir(const std::string& tableCls) const {
+    if (tableCls == "wireless_table" && !dirs.wirelessStructure.empty()) return dirs.wirelessStructure;
+    return dirs.structure;
+  }
 
   // One image end to end. `isPdfPage` enables PDF-tuned OCR detection resolution,
   // zero-blur axis-aligned cropping, parallel low-confidence refinement, and dense
@@ -1116,7 +1124,10 @@ Recognizer::Recognizer(const ModelDirs& dirs, ProvisionFn provision, bool reuseM
 void Recognizer::releaseModels() const {
   impl_->ocr.reset();
   impl_->cls.reset();
+  impl_->docOri.reset();
+  impl_->layoutDet.reset();
   impl_->structure.reset();
+  impl_->structureDir_.clear();
   impl_->cell.reset();
   impl_->cellDir_.clear();
   if (impl_->vlmEngine) impl_->vlmEngine->release();
@@ -2750,7 +2761,10 @@ std::vector<TableResult> Recognizer::run(const std::string& imagePath,
         if (!prev) {
           impl->ocr.reset();
           impl->cls.reset();
+          impl->docOri.reset();
+          impl->layoutDet.reset();
           impl->structure.reset();
+          impl->structureDir_.clear();
           impl->cell.reset();
           impl->cellDir_.clear();
           if (impl->vlmEngine) impl->vlmEngine->release();
@@ -3497,7 +3511,10 @@ std::vector<TableResult> Recognizer::Impl::runImageMinerUVlm(const cv::Mat& bgrI
   // does not starve llama.cpp when both use CUDA in the same session.
   ocr.reset();
   cls.reset();
+  docOri.reset();
+  layoutDet.reset();
   structure.reset();
+  structureDir_.clear();
   cell.reset();
   cellDir_.clear();
 
@@ -3521,12 +3538,12 @@ std::vector<TableResult> Recognizer::Impl::runImageMinerUVlm(const cv::Mat& bgrI
 }
 
 std::vector<TableResult> Recognizer::Impl::runImage(
-    const cv::Mat& bgrIn, const ProgressFn& progress, const std::atomic<bool>* cancel,
+    const cv::Mat& bgrIn, const ProgressFn& pageProgress, const std::atomic<bool>* cancel,
     bool isPdfPage,
     const std::function<std::vector<cv::Mat>(const std::vector<cv::Rect>&)>& pdfRoiSupersampleFn)
     const {
-  auto report = [&](int pct, const wchar_t* stage) {
-    if (progress) progress(pct, stage);
+  auto pageReport = [&](int pct, const wchar_t* stage) {
+    if (pageProgress) pageProgress(pct, stage);
   };
 
   // Tencent's table API returns the whole table, so it bypasses structure/classification/
@@ -3534,75 +3551,174 @@ std::vector<TableResult> Recognizer::Impl::runImage(
   if (dirs.useTencentOcr) {
     TencentOcr tencent(TencentConfig{dirs.tencentVersion, dirs.tencentSecretId,
                                      dirs.tencentSecretKey, dirs.tencentRegion});
-    return tencent.run(bgrIn, progress, cancel);
+    return tencent.run(bgrIn, pageProgress, cancel);
   }
 
   if (dirs.tableAlgorithm == TableAlgorithm::MinerU) {
-    return runImageMinerU(bgrIn, progress, cancel, isPdfPage);
+    return runImageMinerU(bgrIn, pageProgress, cancel, isPdfPage);
   }
   if (isMinerUVlmAlgorithm(dirs.tableAlgorithm)) {
-    return runImageMinerUVlm(bgrIn, progress, cancel, isPdfPage);
+    return runImageMinerUVlm(bgrIn, pageProgress, cancel, isPdfPage);
   }
 
-  // Automatic whole-page orientation correction (self pipeline only — every other
-  // backend returned above). A cheap text-detection probe decides whether the page is
-  // rotated 90/180/270. Upright pages return 0 and pass through unchanged, so golden
-  // parity holds. The rotation is applied before every stage, so no coordinate remapping
-  // is needed downstream.
+  // Stage 0: Whole-page orientation correction (SelfDeveloped pipeline only).
+  // Prefer PP-LCNet_x1_0_doc_ori (~5 ms) when installed; fall back to the OCR-det probe
+  // when docOri is absent. Upright pages pass through untouched so golden parity holds.
   cv::Mat orientedIn = bgrIn;
   AppliedPreprocess applied =
-      applyConfiguredPreprocessing(orientedIn, dirs.enhance, isPdfPage, progress);
-  cv::Mat bgr = suppressTableInterference(applied.image, nullptr, applied.info.watermarkRemoved);
+      applyConfiguredPreprocessing(orientedIn, dirs.enhance, isPdfPage, pageProgress);
+  cv::Mat pageBgr = suppressTableInterference(applied.image, nullptr, applied.info.watermarkRemoved);
 
-  std::vector<std::vector<cv::Point>> precomputedOrientPolys;
-  bool hasPrecomputedOrientPolys = false;
+  std::vector<std::vector<cv::Point>> pageOrientPolys;
+  bool pageHasOrientPolys = false;
   int orientDegrees = 0;
   if (dirs.enhance.autoOrient && !dirs.useCloudOcr) {
-    if (!ocr)
-      ocr = std::make_unique<OcrPipeline>(dirs.det, dirs.rec, reuseModels, engineOpts.det,
-                                          engineOpts.rec, hwProfile.recWorkers,
-                                          hwProfile.detHighResLimit, applied.refineLowConf);
-    auto detFn = [&](const cv::Mat& img, std::vector<double>* sc) {
-      return ocr->detectOnly(img, sc, cancel, /*keepDetLoaded=*/true);
-    };
-    auto recFn = [&](const std::vector<cv::Mat>& crops) {
-      return ocr->recognizeCrops(crops, cancel);
-    };
-    orientation::Config orientCfg{};
-    orientCfg.probeMaxSide = OcrPipeline::isExtremeTall(bgr.rows, bgr.cols) ? 1600 : 0;
-    report(3, L"正在检测页面方向…");
-    orientation::OrientationDecision dec =
-        orientation::decideOrientation(bgr, detFn, recFn, orientCfg, cancel);
-    if (dec.degrees != 0) {
-      orientDegrees = dec.degrees;
-      TR_LOG_INFO("orient", "rotated degrees=%d reason=%s", dec.degrees, dec.reason);
-      orientedIn = orientation::rotateMat(bgrIn, dec.degrees);
-      std::wstring msg = L"正在校正页面方向(" + std::to_wstring(dec.degrees) + L"°)…";
-      report(6, msg.c_str());
-      applied = applyConfiguredPreprocessing(orientedIn, dirs.enhance, isPdfPage, progress);
-      bgr = suppressTableInterference(applied.image, nullptr, applied.info.watermarkRemoved);
-    } else if (!dec.fullPolys.empty()) {
-      precomputedOrientPolys = std::move(dec.fullPolys);
-      hasPrecomputedOrientPolys = true;
-      if (!reuseModels || (std::max(bgr.rows, bgr.cols) > 1600 && !hwProfile.highMemory)) {
+    if (!dirs.docOri.empty()) {
+      pageReport(3, L"正在检测页面方向…");
+      if (!docOri) {
+        StageTimer lt("load_doc_ori");
+        docOri = std::make_unique<ClsModel>(dirs.docOri, engineOpts.cls);
+      }
+      std::pair<std::string, double> oriPred;
+      {
+        StageTimer rt("run_doc_ori");
+        oriPred = docOri->classifyWithScore(bgrIn);
+      }
+      if (!reuseModels) docOri.reset();
+      const int predAngle = std::atoi(oriPred.first.c_str());
+      const int cwFix =
+          (predAngle == 90 || predAngle == 180 || predAngle == 270) ? ((360 - predAngle) % 360) : 0;
+      if (cwFix != 0 && oriPred.second >= 0.70) {
+        orientDegrees = cwFix;
+        TR_LOG_INFO("orient", "doc_ori pred=%d score=%.3f rotateCW=%d", predAngle, oriPred.second,
+                    cwFix);
+        orientedIn = orientation::rotateMat(bgrIn, cwFix);
+        std::wstring msg = L"正在校正页面方向(" + std::to_wstring(cwFix) + L"°)…";
+        pageReport(6, msg.c_str());
+        applied = applyConfiguredPreprocessing(orientedIn, dirs.enhance, isPdfPage, pageProgress);
+        pageBgr = suppressTableInterference(applied.image, nullptr, applied.info.watermarkRemoved);
+      }
+    } else {
+      if (!ocr)
+        ocr = std::make_unique<OcrPipeline>(dirs.det, dirs.rec, reuseModels, engineOpts.det,
+                                            engineOpts.rec, hwProfile.recWorkers,
+                                            hwProfile.detHighResLimit, applied.refineLowConf);
+      auto detFn = [&](const cv::Mat& img, std::vector<double>* sc) {
+        return ocr->detectOnly(img, sc, cancel, /*keepDetLoaded=*/true);
+      };
+      auto recFn = [&](const std::vector<cv::Mat>& crops) {
+        return ocr->recognizeCrops(crops, cancel);
+      };
+      orientation::Config orientCfg{};
+      orientCfg.probeMaxSide = OcrPipeline::isExtremeTall(pageBgr.rows, pageBgr.cols) ? 1600 : 0;
+      pageReport(3, L"正在检测页面方向…");
+      orientation::OrientationDecision dec =
+          orientation::decideOrientation(pageBgr, detFn, recFn, orientCfg, cancel);
+      if (dec.degrees != 0) {
+        orientDegrees = dec.degrees;
+        TR_LOG_INFO("orient", "rotated degrees=%d reason=%s", dec.degrees, dec.reason);
+        orientedIn = orientation::rotateMat(bgrIn, dec.degrees);
+        std::wstring msg = L"正在校正页面方向(" + std::to_wstring(dec.degrees) + L"°)…";
+        pageReport(6, msg.c_str());
+        applied = applyConfiguredPreprocessing(orientedIn, dirs.enhance, isPdfPage, pageProgress);
+        pageBgr = suppressTableInterference(applied.image, nullptr, applied.info.watermarkRemoved);
+      } else if (!dec.fullPolys.empty()) {
+        pageOrientPolys = std::move(dec.fullPolys);
+        pageHasOrientPolys = true;
+        if (!reuseModels || (std::max(pageBgr.rows, pageBgr.cols) > 1600 && !hwProfile.highMemory)) {
+          ocr->releaseDet();
+        }
+      } else if (!reuseModels) {
         ocr->releaseDet();
       }
-    } else if (!reuseModels) {
-      ocr->releaseDet();
-    }
-    if (const char* dbg = std::getenv("SNAP2EXCEL_ORIENT_DEBUG")) {
-      if (*dbg)
-        std::fprintf(stderr,
-                     "[orient] deg=%d reason=%s n=%d hFrac=%.2f vFrac=%.2f db=%.2f "
-                     "orig=%.2f cand=%.2f\n",
-                     dec.degrees, dec.reason, dec.stats.n, dec.stats.hFrac, dec.stats.vFrac,
-                     dec.stats.meanDb, dec.origScore, dec.candScore);
+      if (const char* dbg = std::getenv("SNAP2EXCEL_ORIENT_DEBUG")) {
+        if (*dbg)
+          std::fprintf(stderr,
+                       "[orient] deg=%d reason=%s n=%d hFrac=%.2f vFrac=%.2f db=%.2f "
+                       "orig=%.2f cand=%.2f\n",
+                       dec.degrees, dec.reason, dec.stats.n, dec.stats.hFrac, dec.stats.vFrac,
+                       dec.stats.meanDb, dec.origScore, dec.candScore);
+      }
     }
   }
-  const bool geomPreserved =
+  const bool pageGeomPreserved =
       (orientDegrees == 0 && !applied.info.cropped && !applied.info.deskewed &&
        !applied.info.perspectiveDewarped && !applied.info.windowChromeStripped &&
-       !applied.info.tableRoiCropped && bgr.rows == bgrIn.rows && bgr.cols == bgrIn.cols);
+       !applied.info.tableRoiCropped && pageBgr.rows == bgrIn.rows && pageBgr.cols == bgrIn.cols);
+
+  // Stage 1: Model-driven layout detection (PP-DocLayout_plus-L).
+  // Splits multi-table pages into independent table crops and trims heavy surrounding
+  // margins/photos/prose (<85% area). Tightly cropped single tables (>=85% area) pass
+  // through untouched to avoid edge clipping and preserve Golden parity.
+  std::vector<cv::Mat> layoutCrops;
+  if (!dirs.layoutDet.empty() && !dirs.useCloudOcr && !isPdfPage) {
+    pageReport(7, L"正在分析页面版面…");
+    if (!layoutDet) {
+      StageTimer lt("load_layout");
+      layoutDet = std::make_unique<LayoutDetModel>(dirs.layoutDet, engineOpts.cell);
+    }
+    std::vector<LayoutRegion> allRegions;
+    std::vector<LayoutRegion> rawTables;
+    {
+      StageTimer rt("run_layout");
+      allRegions = layoutDet->detect(pageBgr, 0.50);
+      rawTables = LayoutDetModel::filterTables(allRegions);
+    }
+    if (!reuseModels) layoutDet.reset();
+    checkCancel(cancel);
+
+    const double pageArea = (double)pageBgr.cols * (double)pageBgr.rows;
+    std::vector<LayoutRegion> validTables;
+    for (const auto& t : rawTables) {
+      const double bw = t.box.x2 - t.box.x1;
+      const double bh = t.box.y2 - t.box.y1;
+      const double frac = pageArea > 0.0 ? (bw * bh) / pageArea : 0.0;
+      if (bw >= 40.0 && bh >= 40.0 && frac >= 0.03) validTables.push_back(t);
+    }
+    auto cropWithPad = [&](const Box& b, int pad) -> cv::Mat {
+      const int x1 = std::max(0, (int)std::floor(b.x1) - pad);
+      const int y1 = std::max(0, (int)std::floor(b.y1) - pad);
+      const int x2 = std::min(pageBgr.cols, (int)std::ceil(b.x2) + pad);
+      const int y2 = std::min(pageBgr.rows, (int)std::ceil(b.y2) + pad);
+      if (x2 - x1 < 16 || y2 - y1 < 16) return {};
+      return pageBgr(cv::Rect(x1, y1, x2 - x1, y2 - y1)).clone();
+    };
+    if (validTables.size() >= 2) {
+      TR_LOG_INFO("layout", "detected %zu tables -> multi-table split", validTables.size());
+      for (const auto& t : validTables) {
+        cv::Mat c = cropWithPad(t.box, 8);
+        if (!c.empty()) layoutCrops.push_back(std::move(c));
+      }
+    } else if (validTables.size() == 1) {
+      const Box& b = validTables[0].box;
+      const double frac = pageArea > 0.0 ? ((b.x2 - b.x1) * (b.y2 - b.y1)) / pageArea : 1.0;
+      bool hasPageDistractor = false;
+      for (const auto& r : allRegions) {
+        if (r.label == "table" || r.label == "figure_title" || r.label == "table_title") continue;
+        const double ra = std::max(0.0, r.box.x2 - r.box.x1) * std::max(0.0, r.box.y2 - r.box.y1);
+        if (pageArea > 0.0 && ra / pageArea < 0.02) continue;
+        const double ix = std::max(0.0, std::min(b.x2, r.box.x2) - std::max(b.x1, r.box.x1));
+        const double iy = std::max(0.0, std::min(b.y2, r.box.y2) - std::max(b.y1, r.box.y1));
+        if (ra > 0.0 && (ix * iy) / ra < 0.25) {
+          hasPageDistractor = true;
+          break;
+        }
+      }
+      if (frac < 0.65 && hasPageDistractor) {
+        TR_LOG_INFO("layout", "detected 1 table area=%.3f with page distractors -> cropping", frac);
+        cv::Mat c = cropWithPad(b, 8);
+        if (!c.empty()) layoutCrops.push_back(std::move(c));
+      }
+    }
+  }
+
+  auto runSingleTable = [&](const cv::Mat& bgr, bool geomPreserved,
+                            std::vector<std::vector<cv::Point>> precomputedOrientPolys,
+                            bool hasPrecomputedOrientPolys,
+                            const ProgressFn& progress) -> TableResult {
+    auto report = [&](int pct, const wchar_t* stage) {
+      if (progress) progress(pct, stage);
+    };
   const bool effRefine = applied.refineLowConf;
   const bool effColorRules = applied.colorRules;
   const GridSensitivity effGridSens =
@@ -3722,15 +3838,21 @@ std::vector<TableResult> Recognizer::Impl::runImage(
     checkBranch();
 
     tblReport(66, L"正在解析表格结构…");
-    if (!structure) {
+    const std::string& structDir = resolvePrimaryStructureDir(tableCls);
+    if (!structure || structureDir_ != structDir) {
       StageTimer lt("load_struct");
-      structure = std::make_unique<StructModel>(dirs.structure, engineOpts.structure);
+      structure.reset();
+      structure = std::make_unique<StructModel>(structDir, engineOpts.structure);
+      structureDir_ = structDir;
     }
     {
       StageTimer rt("run_struct");
       structRes = structure->run(bgr);
     }
-    if (!reuseModels) structure.reset();
+    if (!reuseModels) {
+      structure.reset();
+      structureDir_.clear();
+    }
     checkBranch();
 
     tblReport(80, L"正在检测单元格…");
@@ -3838,6 +3960,89 @@ std::vector<TableResult> Recognizer::Impl::runImage(
     StageTimer pp("postprocess");
     result = assembleTableResult(bgr, structRes, rawCells, ocrBoxes, result.tableCls, cancel,
                                  &matchedOcr);
+  }
+
+  // Model-first escalation: SLANet_plus (~9.5 MB, tight cell bboxes) runs first.
+  // When a wired table still has structural defects (unmatched OCR, order inversions,
+  // blank rows/cols, or under-segmented rows), escalate to SLANeXt_wired before any
+  // CV fallback and keep whichever neural prediction aligns better with OCR evidence.
+  if (result.tableCls == "wired_table" && !dirs.wiredStructure.empty() &&
+      dirs.wiredStructure != dirs.structure && !result.grid.empty() &&
+      !result.grid[0].empty() && !ocrBoxes.empty()) {
+    auto countBlankCols = [](const std::vector<std::vector<std::string>>& g) -> int {
+      if (g.empty() || g[0].empty()) return 0;
+      const int R = (int)g.size(), C = (int)g[0].size();
+      int bc = 0;
+      for (int c = 0; c < C; ++c) {
+        bool any = false;
+        for (int r = 0; r < R; ++r) {
+          if (!g[r][c].empty()) { any = true; break; }
+        }
+        if (!any) ++bc;
+      }
+      return bc;
+    };
+    const int baseRows = (int)result.grid.size();
+    const int baseOcrRows = estimateOcrRows(ocrBoxes);
+    const int baseBlankCols = countBlankCols(result.grid);
+    const table_scorer::TableEvidenceReport evPlus =
+        table_scorer::evaluateTableEvidence(result, ocrBoxes, cv::Mat(), cv::Mat(),
+                                            bgr.cols, bgr.rows);
+    const int totalOcr = (int)ocrBoxes.size();
+    const bool needsEscalation =
+        evPlus.hasPhysicalDefect() || baseBlankCols > 0 ||
+        matchedOcr < totalOcr ||
+        (baseOcrRows >= 4 && baseRows < (int)(baseOcrRows * 0.90));
+    if (needsEscalation) {
+      checkCancel(cancel);
+      report(93, L"正在用高精度结构模型复核…");
+      StructResult nextStruct;
+      {
+        if (!structure || structureDir_ != dirs.wiredStructure) {
+          StageTimer lt("load_slanext");
+          structure.reset();
+          structure = std::make_unique<StructModel>(dirs.wiredStructure, engineOpts.structure);
+          structureDir_ = dirs.wiredStructure;
+        }
+        StageTimer rt("run_slanext");
+        nextStruct = structure->run(bgr);
+      }
+      if (!reuseModels) {
+        structure.reset();
+        structureDir_.clear();
+      }
+      checkCancel(cancel);
+      int nextMatchedOcr = 0;
+      TableResult nextRes = assembleTableResult(bgr, nextStruct, rawCells, ocrBoxes,
+                                                result.tableCls, cancel, &nextMatchedOcr);
+      if (!nextRes.grid.empty() && !nextRes.grid[0].empty()) {
+        const int nextBlankCols = countBlankCols(nextRes.grid);
+        const table_scorer::TableEvidenceReport evNext =
+            table_scorer::evaluateTableEvidence(nextRes, ocrBoxes, cv::Mat(), cv::Mat(),
+                                                bgr.cols, bgr.rows);
+        const double scorePlus =
+            evPlus.energy() + baseBlankCols * 6.0 + std::max(0, totalOcr - matchedOcr) * 4.0;
+        const double scoreNext =
+            evNext.energy() + nextBlankCols * 6.0 + std::max(0, totalOcr - nextMatchedOcr) * 4.0;
+        const bool keepsText = evNext.totalChars >= (int)(evPlus.totalChars * 0.95);
+        const bool betterScore = scoreNext < scorePlus - 0.5;
+        const bool betterRows =
+            std::abs(scoreNext - scorePlus) <= 0.5 &&
+            (int)nextRes.grid.size() > baseRows && baseRows < baseOcrRows &&
+            (int)nextRes.grid.size() <= baseOcrRows + 1;
+        const bool pickNext = keepsText && (betterScore || betterRows);
+        TR_LOG_INFO("slanext_escalate",
+                    "plus(R=%d,C=%d,E=%.1f,bC=%d,m=%d/%d,S=%.1f) vs "
+                    "next(R=%d,C=%d,E=%.1f,bC=%d,m=%d/%d,S=%.1f) -> pick=%s",
+                    evPlus.rows, evPlus.cols, evPlus.energy(), baseBlankCols, matchedOcr, totalOcr,
+                    scorePlus, evNext.rows, evNext.cols, evNext.energy(), nextBlankCols,
+                    nextMatchedOcr, totalOcr, scoreNext, pickNext ? "slanext" : "slanet_plus");
+        if (pickNext) {
+          result = std::move(nextRes);
+          matchedOcr = nextMatchedOcr;
+        }
+      }
+    }
   }
 
   // Dense sheets exceed SLANet's 488-px input budget: at ~8 px per row it merges
@@ -4405,18 +4610,52 @@ std::vector<TableResult> Recognizer::Impl::runImage(
   }
   normalizeTableColumns(result);
 
+    result.preprocessMode = applied.modeLabel;
+    result.preprocessDetail = applied.modeDetail;
+    return result;
+  };
+
+  std::vector<TableResult> out;
+  if (layoutCrops.size() >= 2) {
+    const int nTbl = (int)layoutCrops.size();
+    for (int ti = 0; ti < nTbl; ++ti) {
+      checkCancel(cancel);
+      auto subProg = [&](int pct, const std::wstring& stage) {
+        if (!pageProgress) return;
+        const int base = 10 + (88 * ti) / nTbl;
+        const int span = std::max(1, 88 / nTbl);
+        const int mapped = std::clamp(base + (pct * span) / 100, 10, 99);
+        pageProgress(mapped, L"表 " + std::to_wstring(ti + 1) + L"/" + std::to_wstring(nTbl) +
+                                 L"：" + stage);
+      };
+      TableResult tr = runSingleTable(layoutCrops[(size_t)ti], false, {}, false, subProg);
+      if (!tr.grid.empty()) {
+        tr.sheetName = "Table " + std::to_string((int)out.size() + 1);
+        out.push_back(std::move(tr));
+      }
+    }
+    if (out.empty()) {
+      out.push_back(runSingleTable(pageBgr, pageGeomPreserved, std::move(pageOrientPolys),
+                                   pageHasOrientPolys, pageProgress));
+    }
+  } else if (layoutCrops.size() == 1) {
+    out.push_back(runSingleTable(layoutCrops[0], false, {}, false, pageProgress));
+  } else {
+    out.push_back(runSingleTable(pageBgr, pageGeomPreserved, std::move(pageOrientPolys),
+                                 pageHasOrientPolys, pageProgress));
+  }
+
   if (!reuseModels) {
     ocr.reset();
     cls.reset();
+    docOri.reset();
+    layoutDet.reset();
     structure.reset();
+    structureDir_.clear();
     cell.reset();
     cellDir_.clear();
   }
-  result.preprocessMode = applied.modeLabel;
-  result.preprocessDetail = applied.modeDetail;
-  report(100, L"完成");
-  std::vector<TableResult> out;
-  out.push_back(std::move(result));
+  pageReport(100, L"完成");
   return out;
 }
 
@@ -4901,9 +5140,12 @@ bool Recognizer::Impl::runStructureOnStrip(const cv::Mat& stripBgr,
                                            const std::vector<OcrBox>& fullOcr, int xLeft,
                                            int xRight, const std::atomic<bool>* cancel,
                                            TableResult* out) const {
-  if (!structure) {
+  const std::string& wantStructDir = dirs.structure;
+  if (!structure || structureDir_ != wantStructDir) {
     StageTimer lt("load_struct");
-    structure = std::make_unique<StructModel>(dirs.structure, engineOpts.structure);
+    structure.reset();
+    structure = std::make_unique<StructModel>(wantStructDir, engineOpts.structure);
+    structureDir_ = wantStructDir;
   }
   if (!cell || cellDir_ != dirs.wiredCell) {
     if (provision) {
@@ -4945,9 +5187,12 @@ bool Recognizer::Impl::runStructureOnRowStrip(const cv::Mat& stripBgr,
                                               int yBottom, const std::string& tableCls,
                                               const std::atomic<bool>* cancel,
                                               TableResult* out) const {
-  if (!structure) {
+  const std::string& wantStructDir = resolvePrimaryStructureDir(tableCls);
+  if (!structure || structureDir_ != wantStructDir) {
     StageTimer lt("load_struct");
-    structure = std::make_unique<StructModel>(dirs.structure, engineOpts.structure);
+    structure.reset();
+    structure = std::make_unique<StructModel>(wantStructDir, engineOpts.structure);
+    structureDir_ = wantStructDir;
   }
   const std::string& wantCellDir =
       (tableCls == "wireless_table") ? dirs.wirelessCell : dirs.wiredCell;

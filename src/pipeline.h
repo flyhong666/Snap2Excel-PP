@@ -8,6 +8,7 @@
 #include <cstdint>
 #include <cmath>
 #include <cstring>
+#include <fstream>
 #include <functional>
 #include <memory>
 #include <string>
@@ -172,6 +173,172 @@ class CellDetModel {
  private:
   Engine eng_;
   std::vector<std::string> labels_;
+};
+
+// ---------------------------------------------------------------------------
+// Document layout detection (PP-DocLayout_plus-L, RT-DETR-L 800x800)
+// ---------------------------------------------------------------------------
+struct LayoutRegion {
+  std::string label;
+  double score = 0.0;
+  Box box;
+};
+
+class LayoutDetModel {
+ public:
+  explicit LayoutDetModel(const std::string& dir, EngineOptions opt = EngineOptions{})
+      : eng_(dir, opt) {
+    YamlPtr y = loadYaml(dir + "/inference.yml");
+    if (y->has("label_list")) {
+      for (const auto& e : y->at("label_list").seq) labels_.push_back(e->str());
+    }
+    // PaddleX DETR inference.yml often puts `- label` at indent 0 right below `label_list:`,
+    // which yaml_lite's strict indent > parent rule skips. Read it directly as fallback.
+    if (labels_.empty()) {
+      std::ifstream ifs(dir + "/inference.yml");
+      std::string line;
+      bool inLabels = false;
+      while (std::getline(ifs, line)) {
+        if (!line.empty() && line.back() == '\r') line.pop_back();
+        if (!inLabels) {
+          if (line == "label_list:") inLabels = true;
+          continue;
+        }
+        size_t pos = line.find_first_not_of(" \t");
+        if (pos == std::string::npos) continue;
+        if (line[pos] != '-') break;
+        std::string item = line.substr(pos + 1);
+        size_t s = item.find_first_not_of(" \t\"'");
+        if (s == std::string::npos) continue;
+        size_t e = item.find_last_not_of(" \t\"'");
+        labels_.push_back(item.substr(s, e - s + 1));
+      }
+    }
+    if (y->has("PreProcess") && y->at("PreProcess").has("transform_ops")) {
+      for (const auto& op : y->at("PreProcess").at("transform_ops").seq) {
+        if (op->has("Resize") && op->at("Resize").has("target_size")) {
+          const auto& ts = op->at("Resize").at("target_size").seq;
+          if (!ts.empty()) {
+            const int sz = (int)ts[0]->num();
+            if (sz >= 320 && sz <= 1600) targetSize_ = sz;
+          }
+        }
+      }
+    }
+  }
+
+  std::vector<LayoutRegion> detect(const cv::Mat& bgrIn, double threshold = 0.5) {
+    const int h = bgrIn.rows, w = bgrIn.cols;
+    const int target = targetSize_;
+    cv::Mat resizedBgr;
+    cv::resize(bgrIn, resizedBgr, cv::Size(target, target), 0, 0, cv::INTER_CUBIC);
+
+    static const std::array<float, 256> kScaleLut = [] {
+      std::array<float, 256> a{};
+      for (int i = 0; i < 256; ++i) a[(size_t)i] = (float)i * (1.0f / 255.0f);
+      return a;
+    }();
+    Tensor img;
+    img.shape = {1, 3, target, target};
+    const size_t plane = (size_t)target * (size_t)target;
+    img.data.resize(3 * plane);
+    float* dst0 = img.data.data();
+    float* dst1 = dst0 + plane;
+    float* dst2 = dst1 + plane;
+    for (int y = 0; y < target; ++y) {
+      const uchar* row = resizedBgr.ptr<uchar>(y);
+      const size_t off = (size_t)y * (size_t)target;
+      for (int x = 0; x < target; ++x) {
+        dst0[off + (size_t)x] = kScaleLut[row[3 * x + 2]];
+        dst1[off + (size_t)x] = kScaleLut[row[3 * x + 1]];
+        dst2[off + (size_t)x] = kScaleLut[row[3 * x]];
+      }
+    }
+
+    Tensor imShape;
+    imShape.shape = {1, 2};
+    imShape.data = {(float)target, (float)target};
+    Tensor scaleFactor;
+    scaleFactor.shape = {1, 2};
+    scaleFactor.data = {(float)target / (float)h, (float)target / (float)w};
+
+    auto outs = eng_.run({{"im_shape", imShape}, {"image", img}, {"scale_factor", scaleFactor}});
+    const Tensor& boxes = outs[0];
+    std::vector<LayoutRegion> result;
+    const int n = boxes.shape.empty() ? 0 : (int)boxes.shape[0];
+    for (int i = 0; i < n; ++i) {
+      const int cls = (int)std::lround(boxes.data[(size_t)i * 6 + 0]);
+      const double score = (double)boxes.data[(size_t)i * 6 + 1];
+      if (!(score >= threshold) || cls < 0) continue;
+      double x1 = std::max(0.0, (double)boxes.data[(size_t)i * 6 + 2]);
+      double y1 = std::max(0.0, (double)boxes.data[(size_t)i * 6 + 3]);
+      double x2 = std::min((double)w, (double)boxes.data[(size_t)i * 6 + 4]);
+      double y2 = std::min((double)h, (double)boxes.data[(size_t)i * 6 + 5]);
+      if (x2 <= x1 || y2 <= y1) continue;
+      std::string lbl = (cls < (int)labels_.size()) ? labels_[(size_t)cls] : std::to_string(cls);
+      result.push_back({std::move(lbl), score, {x1, y1, x2, y2}});
+    }
+    return result;
+  }
+
+  // Returns deduplicated table regions sorted in reading order (top-to-bottom, left-to-right).
+  // Deduplicates table regions from detect() output and sorts them in reading order.
+  static std::vector<LayoutRegion> filterTables(const std::vector<LayoutRegion>& all) {
+    std::vector<LayoutRegion> tables;
+    for (const auto& r : all) {
+      if (r.label == "table") tables.push_back(r);
+    }
+    std::sort(tables.begin(), tables.end(),
+              [](const LayoutRegion& a, const LayoutRegion& b) { return a.score > b.score; });
+
+    auto boxArea = [](const Box& b) {
+      return std::max(0.0, b.x2 - b.x1) * std::max(0.0, b.y2 - b.y1);
+    };
+    auto interArea = [](const Box& a, const Box& b) {
+      const double ix1 = std::max(a.x1, b.x1);
+      const double iy1 = std::max(a.y1, b.y1);
+      const double ix2 = std::min(a.x2, b.x2);
+      const double iy2 = std::min(a.y2, b.y2);
+      return std::max(0.0, ix2 - ix1) * std::max(0.0, iy2 - iy1);
+    };
+
+    std::vector<LayoutRegion> kept;
+    for (const auto& cand : tables) {
+      const double ca = boxArea(cand.box);
+      if (ca <= 0.0) continue;
+      bool dup = false;
+      for (const auto& k : kept) {
+        const double ka = boxArea(k.box);
+        const double inter = interArea(cand.box, k.box);
+        const double uni = ca + ka - inter;
+        const double iou = uni > 0.0 ? inter / uni : 0.0;
+        const double contain = inter / std::min(ca, ka);
+        if (iou > 0.45 || contain > 0.85) {
+          dup = true;
+          break;
+        }
+      }
+      if (!dup) kept.push_back(cand);
+    }
+
+    // Sort in reading order: rows grouped by vertical overlap, then left-to-right.
+    std::sort(kept.begin(), kept.end(), [](const LayoutRegion& a, const LayoutRegion& b) {
+      const double yOverlap = std::min(a.box.y2, b.box.y2) - std::max(a.box.y1, b.box.y1);
+      const double minH = std::min(a.box.y2 - a.box.y1, b.box.y2 - b.box.y1);
+      if (minH > 0.0 && yOverlap > 0.4 * minH) return a.box.x1 < b.box.x1;
+      return a.box.y1 < b.box.y1;
+    });
+    return kept;
+  }
+
+  std::vector<LayoutRegion> detectTables(const cv::Mat& bgrIn, double threshold = 0.5) {
+    return filterTables(detect(bgrIn, threshold));
+  }
+
+ private:
+  Engine eng_;
+  std::vector<std::string> labels_;
+  int targetSize_ = 800;
 };
 
 // ---------------------------------------------------------------------------

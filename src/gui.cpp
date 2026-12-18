@@ -6955,6 +6955,20 @@ void startConvertToDocxDialog() {
         base8 + "/" +
         (g_config.auxCellWireless.empty() ? std::string("RT-DETR-L_wireless_table_cell_det")
                                           : g_config.auxCellWireless);
+    auto hasReadySub = [&](const char* sub) {
+      const std::string p = base8 + "/" + sub;
+      auto hasF = [&](const char* f) {
+        const DWORD attr = GetFileAttributesW(tr::widenUtf8(p + "/" + f).c_str());
+        return attr != INVALID_FILE_ATTRIBUTES && (attr & FILE_ATTRIBUTE_DIRECTORY) == 0;
+      };
+      return hasF("inference.yml") &&
+             (hasF("model.onnx") || hasF("inference.onnx") || hasF("inference.json") ||
+              hasF("inference.pdmodel"));
+    };
+    if (hasReadySub("PP-LCNet_x1_0_doc_ori")) dirs.docOri = base8 + "/PP-LCNet_x1_0_doc_ori";
+    if (hasReadySub("PP-DocLayout_plus-L")) dirs.layoutDet = base8 + "/PP-DocLayout_plus-L";
+    if (hasReadySub("SLANeXt_wired")) dirs.wiredStructure = base8 + "/SLANeXt_wired";
+    // Wireless tables intentionally stay on SLANet_plus (tighter cell bboxes than SLANeXt_wireless).
   }
   dirs.enhance = g->enhance;
   dirs.pdf = g->pdfOpts;
@@ -7074,6 +7088,20 @@ void startRecognition() {
     dirs.tableCls = join(g_config.auxTableCls);
     dirs.wiredCell = join(g_config.auxCellWired);
     dirs.wirelessCell = join(g_config.auxCellWireless);
+    auto hasReadyModel = [&](const std::string& sub) {
+      const std::string p = join(sub);
+      auto hasF = [&](const char* f) {
+        const DWORD attr = GetFileAttributesW(tr::widenUtf8(p + "/" + f).c_str());
+        return attr != INVALID_FILE_ATTRIBUTES && (attr & FILE_ATTRIBUTE_DIRECTORY) == 0;
+      };
+      return hasF("inference.yml") &&
+             (hasF("model.onnx") || hasF("inference.onnx") || hasF("inference.json") ||
+              hasF("inference.pdmodel"));
+    };
+    if (hasReadyModel("PP-LCNet_x1_0_doc_ori")) dirs.docOri = join("PP-LCNet_x1_0_doc_ori");
+    if (hasReadyModel("PP-DocLayout_plus-L")) dirs.layoutDet = join("PP-DocLayout_plus-L");
+    if (hasReadyModel("SLANeXt_wired")) dirs.wiredStructure = join("SLANeXt_wired");
+    // Wireless tables intentionally stay on SLANet_plus (tighter cell bboxes than SLANeXt_wireless).
   }
 
   if (tencent) {

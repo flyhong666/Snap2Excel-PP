@@ -66,6 +66,10 @@ struct Args {
   bool verbose = false;         // mirror logs to stderr
   bool docMode = false;         // complex PDF/image -> rich Word (.docx)
   bool editableCharts = true;   // attempt chart data -> native editable Word chart in --doc mode
+  bool useDocOri = true;        // use PP-LCNet_x1_0_doc_ori when present
+  bool useLayout = true;        // use PP-DocLayout_plus-L when present
+  bool useSlaNext = true;       // use SLANeXt_wired for wired tables when present
+  bool useWirelessSlaNext = false; // opt-in: SLANeXt_wireless regresses wireless bboxes vs SLANet_plus
 };
 
 Args parseArgs(int argc, char** argv) {
@@ -104,7 +108,10 @@ Args parseArgs(int argc, char** argv) {
     else if (s == "--preprocess-mode" && i + 1 < argc) a.preprocessMode = argv[++i];
     else if (s == "--auto-orient") a.enhance.autoOrient = true;
     else if (s == "--no-auto-orient") a.enhance.autoOrient = false;
-    else if (s == "--grid-sensitivity" && i + 1 < argc) a.gridSensitivity = argv[++i];
+    else if (s == "--no-doc-ori") a.useDocOri = false;
+    else if (s == "--no-layout") a.useLayout = false;
+    else if (s == "--no-slanext") a.useSlaNext = false;
+    else if (s == "--wireless-slanext") a.useWirelessSlaNext = true;
     else if (s == "--algorithm" && i + 1 < argc) a.algorithm = argv[++i];
     else if (s == "--rec-tier" && i + 1 < argc) a.recTier = argv[++i];
     else if (s == "--high-acc-rec" && i + 1 < argc) a.highAccRec = tr::fromActiveCodePage(argv[++i]);
@@ -426,8 +433,34 @@ int main(int argc, char** argv) {
         {"PP-OCRv6_small_rec", "PP-OCRv6_medium_rec", "PP-OCRv5_server_rec",
          "PP-OCRv5_mobile_rec", "PP-OCRv6_tiny_rec"});
     dirs.tableCls = joinPath(args.models, "PP-LCNet_x1_0_table_cls");
+    auto hasModelReady = [&](const std::string& dir) {
+      if (!hasModelYml(dir)) return false;
+      auto hasFile = [&](const char* f) {
+        const DWORD attr = GetFileAttributesW(tr::widenUtf8(joinPath(dir, f)).c_str());
+        return attr != INVALID_FILE_ATTRIBUTES && (attr & FILE_ATTRIBUTE_DIRECTORY) == 0;
+      };
+      return hasFile("model.onnx") || hasFile("inference.onnx") || hasFile("inference.json") ||
+             hasFile("inference.pdmodel");
+    };
+    dirs.tableCls = joinPath(args.models, "PP-LCNet_x1_0_table_cls");
     dirs.wiredCell = joinPath(args.models, "RT-DETR-L_wired_table_cell_det");
     dirs.wirelessCell = joinPath(args.models, "RT-DETR-L_wireless_table_cell_det");
+    if (args.useDocOri) {
+      const std::string p = joinPath(args.models, "PP-LCNet_x1_0_doc_ori");
+      if (hasModelReady(p)) dirs.docOri = p;
+    }
+    if (args.useLayout) {
+      const std::string p = joinPath(args.models, "PP-DocLayout_plus-L");
+      if (hasModelReady(p)) dirs.layoutDet = p;
+    }
+    if (args.useSlaNext) {
+      const std::string pw = joinPath(args.models, "SLANeXt_wired");
+      if (hasModelReady(pw)) dirs.wiredStructure = pw;
+    }
+    if (args.useWirelessSlaNext) {
+      const std::string pwl = joinPath(args.models, "SLANeXt_wireless");
+      if (hasModelReady(pwl)) dirs.wirelessStructure = pwl;
+    }
     if (!args.highAccRec.empty()) {
       dirs.highAccRec = args.highAccRec;
     } else if (args.recTier == "accurate") {
