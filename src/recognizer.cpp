@@ -916,6 +916,68 @@ void normalizeTableColumns(TableResult& res) {
     changed = true;
   }
 
+  // Pass C: Trim 100%-empty self-contained leading/trailing boundary rows
+  // (e.g. SLANet_plus phantom colspan=C empty banner rows from top/bottom padding).
+  {
+    const int curR = (int)res.grid.size();
+    const int curC = curR > 0 ? (int)res.grid[0].size() : 0;
+    const bool curHasSpans = ((int)res.spans.size() == curR);
+    auto isBoundaryRowEmptyAndSelfContained = [&](int r) -> bool {
+      if (r < 0 || r >= curR || curC <= 0) return false;
+      for (int c = 0; c < curC; ++c) {
+        if (!trimWs(res.grid[(size_t)r][(size_t)c]).empty()) return false;
+        if (curHasSpans && c < (int)res.spans[(size_t)r].size()) {
+          const CellSpan& sp = res.spans[(size_t)r][(size_t)c];
+          if (sp.rowspan > 1) return false;
+          if (sp.anchorRow >= 0 && sp.anchorRow != r) return false;
+        }
+      }
+      return true;
+    };
+    int topTrim = 0;
+    while (curR - topTrim > 1 && isBoundaryRowEmptyAndSelfContained(topTrim)) ++topTrim;
+    // Preserve intentional decorative/header empty top rows above a full-width
+    // single-cell title banner (e.g. colored top bar above an A2:F2 merged title).
+    if (topTrim > 0 && topTrim < curR) {
+      int nextNonEmpty = 0;
+      for (int c = 0; c < curC; ++c) {
+        if (!trimWs(res.grid[(size_t)topTrim][(size_t)c]).empty()) ++nextNonEmpty;
+      }
+      const bool nextIsFullBanner =
+          (curC >= 2 && curHasSpans && !res.spans[(size_t)topTrim].empty() &&
+           res.spans[(size_t)topTrim][0].colspan >= curC);
+      if (nextIsFullBanner || (curC >= 2 && nextNonEmpty <= 1)) {
+        topTrim = 0;
+      }
+    }
+    int botTrim = 0;
+    while (curR - topTrim - botTrim > 1 &&
+           isBoundaryRowEmptyAndSelfContained(curR - 1 - botTrim)) {
+      ++botTrim;
+    }
+    if (topTrim > 0 || botTrim > 0) {
+      const int keepR = curR - topTrim - botTrim;
+      res.grid.erase(res.grid.begin() + (topTrim + keepR), res.grid.end());
+      res.grid.erase(res.grid.begin(), res.grid.begin() + topTrim);
+      if (curHasSpans) {
+        res.spans.erase(res.spans.begin() + (topTrim + keepR), res.spans.end());
+        res.spans.erase(res.spans.begin(), res.spans.begin() + topTrim);
+        if (topTrim > 0) {
+          for (auto& srow : res.spans) {
+            for (auto& sp : srow) {
+              if (sp.anchorRow >= 0) sp.anchorRow = std::max(0, sp.anchorRow - topTrim);
+            }
+          }
+        }
+      }
+      if ((int)res.rowPx.size() == curR) {
+        res.rowPx.erase(res.rowPx.begin() + (topTrim + keepR), res.rowPx.end());
+        res.rowPx.erase(res.rowPx.begin(), res.rowPx.begin() + topTrim);
+      }
+      changed = true;
+    }
+  }
+
   if (changed) {
     const int newR = (int)res.grid.size();
     const int newC = newR > 0 ? (int)res.grid[0].size() : 0;
@@ -3727,18 +3789,23 @@ std::vector<TableResult> Recognizer::Impl::runImage(
     } else if (validTables.size() == 1) {
       const Box& b = validTables[0].box;
       const double frac = pageArea > 0.0 ? ((b.x2 - b.x1) * (b.y2 - b.y1)) / pageArea : 1.0;
-      bool hasPageDistractor = false;
+      double distractorFrac = 0.0;
+      int outsideTextCount = 0;
       for (const auto& r : allRegions) {
         if (r.label == "table" || r.label == "figure_title" || r.label == "table_title") continue;
         const double ra = std::max(0.0, r.box.x2 - r.box.x1) * std::max(0.0, r.box.y2 - r.box.y1);
-        if (pageArea > 0.0 && ra / pageArea < 0.02) continue;
+        if (ra <= 0.0 || pageArea <= 0.0) continue;
         const double ix = std::max(0.0, std::min(b.x2, r.box.x2) - std::max(b.x1, r.box.x1));
         const double iy = std::max(0.0, std::min(b.y2, r.box.y2) - std::max(b.y1, r.box.y1));
-        if (ra > 0.0 && (ix * iy) / ra < 0.25) {
-          hasPageDistractor = true;
-          break;
+        if ((ix * iy) / ra < 0.25) {
+          distractorFrac += ra / pageArea;
+          if (r.label == "text" || r.label == "paragraph_title" || r.label == "doc_title") {
+            ++outsideTextCount;
+          }
         }
       }
+      const bool hasPageDistractor =
+          (distractorFrac >= 0.02) || (outsideTextCount >= 2 && distractorFrac >= 0.01);
       if (frac < 0.65 && hasPageDistractor) {
         TR_LOG_INFO("layout", "detected 1 table area=%.3f with page distractors -> cropping", frac);
         cv::Mat c = cropWithPad(b, 8);
@@ -4413,9 +4480,16 @@ std::vector<TableResult> Recognizer::Impl::runImage(
         isStrongWired();
     if (!improved && (severeDrop || droppedFullRow || colsCrushed) && !wiredMultilineProtected) {
       const bool useCrushedGutter = colsCrushed && !severeDrop && !droppedFullRow;
+      int outerNonEmptyCols = 0;
+      for (int c = 0; c < outerCols; ++c) {
+        for (int r = 0; r < outerRows; ++r) {
+          if (!result.grid[(size_t)r][(size_t)c].empty()) { ++outerNonEmptyCols; break; }
+        }
+      }
+      const int effOuterCols = useCrushedGutter ? std::max(1, outerNonEmptyCols) : outerCols;
       TableResult wirelessRebuilt;
       if (reconstructWirelessTableFromOcr(bgr, ocrBoxes, outerRows, matchedOcr, outerChars,
-                                          &wirelessRebuilt, outerCols, outerNonEmptyCells,
+                                          &wirelessRebuilt, effOuterCols, outerNonEmptyCells,
                                           droppedFullRow, useCrushedGutter, lazyRecBatch)) {
 
         // Guard against the wireless rebuild splitting a multi-line cell into one row per
