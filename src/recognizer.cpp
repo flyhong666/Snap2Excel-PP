@@ -9,6 +9,7 @@
 #include <future>
 #include <cstdlib>
 #include <memory>
+#include <set>
 #include <stdexcept>
 #include <string>
 
@@ -957,6 +958,38 @@ struct Recognizer::Impl {
   mutable std::unique_ptr<CellDetModel> cell;
   mutable std::string cellDir_;
   mutable std::unique_ptr<mineru::VlmEngine> vlmEngine;
+  mutable std::set<std::string> failedOptionalProvisions;
+
+  static bool isOptionalModelReadyOnDisk(const std::string& dir) {
+    if (dir.empty()) return false;
+    auto hasFile = [&](const char* name) {
+      const DWORD attr = GetFileAttributesW(widenUtf8(dir + "/" + name).c_str());
+      return attr != INVALID_FILE_ATTRIBUTES && (attr & FILE_ATTRIBUTE_DIRECTORY) == 0;
+    };
+    return hasFile("inference.yml") &&
+           (hasFile("model.onnx") || hasFile("inference.onnx") || hasFile("inference.json") ||
+            hasFile("inference.pdmodel"));
+  }
+
+  bool ensureOptionalModel(const std::string& dir, const char* tag,
+                           const std::atomic<bool>* cancel) const {
+    if (dir.empty()) return false;
+    if (isOptionalModelReadyOnDisk(dir)) return true;
+    if (!provision || failedOptionalProvisions.count(dir)) return false;
+    std::string err;
+    if (!provision(dir, err)) {
+      if (cancel && cancel->load()) throw Cancelled();
+      failedOptionalProvisions.insert(dir);
+      TR_LOG_WARN(tag, "optional model provision skipped (%s): %s", dir.c_str(), err.c_str());
+      return false;
+    }
+    if (cancel && cancel->load()) throw Cancelled();
+    if (!isOptionalModelReadyOnDisk(dir)) {
+      failedOptionalProvisions.insert(dir);
+      return false;
+    }
+    return true;
+  }
 
   const std::string& resolvePrimaryStructureDir(const std::string&) const {
     return dirs.structure;
@@ -1144,6 +1177,7 @@ const ModelDirs& Recognizer::dirs() const { return impl_->dirs; }
 
 void Recognizer::setProvision(ProvisionFn provision) {
   impl_->provision = std::move(provision);
+  impl_->failedOptionalProvisions.clear();
 }
 
 void Recognizer::setEnhance(const EnhanceOptions& enhance) {
@@ -3572,7 +3606,7 @@ std::vector<TableResult> Recognizer::Impl::runImage(
   bool pageHasOrientPolys = false;
   int orientDegrees = 0;
   if (dirs.enhance.autoOrient && !dirs.useCloudOcr) {
-    if (!dirs.docOri.empty()) {
+    if (ensureOptionalModel(dirs.docOri, "orient", cancel)) {
       pageReport(3, L"正在检测页面方向…");
       if (!docOri) {
         StageTimer lt("load_doc_ori");
@@ -3650,7 +3684,8 @@ std::vector<TableResult> Recognizer::Impl::runImage(
   // margins/photos/prose (<85% area). Tightly cropped single tables (>=85% area) pass
   // through untouched to avoid edge clipping and preserve Golden parity.
   std::vector<cv::Mat> layoutCrops;
-  if (!dirs.layoutDet.empty() && !dirs.useCloudOcr && !isPdfPage) {
+  if (!dirs.useCloudOcr && !isPdfPage &&
+      ensureOptionalModel(dirs.layoutDet, "layout", cancel)) {
     pageReport(7, L"正在分析页面版面…");
     if (!layoutDet) {
       StageTimer lt("load_layout");
@@ -4001,6 +4036,7 @@ std::vector<TableResult> Recognizer::Impl::runImage(
         : (evPlus.energy() >= 24.0);
     if (needsEscalation) {
       const std::string& escDir = isWiredEsc ? dirs.wiredStructure : dirs.wirelessStructure;
+      if (ensureOptionalModel(escDir, "slanext", cancel)) {
       checkCancel(cancel);
       report(93, L"正在用高精度结构模型复核…");
       StructResult nextStruct;
@@ -4058,6 +4094,7 @@ std::vector<TableResult> Recognizer::Impl::runImage(
           result = std::move(nextRes);
           matchedOcr = nextMatchedOcr;
         }
+      }
       }
     }
   }

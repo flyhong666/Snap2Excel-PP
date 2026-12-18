@@ -447,17 +447,17 @@ int main(int argc, char** argv) {
     dirs.wirelessCell = joinPath(args.models, "RT-DETR-L_wireless_table_cell_det");
     if (args.useDocOri) {
       const std::string p = joinPath(args.models, "PP-LCNet_x1_0_doc_ori");
-      if (hasModelReady(p)) dirs.docOri = p;
+      if (args.autoDownload || hasModelReady(p)) dirs.docOri = p;
     }
     if (args.useLayout) {
       const std::string p = joinPath(args.models, "PP-DocLayout_plus-L");
-      if (hasModelReady(p)) dirs.layoutDet = p;
+      if (args.autoDownload || hasModelReady(p)) dirs.layoutDet = p;
     }
     if (args.useSlaNext) {
       const std::string pw = joinPath(args.models, "SLANeXt_wired");
       const std::string pwl = joinPath(args.models, "SLANeXt_wireless");
-      if (hasModelReady(pw)) dirs.wiredStructure = pw;
-      if (hasModelReady(pwl)) dirs.wirelessStructure = pwl;
+      if (args.autoDownload || hasModelReady(pw)) dirs.wiredStructure = pw;
+      if (args.autoDownload || hasModelReady(pwl)) dirs.wirelessStructure = pwl;
     }
     if (!args.highAccRec.empty()) {
       dirs.highAccRec = args.highAccRec;

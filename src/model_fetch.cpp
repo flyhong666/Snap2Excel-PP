@@ -724,6 +724,8 @@ bool parseAppConfigJson(const std::string& text, AppConfig& out) {
     c.auxCellWireless = aux.value("cell_wireless", std::string());
     if (c.auxTableCls.empty() || c.auxCellWired.empty() || c.auxCellWireless.empty())
       return false;
+    c.auxDocOri = aux.value("doc_ori", std::string("PP-LCNet_x1_0_doc_ori"));
+    c.auxLayoutDet = aux.value("layout_det", std::string("PP-DocLayout_plus-L"));
     out = std::move(c);
     return true;
   } catch (...) {

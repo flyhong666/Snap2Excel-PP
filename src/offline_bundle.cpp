@@ -731,6 +731,14 @@ std::vector<OfflineModelItem> listOfflineModelItems(const AppConfig& cfg,
     addOnnx(cfg.auxCellWireless, L"无线单元格检测 · " + widenUtf8(cfg.auxCellWireless),
             OfflineModelGroup::Aux, true);
   }
+  if (!cfg.auxDocOri.empty()) {
+    addOnnx(cfg.auxDocOri, L"页面方向分类 · " + widenUtf8(cfg.auxDocOri),
+            OfflineModelGroup::Aux, true);
+  }
+  if (!cfg.auxLayoutDet.empty()) {
+    addOnnx(cfg.auxLayoutDet, L"版面区域检测 · " + widenUtf8(cfg.auxLayoutDet),
+            OfflineModelGroup::Aux, true);
+  }
 
   // Include any additional ONNX models declared in models.json not listed in config.json.
   for (const auto& m : cat.models) {
@@ -766,6 +774,13 @@ OfflinePlan planOfflineBundle(const AppConfig& cfg, const ModelCatalog& cat,
                               const OfflineSelectionContext& sel) {
   OfflinePlan plan;
 
+  auto addSelfEnhancementModels = [&]() {
+    pushUnique(plan.onnxModelIds, cfg.auxDocOri);
+    pushUnique(plan.onnxModelIds, cfg.auxLayoutDet);
+    if (findModelSpec(cat, "SLANeXt_wired")) pushUnique(plan.onnxModelIds, "SLANeXt_wired");
+    if (findModelSpec(cat, "SLANeXt_wireless")) pushUnique(plan.onnxModelIds, "SLANeXt_wireless");
+  };
+
   auto addRecommendedOcr = [&]() {
     pushUnique(plan.onnxModelIds, defaultChoiceDir(cfg.structure));
     pushUnique(plan.onnxModelIds, defaultChoiceDir(cfg.det));
@@ -773,6 +788,7 @@ OfflinePlan planOfflineBundle(const AppConfig& cfg, const ModelCatalog& cat,
     pushUnique(plan.onnxModelIds, cfg.auxTableCls);
     pushUnique(plan.onnxModelIds, cfg.auxCellWired);
     pushUnique(plan.onnxModelIds, cfg.auxCellWireless);
+    addSelfEnhancementModels();
   };
 
   if (preset == OfflineModelPreset::RecommendedOcr) {
@@ -796,6 +812,7 @@ OfflinePlan planOfflineBundle(const AppConfig& cfg, const ModelCatalog& cat,
       pushUnique(plan.onnxModelIds, cfg.auxTableCls);
       pushUnique(plan.onnxModelIds, cfg.auxCellWired);
       pushUnique(plan.onnxModelIds, cfg.auxCellWireless);
+      if (sel.tableAlgorithm == 0) addSelfEnhancementModels();
       plan.includeVlm = false;
     }
   }

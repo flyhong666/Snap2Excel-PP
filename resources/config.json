@@ -1,5 +1,5 @@
 {
-  "version": 3,
+  "version": 4,
   "github": {
     "owner": "x500x",
     "repo": "Snap2Excel-PP",
@@ -42,6 +42,8 @@
   "aux": {
     "table_cls": "PP-LCNet_x1_0_table_cls",
     "cell_wired": "RT-DETR-L_wired_table_cell_det",
-    "cell_wireless": "RT-DETR-L_wireless_table_cell_det"
+    "cell_wireless": "RT-DETR-L_wireless_table_cell_det",
+    "doc_ori": "PP-LCNet_x1_0_doc_ori",
+    "layout_det": "PP-DocLayout_plus-L"
   }
 }

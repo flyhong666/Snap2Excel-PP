@@ -1,5 +1,5 @@
 {
-  "version": 4,
+  "version": 5,
   "url_template": "https://paddle-model-ecology.bj.bcebos.com/paddlex/official_inference_model/paddle3.0.0/{name}_infer.tar",
   "models": [
     {
@@ -345,6 +345,48 @@
           "url": "https://www.modelscope.cn/api/v1/models/x5005x/Snap2Excel-PP-ONNX/repo?Revision=master&FilePath=RT-DETR-L_wireless_table_cell_det/inference.yml",
           "size": 1633,
           "sha256": "f2d0f00ea42aacc162f72a35cf54330e392a7d669e9a1b43896d3bd77a512621"
+        }
+      ]
+    },
+    {
+      "id": "PP-LCNet_x1_0_doc_ori",
+      "dir": "PP-LCNet_x1_0_doc_ori",
+      "type": "aux",
+      "display": "PP-LCNet_x1_0_doc_ori",
+      "default": true,
+      "files": [
+        {
+          "name": "model.onnx",
+          "url": "https://www.modelscope.cn/api/v1/models/PaddlePaddle/PP-LCNet_x1_0_doc_ori_onnx/repo?Revision=master&FilePath=inference.onnx",
+          "size": 6788069,
+          "sha256": "af9a0a4f317ff0709ce752067807f819cb15d883f8ecad89f28df1c6ee2d9c92"
+        },
+        {
+          "name": "inference.yml",
+          "url": "https://www.modelscope.cn/api/v1/models/PaddlePaddle/PP-LCNet_x1_0_doc_ori_onnx/repo?Revision=master&FilePath=inference.yml",
+          "size": 766,
+          "sha256": "9e195eb729a8173588cd0e8a852c8b373aa606e79e77b4ac7d8346f5426caf26"
+        }
+      ]
+    },
+    {
+      "id": "PP-DocLayout_plus-L",
+      "dir": "PP-DocLayout_plus-L",
+      "type": "aux",
+      "display": "PP-DocLayout_plus-L",
+      "default": true,
+      "files": [
+        {
+          "name": "model.onnx",
+          "url": "https://www.modelscope.cn/api/v1/models/PaddlePaddle/PP-DocLayout_plus-L_onnx/repo?Revision=master&FilePath=inference.onnx",
+          "size": 129736329,
+          "sha256": "77afb2caa74dd13240d087d2eced91d7fcd2caebd16006a0a66162fc8707ff0e"
+        },
+        {
+          "name": "inference.yml",
+          "url": "https://www.modelscope.cn/api/v1/models/PaddlePaddle/PP-DocLayout_plus-L_onnx/repo?Revision=master&FilePath=inference.yml",
+          "size": 1838,
+          "sha256": "d60f782a16f96afb27e8280399899a94c3e9ffc694ffb2f913ea00af1c522f1e"
         }
       ]
     }

@@ -7088,20 +7088,16 @@ void startRecognition() {
     dirs.tableCls = join(g_config.auxTableCls);
     dirs.wiredCell = join(g_config.auxCellWired);
     dirs.wirelessCell = join(g_config.auxCellWireless);
-    auto hasReadyModel = [&](const std::string& sub) {
-      const std::string p = join(sub);
-      auto hasF = [&](const char* f) {
-        const DWORD attr = GetFileAttributesW(tr::widenUtf8(p + "/" + f).c_str());
-        return attr != INVALID_FILE_ATTRIBUTES && (attr & FILE_ATTRIBUTE_DIRECTORY) == 0;
-      };
-      return hasF("inference.yml") &&
-             (hasF("model.onnx") || hasF("inference.onnx") || hasF("inference.json") ||
-              hasF("inference.pdmodel"));
-    };
-    if (hasReadyModel("PP-LCNet_x1_0_doc_ori")) dirs.docOri = join("PP-LCNet_x1_0_doc_ori");
-    if (hasReadyModel("PP-DocLayout_plus-L")) dirs.layoutDet = join("PP-DocLayout_plus-L");
-    if (hasReadyModel("SLANeXt_wired")) dirs.wiredStructure = join("SLANeXt_wired");
-    if (hasReadyModel("SLANeXt_wireless")) dirs.wirelessStructure = join("SLANeXt_wireless");
+    if (dirs.tableAlgorithm == tr::TableAlgorithm::SelfDeveloped) {
+      const std::string docOriId =
+          g_config.auxDocOri.empty() ? std::string("PP-LCNet_x1_0_doc_ori") : g_config.auxDocOri;
+      const std::string layoutId =
+          g_config.auxLayoutDet.empty() ? std::string("PP-DocLayout_plus-L") : g_config.auxLayoutDet;
+      dirs.docOri = join(docOriId);
+      dirs.layoutDet = join(layoutId);
+      dirs.wiredStructure = join("SLANeXt_wired");
+      dirs.wirelessStructure = join("SLANeXt_wireless");
+    }
   }
 
   if (tencent) {
