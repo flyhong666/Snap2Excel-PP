@@ -3806,8 +3806,12 @@ std::vector<TableResult> Recognizer::Impl::runImage(
       }
       const bool hasPageDistractor =
           (distractorFrac >= 0.02) || (outsideTextCount >= 2 && distractorFrac >= 0.01);
-      if (frac < 0.65 && hasPageDistractor) {
-        TR_LOG_INFO("layout", "detected 1 table area=%.3f with page distractors -> cropping", frac);
+      const bool highConfCompactTable =
+          (validTables[0].score >= 0.90 && frac < 0.55);
+      if ((frac < 0.65 && hasPageDistractor) || highConfCompactTable) {
+        TR_LOG_INFO("layout",
+                    "detected 1 table area=%.3f score=%.3f (distractor=%d compact=%d) -> cropping",
+                    frac, validTables[0].score, (int)hasPageDistractor, (int)highConfCompactTable);
         cv::Mat c = cropWithPad(b, 8);
         if (!c.empty()) layoutCrops.push_back(std::move(c));
       }
