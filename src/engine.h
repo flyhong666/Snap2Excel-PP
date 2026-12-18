@@ -434,6 +434,58 @@ struct OvModelHolder {
   }
 };
 
+// SEH-safe wrappers around OpenVINO CPU plugin calls so hardware faults inside
+// openvino_intel_cpu_plugin.dll (e.g. 0xc0000094 divide-by-zero on unusual CPUID
+// topologies) trigger an automatic fallback to ONNX Runtime CPU instead of crashing.
+// Kept free of C++ objects with destructors so MSVC allows __try/__except.
+inline OpenVinoApi::Status ovCompileCpuChecked(OpenVinoApi::CompileFileUniFn fn,
+                                               const OvCoreOpaque* core,
+                                               const wchar_t* onnxPath,
+                                               const char* precHint,
+                                               const char* thrStr,
+                                               OvCompiledModelOpaque** compiled,
+                                               DWORD* sehException) {
+  *sehException = 0;
+  __try {
+    return fn(core, onnxPath, "CPU", 10, compiled,
+              "INFERENCE_PRECISION_HINT", precHint,
+              "INFERENCE_NUM_THREADS", thrStr,
+              "NUM_STREAMS", "1",
+              "CPU_RUNTIME_CACHE_CAPACITY", "0",
+              "ENABLE_MMAP", "YES");
+  } __except (EXCEPTION_EXECUTE_HANDLER) {
+    *sehException = GetExceptionCode();
+    *compiled = nullptr;
+    return -1;
+  }
+}
+
+inline OpenVinoApi::Status ovCreateReqChecked(OpenVinoApi::CompiledCreateReqFn fn,
+                                              const OvCompiledModelOpaque* compiled,
+                                              OvInferRequestOpaque** req,
+                                              DWORD* sehException) {
+  *sehException = 0;
+  __try {
+    return fn(compiled, req);
+  } __except (EXCEPTION_EXECUTE_HANDLER) {
+    *sehException = GetExceptionCode();
+    *req = nullptr;
+    return -1;
+  }
+}
+
+inline OpenVinoApi::Status ovInferChecked(OpenVinoApi::ReqInferFn fn,
+                                          OvInferRequestOpaque* req,
+                                          DWORD* sehException) {
+  *sehException = 0;
+  __try {
+    return fn(req);
+  } __except (EXCEPTION_EXECUTE_HANDLER) {
+    *sehException = GetExceptionCode();
+    return -1;
+  }
+}
+
 }  // namespace detail
 
 // Probes the NVIDIA CUDA driver DLL dynamically (zero link-time CUDA SDK dependency)
@@ -464,6 +516,11 @@ inline bool cudaDriverDeviceAvailable(int gpuId = 0) {
 }
 
 inline std::atomic<bool>& ortCudaRuntimeFaulted() {
+  static std::atomic<bool> faulted{false};
+  return faulted;
+}
+
+inline std::atomic<bool>& ovCpuRuntimeFaulted() {
   static std::atomic<bool> faulted{false};
   return faulted;
 }
@@ -891,7 +948,8 @@ class Engine {
   }
 
   bool tryBuildOpenVino(int numThreads, bool useGpu = false, const char* precHint = "f32") {
-    if (!useGpu && !cpuHasAvx()) {
+    if (!useGpu &&
+        (ovCpuRuntimeFaulted().load(std::memory_order_relaxed) || !cpuSupportsOpenVinoCpu())) {
       return false;
     }
     auto& ov = detail::OpenVinoApi::instance();
@@ -943,16 +1001,23 @@ class Engine {
       }
     } else {
       const std::string thrStr = std::to_string(numThreads);
-      st = ov.compileFileUni(ov.core, onnxPath_.c_str(), "CPU", 10, &compiled,
-                             "INFERENCE_PRECISION_HINT", precHint,
-                             "INFERENCE_NUM_THREADS", thrStr.c_str(),
-                             "NUM_STREAMS", "1",
-                             "CPU_RUNTIME_CACHE_CAPACITY", "0",
-                             "ENABLE_MMAP", "YES");
+      DWORD sehEx = 0;
+      st = detail::ovCompileCpuChecked(ov.compileFileUni, ov.core, onnxPath_.c_str(), precHint,
+                                       thrStr.c_str(), &compiled, &sehEx);
+      if (sehEx != 0) {
+        ovCpuRuntimeFaulted().store(true, std::memory_order_relaxed);
+        return false;
+      }
     }
     if (st != detail::OpenVinoApi::kOk || !compiled) return false;
     detail::OvInferRequestOpaque* req = nullptr;
-    if (ov.compiledCreateReq(compiled, &req) != detail::OpenVinoApi::kOk || !req) {
+    DWORD reqSehEx = 0;
+    const int reqSt = detail::ovCreateReqChecked(ov.compiledCreateReq, compiled, &req, &reqSehEx);
+    if (reqSehEx != 0) {
+      if (!useGpu) ovCpuRuntimeFaulted().store(true, std::memory_order_relaxed);
+      return false;
+    }
+    if (reqSt != detail::OpenVinoApi::kOk || !req) {
       ov.compiledFree(compiled);
       return false;
     }
@@ -1028,6 +1093,35 @@ class Engine {
     usingGpu_ = false;
   }
 
+  // Fallback when OpenVINO CPU faults at runtime (e.g. SEH 0xc0000094 inside
+  // openvino_intel_cpu_plugin.dll) so recognition seamlessly completes on ORT CPU.
+  void fallbackFromOpenVinoCpu() {
+    ovCpuRuntimeFaulted().store(true, std::memory_order_relaxed);
+    ov_.reset();
+    ovParentRef_.reset();
+    const int numThreads = opt_.threads > 0 ? opt_.threads : detectPhysicalCores();
+    session_ = buildOrtSession(numThreads, false, false);
+    usingGpu_ = false;
+    usingCuda_ = false;
+    if (session_) {
+      Ort::AllocatorWithDefaultOptions alloc;
+      const size_t nIn = session_->GetInputCount();
+      const size_t nOut = session_->GetOutputCount();
+      inputNames_.clear();
+      outputNames_.clear();
+      inputNames_.reserve(nIn);
+      outputNames_.reserve(nOut);
+      for (size_t i = 0; i < nIn; ++i) {
+        auto name = session_->GetInputNameAllocated(i, alloc);
+        inputNames_.emplace_back(name.get());
+      }
+      for (size_t i = 0; i < nOut; ++i) {
+        auto name = session_->GetOutputNameAllocated(i, alloc);
+        outputNames_.emplace_back(name.get());
+      }
+    }
+  }
+
   static void extractOrtTensor(const Ort::Value& val, Tensor& out) {
     auto info = val.GetTensorTypeAndShapeInfo();
     auto shp64 = info.GetShape();
@@ -1090,8 +1184,16 @@ class Engine {
       }
     }
 
-    const int inferSt = ov.reqInfer(ov_->req);
+    DWORD inferSehEx = 0;
+    const int inferSt = detail::ovInferChecked(ov.reqInfer, ov_->req, &inferSehEx);
     cleanupInputs();
+    if (inferSehEx != 0) {
+      if (!usingGpu_) {
+        fallbackFromOpenVinoCpu();
+        return run(inputs);
+      }
+      throw std::runtime_error("OpenVINO ov_infer_request_infer crashed (SEH)");
+    }
     if (inferSt != detail::OpenVinoApi::kOk) {
       throw std::runtime_error("OpenVINO ov_infer_request_infer failed");
     }

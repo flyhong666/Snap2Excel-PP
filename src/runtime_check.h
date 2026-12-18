@@ -37,6 +37,63 @@ inline bool cpuHasAvx() {
   return (_xgetbv(0) & 0x6) == 0x6;
 }
 
+// True when OpenVINO's vendored oneDNN/Xbyak CPU topology probe will produce a
+// non-zero SmtLevel divisor. Xbyak::util::Cpu::setNumCores() only recognizes
+// "GenuineIntel" and "AuthenticAMD" (leaving SmtLevel == 0 on Hygon/Zhaoxin or
+// masked VMs), and on CPUs/VMs without CPUID leaf 0xB its fallback divides
+// logical-by-physical counts without clamping to >= 1 — causing oneDNN to crash
+// with STATUS_INTEGER_DIVIDE_BY_ZERO (0xc0000094) in openvino_intel_cpu_plugin.dll.
+inline bool cpuSupportsOpenVinoCpu() {
+  if (!cpuHasAvx()) return false;
+  int regs[4] = {0, 0, 0, 0};
+  __cpuid(regs, 0);
+  const unsigned maxLeaf = static_cast<unsigned>(regs[0]);
+  const bool isIntel =
+      regs[1] == 0x756e6547 && regs[3] == 0x49656e69 && regs[2] == 0x6c65746e;
+  const bool isAmd =
+      regs[1] == 0x68747541 && regs[3] == 0x69746e65 && regs[2] == 0x444d4163;
+  if (!isIntel && !isAmd) return false;
+
+  if (maxLeaf >= 0xBu) {
+    __cpuidex(regs, 0xB, 0);
+    if (regs[0] != 0 || regs[1] != 0) return true;
+  }
+
+  __cpuidex(regs, 1, 0);
+  const unsigned eax1 = static_cast<unsigned>(regs[0]);
+  const unsigned logicalCores = (static_cast<unsigned>(regs[1]) >> 16) & 0xffu;
+  const bool hasHtt = ((static_cast<unsigned>(regs[3]) >> 28) & 1u) != 0;
+  if (!hasHtt) return true;
+
+  if (isAmd) {
+    __cpuidex(regs, static_cast<int>(0x80000000u), 0);
+    const unsigned maxExt = static_cast<unsigned>(regs[0]);
+    unsigned cores = 0;
+    if (maxExt >= 0x80000008u) {
+      __cpuidex(regs, static_cast<int>(0x80000008u), 0);
+      cores = (static_cast<unsigned>(regs[2]) & 0xffu) + 1u;
+    }
+    if (cores <= 1u) return true;
+    const unsigned baseFamily = (eax1 >> 8) & 0xfu;
+    const unsigned extFamily = (eax1 >> 20) & 0xffu;
+    const unsigned displayFamily = baseFamily == 0xfu ? (baseFamily + extFamily) : baseFamily;
+    if (displayFamily >= 0x17u && maxExt >= 0x8000001Eu) {
+      __cpuidex(regs, static_cast<int>(0x8000001Eu), 0);
+      const unsigned threadsPerCore = ((static_cast<unsigned>(regs[1]) >> 8) & 0xffu) + 1u;
+      cores /= threadsPerCore;
+    }
+    return cores > 0u && (logicalCores / cores) > 0u;
+  }
+
+  unsigned cores = 0;
+  if (maxLeaf >= 4u) {
+    __cpuidex(regs, 4, 0);
+    cores = ((static_cast<unsigned>(regs[0]) >> 26) & 0x3fu) + 1u;
+  }
+  if (cores <= 1u) return true;
+  return (logicalCores / cores) > 0u;
+}
+
 // Directory of the running exe (no trailing slash).
 inline std::wstring moduleDir() {
   std::wstring path(MAX_PATH, L'\0');
