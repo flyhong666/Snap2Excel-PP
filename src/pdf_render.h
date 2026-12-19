@@ -48,6 +48,9 @@ PdfRenderPlan computePdfRenderPlan(double pageWpt, double pageHpt, int dpi, int 
 // Process-wide mutex serializing PDFium calls across preview and recognition threads.
 std::mutex& pdfiumMutex();
 
+// Initializes PDFium once per process (thread-safe).
+void ensurePdfiumInit();
+
 enum class PdfOpenStatus {
   Ok = 0,
   PasswordRequired = 1,  // PDF is encrypted and password is missing or wrong

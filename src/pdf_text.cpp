@@ -478,10 +478,7 @@ std::string joinFrags(const std::vector<std::pair<double, std::string>>& frags) 
   return out;
 }
 
-void ensurePdfium() {
-  static std::once_flag once;
-  std::call_once(once, [] { FPDF_InitLibrary(); });
-}
+inline void ensurePdfium() { ensurePdfiumInit(); }
 
 // ---------------------------------------------------------------------------
 // General electronic-PDF table extraction (vector grid + 3-line/zebra + wireless)

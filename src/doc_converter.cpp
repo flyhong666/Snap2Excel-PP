@@ -2008,13 +2008,19 @@ DocWriteStats convertDocumentToDocx(const std::string& inputPath, const std::str
     if (!dirs.docOri.empty() && ensureOptModel(dirs.docOri)) {
       try {
         docOriModel = std::make_unique<ClsModel>(dirs.docOri, eopt);
+      } catch (const std::exception& e) {
+        TR_LOG_WARN("docx", "optional docOri model load failed: %s", e.what());
       } catch (...) {
+        TR_LOG_WARN("docx", "optional docOri model load failed (unknown exception)");
       }
     }
     if (!dirs.layoutDet.empty() && ensureOptModel(dirs.layoutDet)) {
       try {
         layoutModel = std::make_unique<LayoutDetModel>(dirs.layoutDet, eopt);
+      } catch (const std::exception& e) {
+        TR_LOG_WARN("docx", "optional layoutDet model load failed: %s", e.what());
       } catch (...) {
+        TR_LOG_WARN("docx", "optional layoutDet model load failed (unknown exception)");
       }
     }
     if (!dirs.det.empty() || dirs.useTencentOcr || dirs.useCloudOcr) {

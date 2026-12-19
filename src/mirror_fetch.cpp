@@ -100,16 +100,64 @@ bool writeFileBytes(const std::wstring& path, const std::string& bytes) {
   return true;
 }
 
+// Tracks in-flight WinHTTP request handles so a winning/cancelled race can close
+// remaining handles immediately and join() worker threads cleanly instead of detach().
+struct AbortGroup {
+  std::mutex mu;
+  bool aborted = false;
+  std::vector<HINTERNET> activeRequests;
+
+  bool registerRequest(HINTERNET h) {
+    if (!h) return false;
+    std::lock_guard<std::mutex> lock(mu);
+    if (aborted) return false;
+    activeRequests.push_back(h);
+    return true;
+  }
+
+  // Returns true if this caller still owns closing `h` (i.e. abortAll has not closed it).
+  bool unregisterRequest(HINTERNET h) {
+    if (!h) return false;
+    std::lock_guard<std::mutex> lock(mu);
+    auto it = std::find(activeRequests.begin(), activeRequests.end(), h);
+    if (it == activeRequests.end()) return false;
+    activeRequests.erase(it);
+    return true;
+  }
+
+  bool isAborted() {
+    std::lock_guard<std::mutex> lock(mu);
+    return aborted;
+  }
+
+  void abortAll() {
+    std::vector<HINTERNET> toClose;
+    {
+      std::lock_guard<std::mutex> lock(mu);
+      aborted = true;
+      toClose.swap(activeRequests);
+    }
+    for (HINTERNET h : toClose) {
+      WinHttpCloseHandle(h);
+    }
+  }
+};
+
 struct HttpRequest {
   HINTERNET session = nullptr;
   HINTERNET connect = nullptr;
   HINTERNET request = nullptr;
+  AbortGroup* abortGroup = nullptr;
 
   HttpRequest() = default;
   HttpRequest(const HttpRequest&) = delete;
   HttpRequest& operator=(const HttpRequest&) = delete;
   ~HttpRequest() {
-    if (request) WinHttpCloseHandle(request);
+    if (request) {
+      if (!abortGroup || abortGroup->unregisterRequest(request)) {
+        WinHttpCloseHandle(request);
+      }
+    }
     if (connect) WinHttpCloseHandle(connect);
     if (session) WinHttpCloseHandle(session);
   }
@@ -188,6 +236,12 @@ bool openRequest(HttpRequest& handles, const std::wstring& url, TimeoutMode mode
                          WINHTTP_DEFAULT_ACCEPT_TYPES, flags);
   if (!handles.request) {
     error = L"无法创建下载请求";
+    return false;
+  }
+  if (handles.abortGroup && !handles.abortGroup->registerRequest(handles.request)) {
+    WinHttpCloseHandle(handles.request);
+    handles.request = nullptr;
+    error = L"已取消";
     return false;
   }
   if (mode == TimeoutMode::Quick) {
@@ -278,6 +332,7 @@ bool sendGetFollowRedirects(HttpRequest& handles, const std::wstring& initialUrl
   bool directOnly = false;
   for (int hop = 0; hop < 6; ++hop) {
     HttpRequest attempt;
+    attempt.abortGroup = handles.abortGroup;
     if (!openRequest(attempt, currentUrl, mode, error, directOnly)) return false;
     if (!extraHeaders.empty()) {
       WinHttpAddRequestHeaders(attempt.request, extraHeaders.c_str(), (DWORD)-1L,
@@ -287,6 +342,10 @@ bool sendGetFollowRedirects(HttpRequest& handles, const std::wstring& initialUrl
                             WINHTTP_NO_REQUEST_DATA, 0, 0, 0) ||
         !WinHttpReceiveResponse(attempt.request, nullptr)) {
       const DWORD err = GetLastError();
+      if (attempt.abortGroup && attempt.abortGroup->isAborted()) {
+        error = L"已取消";
+        return false;
+      }
       if (!directOnly && isProxyFallbackError(err)) {
         directOnly = true;
         --hop;
@@ -478,9 +537,11 @@ bool httpDownloadDirect(const std::wstring& url, const std::wstring& destPath,
 // Fetch a small manifest directly into memory so detached worker threads never leave
 // orphan temp files or race on disk paths.
 bool httpFetchToMemory(const std::wstring& url, const std::atomic<bool>* cancel,
-                       std::string& out, std::wstring& error, size_t maxBytes = 8u << 20) {
+                       std::string& out, std::wstring& error, size_t maxBytes = 8u << 20,
+                       AbortGroup* abortGroup = nullptr) {
   out.clear();
   HttpRequest handles;
+  handles.abortGroup = abortGroup;
   DWORD status = 0;
   if (!sendGetFollowRedirects(handles, url, TimeoutMode::Quick, L"", status, error)) {
     if (cancel && cancel->load()) error = L"已取消";
@@ -557,6 +618,7 @@ bool downloadTrusted(const std::vector<Candidate>& candidates, const std::wstrin
     bool haveAgreement = false;
     std::string agreed;
     std::atomic<bool> stop{false};
+    AbortGroup abortGroup;
   };
   auto state = std::make_shared<TrustedState>();
   state->ok.assign(candidates.size(), false);
@@ -567,7 +629,7 @@ bool downloadTrusted(const std::vector<Candidate>& candidates, const std::wstrin
   threads.emplace_back([state, url = candidates[0].url] {
     std::wstring directError;
     std::string body;
-    const bool ok = httpFetchToMemory(url, &state->stop, body, directError);
+    const bool ok = httpFetchToMemory(url, &state->stop, body, directError, 8u << 20, &state->abortGroup);
     {
       std::lock_guard<std::mutex> lock(state->mutex);
       state->directDone = true;
@@ -583,7 +645,7 @@ bool downloadTrusted(const std::vector<Candidate>& candidates, const std::wstrin
     threads.emplace_back([state, i, url = candidates[i].url] {
       std::wstring mirrorError;
       std::string body;
-      const bool ok = httpFetchToMemory(url, &state->stop, body, mirrorError);
+      const bool ok = httpFetchToMemory(url, &state->stop, body, mirrorError, 8u << 20, &state->abortGroup);
       {
         std::lock_guard<std::mutex> lock(state->mutex);
         ++state->completedCount;
@@ -628,7 +690,10 @@ bool downloadTrusted(const std::vector<Candidate>& candidates, const std::wstrin
     successes = state->successCount;
   }
   state->stop = true;
-  for (auto& thread : threads) thread.detach();
+  state->abortGroup.abortAll();
+  for (auto& thread : threads) {
+    if (thread.joinable()) thread.join();
+  }
 
   if (cancel && cancel->load()) {
     error = L"已取消";
@@ -672,12 +737,13 @@ struct ProbeState {
   size_t completedCount = 0;
   size_t rangedCount = 0;
   std::atomic<bool> stop{false};
+  AbortGroup abortGroup;
 };
 
 // Download the first `probeLength` bytes of the real file. This both measures throughput
 // and reveals the total size (from Content-Range) without a separate test asset.
 ProbeResult probeMirror(const std::wstring& url, const std::atomic<bool>* stop,
-                        size_t probeLength) {
+                        size_t probeLength, AbortGroup* abortGroup = nullptr) {
   ProbeResult result;
   if (stop && stop->load()) {
     result.error = L"已取消";
@@ -686,6 +752,7 @@ ProbeResult probeMirror(const std::wstring& url, const std::atomic<bool>* stop,
   const std::wstring range =
       L"Range: bytes=0-" + std::to_wstring(probeLength - 1) + L"\r\n";
   HttpRequest handles;
+  handles.abortGroup = abortGroup;
   DWORD status = 0;
   const Clock::time_point start = Clock::now();
   if (!sendGetFollowRedirects(handles, url, TimeoutMode::Probe, range, status, result.error)) {
@@ -1156,7 +1223,7 @@ bool downloadAcceleratedCandidates(const std::vector<Candidate>& candidates,
       for (size_t i = batchStart; i < batchEnd; ++i) {
         threads.emplace_back(
             [state, slot = i - batchStart, url = candidates[i].url, probeLength] {
-              ProbeResult result = probeMirror(url, &state->stop, probeLength);
+              ProbeResult result = probeMirror(url, &state->stop, probeLength, &state->abortGroup);
               {
                 std::lock_guard<std::mutex> lock(state->mutex);
                 state->results[slot] = std::move(result);
@@ -1179,10 +1246,12 @@ bool downloadAcceleratedCandidates(const std::vector<Candidate>& candidates,
           state->done.wait_for(lock, std::chrono::milliseconds(100));
         }
       }
-      // Do not wait for dead nodes: their result is irrelevant once we have a working
-      // set, and the thread only touches shared state that outlives this call.
+      // Abort any remaining slow/dead probe sockets immediately and join cleanly.
       state->stop = true;
-      for (auto& thread : threads) thread.detach();
+      state->abortGroup.abortAll();
+      for (auto& thread : threads) {
+        if (thread.joinable()) thread.join();
+      }
     }
     {
       std::lock_guard<std::mutex> lock(state->mutex);

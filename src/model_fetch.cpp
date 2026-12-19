@@ -299,15 +299,27 @@ bool extractTarArchive(const std::wstring& archive, const std::wstring& dest,
   return ok;
 }
 
+constexpr uint64_t kMaxZipEntryBytes = 2ULL << 30;  // 2 GiB per entry
+constexpr uint64_t kMaxZipTotalBytes = 4ULL << 30;  // 4 GiB total unpacked cap
+
 struct ZipWriteCtx {
   HANDLE file = INVALID_HANDLE_VALUE;
   DWORD lastError = 0;
+  uint64_t entryWritten = 0;
+  uint64_t* totalWritten = nullptr;
+  bool limitExceeded = false;
   bool ok = true;
 };
 
 size_t zipWriteCallback(void* opaque, mz_uint64 /*file_ofs*/, const void* pBuf, size_t n) {
   auto* ctx = static_cast<ZipWriteCtx*>(opaque);
   if (!ctx || !ctx->ok || ctx->file == INVALID_HANDLE_VALUE) return 0;
+  if (ctx->entryWritten + n > kMaxZipEntryBytes ||
+      (ctx->totalWritten && *ctx->totalWritten + n > kMaxZipTotalBytes)) {
+    ctx->limitExceeded = true;
+    ctx->ok = false;
+    return 0;
+  }
   const BYTE* p = static_cast<const BYTE*>(pBuf);
   size_t done = 0;
   while (done < n) {
@@ -319,6 +331,8 @@ size_t zipWriteCallback(void* opaque, mz_uint64 /*file_ofs*/, const void* pBuf, 
       return done;
     }
     done += written;
+    ctx->entryWritten += written;
+    if (ctx->totalWritten) *ctx->totalWritten += written;
   }
   return done;
 }
@@ -346,12 +360,20 @@ bool extractZipArchive(const std::wstring& archive, const std::wstring& dest,
     return false;
   }
   bool ok = true;
+  uint64_t totalUnpacked = 0;
   const mz_uint count = mz_zip_reader_get_num_files(&zip);
   for (mz_uint i = 0; i < count; ++i) {
     mz_zip_archive_file_stat st{};
     std::wstring rel;
     if (!mz_zip_reader_file_stat(&zip, i, &st) || !safeEntryName(st.m_filename, rel)) {
       error = L"更新包已损坏或包含非法路径";
+      ok = false;
+      break;
+    }
+    if (!st.m_is_directory &&
+        (st.m_uncomp_size > kMaxZipEntryBytes ||
+         totalUnpacked + st.m_uncomp_size > kMaxZipTotalBytes)) {
+      error = L"更新包解压体积超出安全上限";
       ok = false;
       break;
     }
@@ -374,7 +396,7 @@ bool extractZipArchive(const std::wstring& archive, const std::wstring& dest,
       ok = false;
       break;
     }
-    ZipWriteCtx ctx{out, 0, true};
+    ZipWriteCtx ctx{out, 0, 0, &totalUnpacked, false, true};
     bool extracted = true;
     if (st.m_uncomp_size > 0) {
       extracted =
@@ -382,7 +404,9 @@ bool extractZipArchive(const std::wstring& archive, const std::wstring& dest,
     }
     CloseHandle(out);
     if (!ctx.ok) {
-      if (ctx.lastError == ERROR_DISK_FULL || ctx.lastError == ERROR_HANDLE_DISK_FULL)
+      if (ctx.limitExceeded)
+        error = L"更新包解压体积超出安全上限";
+      else if (ctx.lastError == ERROR_DISK_FULL || ctx.lastError == ERROR_HANDLE_DISK_FULL)
         error = L"写入更新文件失败：磁盘空间不足";
       else
         error = L"写入更新文件失败（磁盘/权限？）";

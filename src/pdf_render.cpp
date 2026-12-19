@@ -32,15 +32,16 @@ std::mutex& pdfiumMutex() {
   return mu;
 }
 
-namespace {
-
 // PDFium's library init is process-global and reference-counted; guard with call_once so
-// the preview thread and the recognition worker can't race the first use. pdf_text.cpp
-// also initializes it for text-layer extraction, which is safe (calls just add a ref).
-void ensurePdfium() {
+// the preview thread, text-layer extractor, and recognition worker share one init path.
+void ensurePdfiumInit() {
   static std::once_flag once;
   std::call_once(once, [] { FPDF_InitLibrary(); });
 }
+
+namespace {
+
+inline void ensurePdfium() { ensurePdfiumInit(); }
 
 // Owns the PDFium handle plus the memory block backing it. FPDF_LoadMemDocument does NOT
 // copy the input bytes — they must stay valid until FPDF_CloseDocument.
