@@ -7,6 +7,8 @@ __pycache__/
 # Local-only verification corpus. The public corpus lives in verify/public/ and is
 # committed to the repo; anything under verify/private/ stays on your machine.
 verify/private/
+verify/problem/
+verify/watermark_test/
 
 # Fetched models (tools/fetch_models.py)
 models/

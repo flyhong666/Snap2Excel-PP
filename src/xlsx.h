@@ -341,6 +341,12 @@ inline ParsedNumber tryParseExcelNumber(const std::string& raw) {
   if (b >= e) return out;
 
   std::string s = raw.substr(b, e - b);
+  char leadingSign = 0;
+  if (!s.empty() && (s[0] == '+' || s[0] == '-')) {
+    leadingSign = s[0];
+    s.erase(0, 1);
+    while (!s.empty() && s[0] == ' ') s.erase(0, 1);
+  }
   if (s.rfind("¥", 0) == 0) {
     s.erase(0, 2);
     out.hasCommaOrCurrency = true;
@@ -362,11 +368,16 @@ inline ParsedNumber tryParseExcelNumber(const std::string& raw) {
   if (s.empty()) return out;
 
   std::string clean;
-  clean.reserve(s.size());
+  clean.reserve(s.size() + 1);
   int intDigits = 0;
   bool seenDot = false;
-  size_t startIdx = (s[0] == '+' || s[0] == '-') ? 1 : 0;
-  if (startIdx == 1) clean.push_back(s[0]);
+  size_t startIdx = 0;
+  if (leadingSign != 0) {
+    clean.push_back(leadingSign);
+  } else if (s[0] == '+' || s[0] == '-') {
+    clean.push_back(s[0]);
+    startIdx = 1;
+  }
   if (startIdx >= s.size()) return out;
 
   // Reject leading-zero codes like "00123" (allow "0" or "0.xxx").

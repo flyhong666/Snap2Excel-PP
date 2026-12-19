@@ -104,4 +104,7 @@ if exist third_party\openvino\bin (
   if exist third_party\openvino\bin\cache.json copy /y third_party\openvino\bin\cache.json build\ >nul
   echo [OK] OpenVINO CPU/GPU runtime DLLs copied next to the exe
 )
-echo [OK] ONNX Runtime / DirectML DLLs copied next to the exe
+for %%f in (MSVCP140.dll MSVCP140_1.dll VCRUNTIME140.dll VCRUNTIME140_1.dll) do (
+  if not exist "build\%%f" if exist "%SystemRoot%\System32\%%f" copy /y "%SystemRoot%\System32\%%f" build\ >nul
+)
+echo [OK] ONNX Runtime / DirectML / MSVC runtime DLLs copied next to the exe

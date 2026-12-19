@@ -52,7 +52,7 @@ struct Args {
   std::string watermarkFilter;  // post-OCR watermark text filter rules
   std::string preprocessMode;   // auto | clean | dark | scan | photo | watermark | color | manual
   std::string gridSensitivity;  // auto | standard | adaptive | high (default auto)
-  std::string algorithm;        // self | mineru | standard | advanced (default mineru)
+  std::string algorithm;        // self | mineru | standard | advanced (default self)
   std::string recTier;          // fast | accurate | hybrid (default fast)
   std::string highAccRec;       // optional explicit high-acc rec model dir for low-conf escalation
   std::string ocrDevice;        // auto | gpu | cpu (default auto)
@@ -68,8 +68,8 @@ struct Args {
   bool editableCharts = true;   // attempt chart data -> native editable Word chart in --doc mode
   bool useDocOri = true;        // use PP-LCNet_x1_0_doc_ori when present
   bool useLayout = true;        // use PP-DocLayout_plus-L when present
-  bool useSlaNext = true;       // use SLANeXt_wired for wired tables when present
-  bool useWirelessSlaNext = false; // opt-in: SLANeXt_wireless regresses wireless bboxes vs SLANet_plus
+  bool useSlaNext = true;       // use SLANeXt_wired / SLANeXt_wireless when present
+  std::string unknownFlag;      // first unrecognized option starting with '-'
 };
 
 Args parseArgs(int argc, char** argv) {
@@ -111,7 +111,7 @@ Args parseArgs(int argc, char** argv) {
     else if (s == "--no-doc-ori") a.useDocOri = false;
     else if (s == "--no-layout") a.useLayout = false;
     else if (s == "--no-slanext") a.useSlaNext = false;
-    else if (s == "--wireless-slanext") a.useWirelessSlaNext = true;
+    else if (s == "--wireless-slanext") a.useSlaNext = true;
     else if (s == "--algorithm" && i + 1 < argc) a.algorithm = argv[++i];
     else if (s == "--rec-tier" && i + 1 < argc) a.recTier = argv[++i];
     else if (s == "--high-acc-rec" && i + 1 < argc) a.highAccRec = tr::fromActiveCodePage(argv[++i]);
@@ -151,7 +151,11 @@ Args parseArgs(int argc, char** argv) {
     else if (s == "--verbose" || s == "-v") a.verbose = true;
     else if (s == "--doc" || s == "--to-docx") a.docMode = true;
     else if (s == "--no-editable-charts") a.editableCharts = false;
-    else if (!s.empty() && s[0] != '-') a.images.push_back(tr::fromActiveCodePage(argv[i]));
+    else if (!s.empty() && s[0] == '-') {
+      if (a.unknownFlag.empty()) a.unknownFlag = s;
+    } else if (!s.empty()) {
+      a.images.push_back(tr::fromActiveCodePage(argv[i]));
+    }
   }
   return a;
 }
@@ -239,6 +243,11 @@ int main(int argc, char** argv) {
   struct LogShutdown {
     ~LogShutdown() { tr::shutdownLogger(); }
   } logGuard;
+  if (!args.unknownFlag.empty()) {
+    std::fprintf(stderr, "未知参数：%s%s\n", args.unknownFlag.c_str(),
+                 args.unknownFlag == "-o" ? "（提示：指定输出文件请使用 --out）" : "");
+    return 2;
+  }
   if (!args.list.empty()) {
     std::string error;
     if (!readList(args.list, &args.images, &error)) {
@@ -261,7 +270,8 @@ int main(int argc, char** argv) {
   if (args.docMode && args.models.empty()) {
     const std::wstring defaultModels = tr::exeDir() + L"\\models";
     const DWORD attr = GetFileAttributesW(defaultModels.c_str());
-    if (attr != INVALID_FILE_ATTRIBUTES && (attr & FILE_ATTRIBUTE_DIRECTORY) != 0) {
+    if (args.autoDownload ||
+        (attr != INVALID_FILE_ATTRIBUTES && (attr & FILE_ATTRIBUTE_DIRECTORY) != 0)) {
       args.models = tr::narrowUtf8(defaultModels);
     }
   }
@@ -367,6 +377,7 @@ int main(int argc, char** argv) {
       return 2;
     }
   }
+  dirs.tableAlgorithm = tr::TableAlgorithm::SelfDeveloped;
   if (!args.algorithm.empty()) {
     std::string algo = args.algorithm;
     for (char& c : algo) c = (char)std::tolower((unsigned char)c);
@@ -560,6 +571,10 @@ int main(int argc, char** argv) {
 
   // Complex document (PDF / image) -> rich Word (.docx) mode.
   if (args.docMode) {
+    if (!args.outDir.empty() && !ensureDir(args.outDir)) {
+      std::fprintf(stderr, "无法创建输出目录：%s\n", args.outDir.c_str());
+      return 2;
+    }
     int rc = 0;
     size_t ok = 0, failed = 0;
     std::set<std::string> usedOut;
@@ -589,7 +604,8 @@ int main(int argc, char** argv) {
       }
       const auto t0 = std::chrono::steady_clock::now();
       try {
-        const tr::DocWriteStats st = tr::convertDocumentToDocx(input, outPath, dirs, docOpt);
+        const tr::DocWriteStats st =
+            tr::convertDocumentToDocx(input, outPath, dirs, docOpt, nullptr, nullptr, provision);
         const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(
                             std::chrono::steady_clock::now() - t0)
                             .count();

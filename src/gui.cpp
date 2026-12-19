@@ -6968,9 +6968,9 @@ void startConvertToDocxDialog() {
              (hasF("model.onnx") || hasF("inference.onnx") || hasF("inference.json") ||
               hasF("inference.pdmodel"));
     };
-    if (hasReadySub("PP-LCNet_x1_0_doc_ori")) dirs.docOri = base8 + "/PP-LCNet_x1_0_doc_ori";
-    if (hasReadySub("PP-DocLayout_plus-L")) dirs.layoutDet = base8 + "/PP-DocLayout_plus-L";
-    if (hasReadySub("SLANeXt_wired")) dirs.wiredStructure = base8 + "/SLANeXt_wired";
+    dirs.docOri = base8 + "/PP-LCNet_x1_0_doc_ori";
+    dirs.layoutDet = base8 + "/PP-DocLayout_plus-L";
+    dirs.wiredStructure = base8 + "/SLANeXt_wired";
     if (hasReadySub("SLANeXt_wireless")) dirs.wirelessStructure = base8 + "/SLANeXt_wireless";
   }
   dirs.enhance = g->enhance;
@@ -6993,12 +6993,14 @@ void startConvertToDocxDialog() {
   g->docxCancel.store(false);
   g->docxConverting = true;
   syncControlStates();
-  setInfoBar(InfoSeverity::Info, L"正在将整页文档还原为 Word (.docx)（解析文字、表格与图表）...");
+  setInfoBar(InfoSeverity::Info,
+             L"正在将整页文档还原为 Word (.docx)（解析文字、表格与图表，按 Esc 可取消）...");
   InvalidateRect(g->hwnd, nullptr, FALSE);
   HWND hwnd = g->hwnd;
   std::atomic<bool>* cancelPtr = &g->docxCancel;
+  const std::wstring modelsDirW = g->modelsDir;
 
-  g->docxWorker = std::thread([inUtf8, outUtf8, outPath, dirs, docOpt, hwnd, cancelPtr]() {
+  g->docxWorker = std::thread([inUtf8, outUtf8, outPath, dirs, docOpt, hwnd, cancelPtr, modelsDirW]() {
     auto* res = new DocxConvertAsyncResult();
     res->outPath = outPath;
     auto progFn = [hwnd](int pct, const std::wstring& msg) {
@@ -7008,8 +7010,48 @@ void startConvertToDocxDialog() {
         delete text;
       }
     };
+    tr::ModelCatalog catalog;
+    const bool haveCatalog = tr::loadModelCatalog(catalog);
+    bool runtimeChecked = false;
+    tr::Recognizer::ProvisionFn provision;
+    if (!modelsDirW.empty()) {
+      provision = [catalog, haveCatalog, modelsDirW, progFn, cancelPtr, runtimeChecked](
+                      const std::string& modelDir, std::string& error) mutable -> bool {
+        if (!runtimeChecked) {
+          runtimeChecked = true;
+          const std::wstring rtErr = tr::checkLocalRuntime(
+              [&](const std::wstring& dllName) {
+                progFn(5, L"正在加载本地推理引擎 (" + dllName + L")…");
+              },
+              cancelPtr);
+          if (cancelPtr && cancelPtr->load()) return false;
+          if (!rtErr.empty()) {
+            error = wideToUtf8(rtErr);
+            return false;
+          }
+        }
+        const size_t slash = modelDir.find_last_of("/\\");
+        const std::string id =
+            slash == std::string::npos ? modelDir : modelDir.substr(slash + 1);
+        if (tr::modelDirReady(modelsDirW, id)) return true;
+        if (!haveCatalog) {
+          error = "内置模型清单读取失败";
+          return false;
+        }
+        std::wstring werr;
+        auto dlProg = [progFn](int pct, const std::wstring& stage) {
+          progFn(pct < 0 ? 5 : std::clamp(pct, 0, 100), stage);
+        };
+        if (!tr::ensureModels(catalog, modelsDirW, {id}, dlProg, cancelPtr, werr)) {
+          error = wideToUtf8(werr);
+          return false;
+        }
+        return true;
+      };
+    }
     try {
-      res->stats = tr::convertDocumentToDocx(inUtf8, outUtf8, dirs, docOpt, progFn, cancelPtr);
+      res->stats = tr::convertDocumentToDocx(inUtf8, outUtf8, dirs, docOpt, progFn, cancelPtr,
+                                             provision);
       res->ok = true;
     } catch (const tr::Cancelled&) {
       res->error = L"已取消转换";
@@ -7424,6 +7466,13 @@ void startRecognition() {
       }
     }
   });
+}
+
+void cancelDocxConversion() {
+  if (!g || !g->docxConverting || g->docxCancel.load()) return;
+  g->docxCancel.store(true);
+  setInfoBar(InfoSeverity::Info, L"正在取消转 Word 任务，请稍候…");
+  InvalidateRect(g->hwnd, nullptr, FALSE);
 }
 
 void cancelRecognition() {
@@ -18361,6 +18410,8 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
           InvalidateRect(hwnd, nullptr, FALSE);
         } else if (g->busy) {
           cancelRecognition();
+        } else if (g->docxConverting) {
+          cancelDocxConversion();
         } else if (g->selRow >= 0) {
           g->selRow = g->selCol = -1;
           g->selEndRow = g->selEndCol = -1;

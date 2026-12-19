@@ -16,7 +16,7 @@ Windows x64 离线表格识别工具（C++17 / Win32 / Direct2D），把图片�
 
 - **本地多后端推理**：使用 ONNX Runtime 1.24、OpenVINO、DirectML 1.15、进程内 `llama.cpp` 和 PDFium。启动时按本机物理核数和可用内存分配线程与并发数；CPU 下卷积模型走 OpenVINO FP32，显卡支持 Intel GPU、DirectML、Vulkan（VLM）和可选的 CUDA 12 扩展包。
 - **多种识别引擎**：
-  - `self`（默认）：PP-OCRv6 + `SLANet_plus` + RT-DETR 单元格检测 + CV 网格重建，覆盖有线表、无线表 / 三线表、复选框、窄列和多行中文单元格。
+  - `self`（默认）：`PP-LCNet_x1_0_doc_ori`（方向校正）+ `PP-DocLayout_plus-L`（版面与表格裁切）+ PP-OCRv6 + `SLANeXt_wired` / `SLANeXt_wireless` / `SLANet_plus` + RT-DETR 单元格检测 + CV 网格重建，覆盖有线表、无线表 / 三线表、复选框、窄列、斜向彩色水印和多行中文单元格。
   - `mineru`：MinerU v4.4.1 PP-OCR 表格流水线的 C++ 移植（`SLANet_plus` TableMatch + TableRecover）。
   - `mineru-standard` / `mineru-advanced`：内置 `MinerU2.5-Pro-1.2B` VLM（`llama.cpp`），Standard 对电子版 PDF 优先读文本层、扫描件和复杂图片走 VLM，Advanced 全部走 VLM。
   - 可选云端：百度 AI Studio（PP-OCRv6 / PP-OCRv5）和腾讯云表格识别（V3 / V2 / V1），密钥通过 Windows DPAPI 加密存在本地 `settings.json`。
@@ -55,7 +55,7 @@ Windows x64 离线表格识别工具（C++17 / Win32 / Direct2D），把图片�
 
 | 算法 | 说明 | 适用场景 |
 | --- | --- | --- |
-| 自研算法（`self`，默认） | PP-OCRv6 + `SLANet_plus` + RT-DETR + CV 网格重建 | 日常截图、密集表、超长表、三线表 / 无线表、电子 PDF |
+| 自研算法（`self`，默认） | `PP-LCNet_x1_0_doc_ori` + `PP-DocLayout_plus-L` + PP-OCRv6 + `SLANeXt` / `SLANet_plus` + RT-DETR + CV 网格重建 | 日常截图、密集表、超长表、三线表 / 无线表、电子/扫描 PDF |
 | MinerU v4.4.1（`mineru`） | MinerU PP-OCR 表格流水线 C++ 移植 | 常规有线表，或需要与 MinerU 原版逻辑对照时 |
 | MinerU2.5-Pro Standard（`mineru-standard`） | 电子 PDF 走文本层，复杂图片和扫描件走 1.2B VLM | 电子 PDF 与扫描件混合场景 |
 | MinerU2.5-Pro Advanced（`mineru-advanced`） | 图片与 PDF 全部走 1.2B VLM | 跨栏混排或传统网格模型拆不开的异形表 |
@@ -96,7 +96,7 @@ Snap2Excel-PP.exe --models models --image table.png --run 1 --styled --export re
 Snap2Excel-PP.exe --models models --config profile.json --image table.png --run 1 --export result.xlsx
 ```
 
-批量清单处理用的独立 `Snap2Excel-PP-cli.exe` 可从源码编译，详见 [使用指南](guides/usage.md)。
+批量清单处理与整页转 Word（`--doc`）用的独立 `Snap2Excel-PP-cli.exe` 可从源码编译（示例：`Snap2Excel-PP-cli.exe --doc report.pdf --out report.docx`），详见 [使用指南](guides/usage.md)。
 
 ## 相关文档
 

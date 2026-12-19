@@ -28,6 +28,7 @@ struct DocConvertOptions {
 DocWriteStats convertDocumentToDocx(const std::string& inputPath, const std::string& outDocxPath,
                                     const ModelDirs& dirs, const DocConvertOptions& opt,
                                     const ProgressFn& progress = nullptr,
-                                    const std::atomic<bool>* cancel = nullptr);
+                                    const std::atomic<bool>* cancel = nullptr,
+                                    const Recognizer::ProvisionFn& provision = nullptr);
 
 }  // namespace tr

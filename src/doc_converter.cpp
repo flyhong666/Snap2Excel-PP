@@ -1950,7 +1950,8 @@ void processRasterPage(const cv::Mat& pageBgrIn, const DocConvertOptions& opt,
 DocWriteStats convertDocumentToDocx(const std::string& inputPath, const std::string& outDocxPath,
                                     const ModelDirs& dirs, const DocConvertOptions& opt,
                                     const ProgressFn& progress,
-                                    const std::atomic<bool>* cancel) {
+                                    const std::atomic<bool>* cancel,
+                                    const Recognizer::ProvisionFn& provision) {
   auto report = [&](int pct, const std::wstring& msg) {
     if (progress) progress(pct, msg);
   };
@@ -1971,23 +1972,46 @@ DocWriteStats convertDocumentToDocx(const std::string& inputPath, const std::str
   bool rasterModelsInit = false;
   auto ensureRasterModels = [&]() {
     if (rasterModelsInit) return;
+    checkCancel();
     rasterModelsInit = true;
+    auto ensureReqModel = [&](const std::string& modelDir) {
+      if (modelDir.empty() || !provision) return;
+      std::string perr;
+      if (!provision(modelDir, perr)) {
+        checkCancel();
+        throw std::runtime_error(perr.empty() ? ("模型准备失败：" + modelDir) : perr);
+      }
+      checkCancel();
+    };
+    auto ensureOptModel = [&](const std::string& modelDir) -> bool {
+      if (modelDir.empty()) return false;
+      if (!provision) return true;
+      std::string perr;
+      if (!provision(modelDir, perr)) {
+        checkCancel();
+        return false;
+      }
+      checkCancel();
+      return true;
+    };
     EngineOptions eopt;
     eopt.device = (dirs.ocrDevice == OcrDevice::Cpu)
                       ? PaddleDevice::Cpu
                       : (dirs.ocrDevice == OcrDevice::Gpu ? PaddleDevice::Gpu : PaddleDevice::Auto);
     eopt.gpuId = dirs.ocrGpuId;
     if (!dirs.det.empty() && !dirs.rec.empty()) {
+      ensureReqModel(dirs.det);
+      ensureReqModel(dirs.rec);
       detModel = std::make_unique<DetModel>(dirs.det, eopt);
       recModel = std::make_unique<RecModel>(dirs.rec, eopt);
     }
-    if (!dirs.docOri.empty()) {
+    if (!dirs.docOri.empty() && ensureOptModel(dirs.docOri)) {
       try {
         docOriModel = std::make_unique<ClsModel>(dirs.docOri, eopt);
       } catch (...) {
       }
     }
-    if (!dirs.layoutDet.empty()) {
+    if (!dirs.layoutDet.empty() && ensureOptModel(dirs.layoutDet)) {
       try {
         layoutModel = std::make_unique<LayoutDetModel>(dirs.layoutDet, eopt);
       } catch (...) {
@@ -1997,7 +2021,7 @@ DocWriteStats convertDocumentToDocx(const std::string& inputPath, const std::str
       ModelDirs tableDirs = dirs;
       tableDirs.cleanup = ImageCleanupConfig{};  // pageBgr is already cleaned if active
       tableDirs.tableAlgorithm = TableAlgorithm::SelfDeveloped;
-      tableRec = std::make_unique<Recognizer>(tableDirs, nullptr, /*multiTable=*/true);
+      tableRec = std::make_unique<Recognizer>(tableDirs, provision, /*multiTable=*/true);
     }
   };
 
