@@ -28,6 +28,7 @@
 #include <string>
 #include <vector>
 
+#include "../resources/app_version.h"
 #include "doc_converter.h"
 #include "crash_dump.h"
 #include "logger.h"
@@ -70,6 +71,8 @@ struct Args {
   bool useDocOri = true;        // use PP-LCNet_x1_0_doc_ori when present
   bool useLayout = true;        // use PP-DocLayout_plus-L when present
   bool useSlaNext = true;       // use SLANeXt_wired / SLANeXt_wireless when present
+  bool showHelp = false;
+  bool showVersion = false;
   std::string unknownFlag;      // first unrecognized option starting with '-'
 };
 
@@ -77,7 +80,9 @@ Args parseArgs(int argc, char** argv) {
   Args a;
   for (int i = 1; i < argc; ++i) {
     std::string s = argv[i];
-    if (s == "--out" && i + 1 < argc) a.out = tr::fromActiveCodePage(argv[++i]);
+    if (s == "--help" || s == "-h" || s == "/?") a.showHelp = true;
+    else if (s == "--version" || s == "-V") a.showVersion = true;
+    else if (s == "--out" && i + 1 < argc) a.out = tr::fromActiveCodePage(argv[++i]);
     else if (s == "--out-dir" && i + 1 < argc) a.outDir = tr::fromActiveCodePage(argv[++i]);
     else if (s == "--list" && i + 1 < argc) a.list = tr::fromActiveCodePage(argv[++i]);
     else if (s == "--models" && i + 1 < argc) a.models = tr::fromActiveCodePage(argv[++i]);
@@ -107,6 +112,7 @@ Args parseArgs(int argc, char** argv) {
       a.enhance.sharpenBlurry = true;
     }
     else if (s == "--preprocess-mode" && i + 1 < argc) a.preprocessMode = argv[++i];
+    else if (s == "--grid-sensitivity" && i + 1 < argc) a.gridSensitivity = argv[++i];
     else if (s == "--auto-orient") a.enhance.autoOrient = true;
     else if (s == "--no-auto-orient") a.enhance.autoOrient = false;
     else if (s == "--no-doc-ori") a.useDocOri = false;
@@ -225,6 +231,27 @@ bool readList(const std::string& path, std::vector<std::string>* images, std::st
   return true;
 }
 
+void printUsage(FILE* stream) {
+  std::fprintf(stream,
+               "usage: Snap2Excel-PP-cli <image-or-pdf>... [--models <dir>] "
+               "[--out out.xlsx | --out-dir <dir>] [--list <file>] [--doc [--no-editable-charts]] "
+               "[--cloud PP-OCRv6|PP-OCRv5] [--tencent v1|v2|v3] "
+               "[--algorithm self|mineru|standard|advanced] [--styled] "
+               "[--ocr-device auto|gpu|cpu] [--ocr-gpu-id <n>] "
+               "[--vlm-device auto|gpu|cpu] [--vlm-model <gguf>] [--vlm-mmproj <gguf>] "
+               "[--vlm-gpu-layers <n>] [--vlm-threads <n>] [--vlm-url <url>] [--llama-dir <dir>] "
+               "[--preprocess-mode auto|raw|scan|interference|dark|low_quality|manual] "
+               "[--grid-sensitivity auto|standard|adaptive|high] "
+               "[--enhance | --enhance-crop --enhance-invert --enhance-deskew "
+               "--enhance-refine --enhance-color-rules --enhance-watermark --enhance-low-quality] "
+               "[--auto-orient | --no-auto-orient] [--watermark-filter <rules>] "
+               "[--pdf-pages <spec>] [--pdf-password <pwd>] [--pdf-dpi <72..600>] "
+               "[--pdf-max-edge <0|512..12000>] [--det-tiling auto|on|off] "
+               "[--pdf-roi-supersample | --no-pdf-roi-supersample] "
+               "[--pdf-no-merge] [--pdf-keep-noise] [--pdf-force-ocr] [--no-auto-download] "
+               "[--help | --version]\n");
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -245,6 +272,14 @@ int main(int argc, char** argv) {
   struct LogShutdown {
     ~LogShutdown() { tr::shutdownLogger(); }
   } logGuard;
+  if (args.showHelp) {
+    printUsage(stdout);
+    return 0;
+  }
+  if (args.showVersion) {
+    std::printf("Snap2Excel-PP-cli %s\n", APP_VERSION_STRING);
+    return 0;
+  }
   if (!args.unknownFlag.empty()) {
     std::fprintf(stderr, "未知参数：%s%s\n", args.unknownFlag.c_str(),
                  args.unknownFlag == "-o" ? "（提示：指定输出文件请使用 --out）" : "");
@@ -257,44 +292,26 @@ int main(int argc, char** argv) {
       return 2;
     }
   }
-  std::string algoLower = args.algorithm;
-  for (char& c : algoLower) c = (char)std::tolower((unsigned char)c);
-  const bool isVlmAlgo = (algoLower == "standard" || algoLower == "mineru-standard" ||
-                          algoLower == "advanced" || algoLower == "mineru-advanced");
   const bool hasExplicitVlm =
       !args.vlm.serverUrl.empty() ||
       (std::getenv("SNAP2EXCEL_VLM_URL") && *std::getenv("SNAP2EXCEL_VLM_URL")) ||
       (!args.vlm.modelPath.empty() && !args.vlm.mmprojPath.empty());
-  if (args.models.empty() && args.tencent.empty() && !hasExplicitVlm && isVlmAlgo &&
-      args.autoDownload) {
-    args.models = tr::narrowUtf8(tr::exeDir() + L"\\models");
-  }
-  if (args.docMode && args.models.empty()) {
-    const std::wstring defaultModels = tr::exeDir() + L"\\models";
-    const DWORD attr = GetFileAttributesW(defaultModels.c_str());
-    if (args.autoDownload ||
-        (attr != INVALID_FILE_ATTRIBUTES && (attr & FILE_ATTRIBUTE_DIRECTORY) != 0)) {
+  if (args.models.empty() && args.tencent.empty() && !hasExplicitVlm) {
+    auto isDir = [](const std::wstring& p) {
+      const DWORD attr = GetFileAttributesW(p.c_str());
+      return attr != INVALID_FILE_ATTRIBUTES && (attr & FILE_ATTRIBUTE_DIRECTORY) != 0;
+    };
+    const std::wstring localModels = tr::exeDir() + L"\\models";
+    const std::wstring parentModels = tr::exeDir() + L"\\..\\models";
+    const std::wstring defaultModels =
+        (!isDir(localModels) && isDir(parentModels)) ? parentModels : localModels;
+    if (args.autoDownload || isDir(defaultModels)) {
       args.models = tr::narrowUtf8(defaultModels);
     }
   }
   if (args.images.empty() ||
       (!args.docMode && args.models.empty() && args.tencent.empty() && !hasExplicitVlm)) {
-    std::fprintf(stderr,
-                 "usage: Snap2Excel-PP-cli <image-or-pdf>... --models <dir> "
-                 "[--out out.xlsx | --out-dir <dir>] [--list <file>] [--doc [--no-editable-charts]] "
-                 "[--cloud PP-OCRv6|PP-OCRv5] [--tencent v1|v2|v3] "
-                 "[--algorithm self|mineru|standard|advanced] [--styled] "
-                 "[--ocr-device auto|gpu|cpu] [--ocr-gpu-id <n>] "
-                 "[--vlm-device auto|gpu|cpu] [--vlm-model <gguf>] [--vlm-mmproj <gguf>] "
-                 "[--vlm-gpu-layers <n>] [--vlm-threads <n>] [--vlm-url <url>] [--llama-dir <dir>] "
-                 "[--preprocess-mode auto|raw|scan|interference|dark|low_quality|manual] "
-                 "[--enhance | --enhance-crop --enhance-invert --enhance-deskew "
-                 "--enhance-refine --enhance-color-rules --enhance-watermark --enhance-low-quality] "
-                 "[--auto-orient | --no-auto-orient] [--watermark-filter <rules>] "
-                 "[--pdf-pages <spec>] [--pdf-password <pwd>] [--pdf-dpi <72..600>] "
-                 "[--pdf-max-edge <0|512..12000>] [--det-tiling auto|on|off] "
-                 "[--pdf-roi-supersample | --no-pdf-roi-supersample] "
-                 "[--pdf-no-merge] [--pdf-keep-noise] [--pdf-force-ocr] [--no-auto-download]\n");
+    printUsage(stderr);
     return 2;
   }
   if (!args.cloud.empty() && !args.tencent.empty()) {
