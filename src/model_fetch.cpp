@@ -1574,50 +1574,83 @@ bool stageSoftwareUpdate(const std::string& owner, const std::string& repo,
                                         error);
 }
 
+namespace {
+std::wstring quoteWin32Arg(const std::wstring& arg) {
+  std::wstring out = L"\"";
+  size_t backslashes = 0;
+  for (wchar_t ch : arg) {
+    if (ch == L'\\') {
+      ++backslashes;
+    } else if (ch == L'"') {
+      out.append(backslashes * 2 + 1, L'\\');
+      out.push_back(L'"');
+      backslashes = 0;
+    } else {
+      if (backslashes > 0) {
+        out.append(backslashes, L'\\');
+        backslashes = 0;
+      }
+      out.push_back(ch);
+    }
+  }
+  if (backslashes > 0) out.append(backslashes * 2, L'\\');
+  out.push_back(L'"');
+  return out;
+}
+}  // namespace
+
 bool applyStagedUpdateOnExit(const std::wstring& dir, unsigned long pid, bool relaunch) {
   if (!hasStagedSoftwareUpdate(dir)) return false;
   const std::wstring updateDir = dir + L"\\update";
-  const std::wstring script = updateDir + L"\\apply.cmd";
+  const std::wstring script = updateDir + L"\\apply.ps1";
 
-  // The helper waits for this process to release the exe/DLLs (bounded timeout), then
-  // copies the staged files over the app directory with retries for transient AV/Explorer
-  // locks, removes any obsolete files listed in delete.txt (for differential updates),
-  // and cleans up the staging area. Paths are relative to the script (%~dp0), and the
-  // ready marker is only cleared after a successful copy so a retry is possible.
-  std::string body;
-  body += "@echo off\r\n";
-  body += "setlocal\r\n";
-  body += "set /a WAIT_TRIES=0\r\n";
-  body += ":wait\r\n";
-  body += "tasklist /NH /FI \"PID eq %1\" 2>nul | findstr /R /C:\" %1 \" >nul\r\n";
-  body += "if errorlevel 1 goto copy_init\r\n";
-  body += "set /a WAIT_TRIES+=1\r\n";
-  body += "if %WAIT_TRIES% GEQ 60 exit /b 1\r\n";
-  body += "ping -n 2 127.0.0.1 >nul\r\n";
-  body += "goto wait\r\n";
-  body += ":copy_init\r\n";
-  body += "set /a COPY_TRIES=0\r\n";
-  body += ":copy\r\n";
-  body += "xcopy /E /I /Y \"%~dp0staging\\*\" \"%~dp0..\\\" >nul 2>&1\r\n";
-  body += "if not errorlevel 1 goto copy_ok\r\n";
-  body += "set /a COPY_TRIES+=1\r\n";
-  body += "if %COPY_TRIES% GEQ 6 exit /b 1\r\n";
-  body += "ping -n 2 127.0.0.1 >nul\r\n";
-  body += "goto copy\r\n";
-  body += ":copy_ok\r\n";
-  body += "if exist \"%~dp0delete.txt\" (\r\n";
-  body += "  for /f \"usebackq delims=\" %%F in (\"%~dp0delete.txt\") do del /Q \"%~dp0..\\%%F\" 2>nul\r\n";
-  body += "  del /Q \"%~dp0delete.txt\" 2>nul\r\n";
-  body += ")\r\n";
-  body += "del /Q \"%~dp0ready.txt\" 2>nul\r\n";
-  body += "rmdir /S /Q \"%~dp0staging\" 2>nul\r\n";
-  if (relaunch) {
-    body += "start \"\" \"%~dp0..\\Snap2Excel-PP.exe\"\r\n";
-  }
-  body += "(goto) 2>nul & del \"%~f0\" >nul 2>&1\r\n";
+  // Uses PowerShell -File with -LiteralPath and Win32 argv quoting (no cmd.exe), so
+  // install paths containing &, (, ), %, !, [, ], or Unicode characters work reliably.
+  // UTF-8 BOM ensures Windows PowerShell 5.1 reads the script as UTF-8.
+  std::string body = "\xEF\xBB\xBF";
+  body += "param([int]$TargetPid, [string]$AppDir, [int]$Relaunch)\r\n";
+  body += "$ErrorActionPreference = 'Stop'\r\n";
+  body += "try { Wait-Process -Id $TargetPid -Timeout 60 -ErrorAction SilentlyContinue } catch {}\r\n";
+  body += "$updateDir = Join-Path -Path $AppDir -ChildPath 'update'\r\n";
+  body += "$staging = Join-Path -Path $updateDir -ChildPath 'staging'\r\n";
+  body += "if (-not (Test-Path -LiteralPath $staging)) { exit 1 }\r\n";
+  body += "$copied = $false\r\n";
+  body += "for ($try = 0; $try -lt 6; $try++) {\r\n";
+  body += "  try {\r\n";
+  body += "    Get-ChildItem -LiteralPath $staging -Force | ForEach-Object {\r\n";
+  body += "      Copy-Item -LiteralPath $_.FullName -Destination $AppDir -Recurse -Force\r\n";
+  body += "    }\r\n";
+  body += "    $copied = $true\r\n";
+  body += "    break\r\n";
+  body += "  } catch {\r\n";
+  body += "    Start-Sleep -Seconds 1\r\n";
+  body += "  }\r\n";
+  body += "}\r\n";
+  body += "if (-not $copied) { exit 1 }\r\n";
+  body += "$delList = Join-Path -Path $updateDir -ChildPath 'delete.txt'\r\n";
+  body += "if (Test-Path -LiteralPath $delList) {\r\n";
+  body += "  Get-Content -LiteralPath $delList -Encoding UTF8 | ForEach-Object {\r\n";
+  body += "    $rel = $_.Trim()\r\n";
+  body += "    if ($rel -and ($rel -notmatch '(\\.\\.|^[\\\\/]|:)')) {\r\n";
+  body += "      $target = Join-Path -Path $AppDir -ChildPath $rel\r\n";
+  body += "      Remove-Item -LiteralPath $target -Force -ErrorAction SilentlyContinue\r\n";
+  body += "    }\r\n";
+  body += "  }\r\n";
+  body += "  Remove-Item -LiteralPath $delList -Force -ErrorAction SilentlyContinue\r\n";
+  body += "}\r\n";
+  body += "Remove-Item -LiteralPath (Join-Path -Path $updateDir -ChildPath 'ready.txt') -Force -ErrorAction SilentlyContinue\r\n";
+  body += "Remove-Item -LiteralPath $staging -Recurse -Force -ErrorAction SilentlyContinue\r\n";
+  body += "if ($Relaunch -ne 0) {\r\n";
+  body += "  $exe = Join-Path -Path $AppDir -ChildPath 'Snap2Excel-PP.exe'\r\n";
+  body += "  if (Test-Path -LiteralPath $exe) { Start-Process -FilePath $exe -WorkingDirectory $AppDir }\r\n";
+  body += "}\r\n";
+  body += "Remove-Item -LiteralPath $PSCommandPath -Force -ErrorAction SilentlyContinue\r\n";
   if (!writeFileAtomic(script, body)) return false;
 
-  std::wstring cmd = L"cmd.exe /d /c \"\"" + script + L"\" " + std::to_wstring(pid) + L"\"";
+  std::wstring cmd =
+      L"powershell.exe -NoProfile -NonInteractive -WindowStyle Hidden -ExecutionPolicy Bypass -File " +
+      quoteWin32Arg(script) + L" " + std::to_wstring(pid) + L" " + quoteWin32Arg(dir) + L" " +
+      (relaunch ? L"1" : L"0");
   std::vector<wchar_t> cmdline(cmd.begin(), cmd.end());
   cmdline.push_back(0);
   STARTUPINFOW si{};

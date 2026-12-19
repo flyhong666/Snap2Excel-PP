@@ -29,6 +29,7 @@
 #include <vector>
 
 #include "doc_converter.h"
+#include "crash_dump.h"
 #include "logger.h"
 #include "mineru_vlm.h"
 #include "model_fetch.h"
@@ -240,6 +241,7 @@ int main(int argc, char** argv) {
     if (args.logLevel.empty()) logCfg.fileLevel = tr::LogLevel::Debug;
   }
   tr::initLogger(logCfg);
+  tr::installCrashDumpHandler(L"cli", tr::exeDir() + L"\\logs");
   struct LogShutdown {
     ~LogShutdown() { tr::shutdownLogger(); }
   } logGuard;

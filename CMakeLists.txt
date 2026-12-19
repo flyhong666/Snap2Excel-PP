@@ -1,143 +1,120 @@
 cmake_minimum_required(VERSION 3.20)
-project(Snap2Excel-PP C CXX)
+project(Snap2Excel-PP LANGUAGES C CXX)
+
+if(NOT MSVC)
+  message(FATAL_ERROR "Snap2Excel-PP requires MSVC (x64) on Windows.")
+endif()
 
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
+set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded")
 
-# Dependencies are vendored under third_party/:
-#   third_party/onnxruntime     - ONNX Runtime DirectML 1.24.4 + DirectML 1.15.4
-#   third_party/openvino        - Optional OpenVINO C CPU runtime (dynamically loaded for det/cell)
-#   third_party/opencv5_install - OpenCV 5.0.0 static build (core/geometry/imgproc/imgcodecs)
-#   third_party/clipper.{hpp,cpp} - Clipper 6.4.2 (pyclipper's copy, for DB unclip parity)
-set(ORT_ROOT "${CMAKE_CURRENT_SOURCE_DIR}/third_party/onnxruntime")
-set(OPENVINO_ROOT "${CMAKE_CURRENT_SOURCE_DIR}/third_party/openvino")
-set(OPENCV_ROOT "${CMAKE_CURRENT_SOURCE_DIR}/third_party/opencv5_install")
-set(PDFIUM_ROOT "${CMAKE_CURRENT_SOURCE_DIR}/third_party/pdfium")
-set(LLAMA_ROOT "${CMAKE_CURRENT_SOURCE_DIR}/third_party/llama")
-set(HAS_NATIVE_LLAMA OFF)
-if (EXISTS "${LLAMA_ROOT}/include/llama.h" AND EXISTS "${LLAMA_ROOT}/include/mtmd.h" AND
-    EXISTS "${LLAMA_ROOT}/lib/llama.lib" AND EXISTS "${LLAMA_ROOT}/lib/mtmd.lib")
-  set(HAS_NATIVE_LLAMA ON)
-  message(STATUS "Enabling native in-process llama.cpp VLM backend from ${LLAMA_ROOT}")
-endif()
-
-# resources/app.rc embeds resources/app.manifest (UTF-8 active code page). Point the
-# resource compiler at the resources dir so it can find the manifest, and link the exes
-# with /MANIFEST:NO so that embedded manifest is the only one.
-if (MSVC)
-  set(CMAKE_RC_FLAGS "${CMAKE_RC_FLAGS} /I \"${CMAKE_CURRENT_SOURCE_DIR}/resources\"")
-  set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
-  add_compile_definitions(_CRT_SECURE_NO_WARNINGS)
-endif()
-
-# Recognition core shared by the CLI and the GUI.
-add_library(table_rec_core STATIC
-  src/recognizer.cpp
-  src/mineru_table.cpp
-  src/mineru_vlm.cpp
-  src/cloud_ocr.cpp
-  src/tencent_ocr.cpp
-  src/pdf_render.cpp
-  src/pdf_text.cpp
-  src/doc_docx.cpp
-  src/doc_converter.cpp
+# Vendored third-party C/C++ objects (compiled at /W0)
+add_library(snap2excel_vendor STATIC
+  third_party/clipper.cpp
   third_party/minidocx/src/minidocx.cpp
   third_party/minidocx/3rdparty/pugixml-1.13/pugixml.cpp
-  third_party/clipper.cpp)
+  third_party/miniz/miniz.c
+  third_party/microtar/microtar.c
+)
+target_include_directories(snap2excel_vendor PUBLIC
+  "${CMAKE_SOURCE_DIR}/src"
+  "${CMAKE_SOURCE_DIR}/third_party"
+  "${CMAKE_SOURCE_DIR}/third_party/minidocx/src"
+  "${CMAKE_SOURCE_DIR}/third_party/minidocx/3rdparty/pugixml-1.13"
+  "${CMAKE_SOURCE_DIR}/third_party/miniz"
+  "${CMAKE_SOURCE_DIR}/third_party/microtar"
+)
+target_compile_definitions(snap2excel_vendor PRIVATE _CRT_SECURE_NO_WARNINGS NOMINMAX MINIZ_NO_ZLIB_APIS)
+target_compile_options(snap2excel_vendor PRIVATE /W0 /O2 /EHsc $<$<COMPILE_LANGUAGE:CXX>:/utf-8>)
 
-target_include_directories(table_rec_core PUBLIC
-  src
-  third_party
-  third_party/minidocx/src
-  third_party/minidocx/3rdparty/pugixml-1.13
-  ${ORT_ROOT}/include
-  ${OPENCV_ROOT}/include
-  ${PDFIUM_ROOT}/include)
+# Fast zero-external-DLL unit test target
+add_executable(unit_tests
+  tests/unit_tests.cpp
+  src/doc_docx.cpp
+)
+target_link_libraries(unit_tests PRIVATE snap2excel_vendor)
+target_compile_definitions(unit_tests PRIVATE _CRT_SECURE_NO_WARNINGS NOMINMAX)
+target_compile_options(unit_tests PRIVATE /W4 /WX /O2 /EHsc /utf-8)
 
-target_link_directories(table_rec_core PUBLIC
-  ${ORT_ROOT}/lib
-  ${OPENCV_ROOT}/x64/vc17/staticlib
-  ${PDFIUM_ROOT}/lib)
+# Core CLI & GUI targets (enabled when vendored ONNX/OpenCV/PDFium SDKs are present)
+if(EXISTS "${CMAKE_SOURCE_DIR}/third_party/onnxruntime/lib/onnxruntime.lib"
+   AND EXISTS "${CMAKE_SOURCE_DIR}/third_party/opencv5_install/x64/vc17/staticlib/opencv_core500.lib"
+   AND EXISTS "${CMAKE_SOURCE_DIR}/third_party/pdfium/lib/pdfium.dll.lib")
 
-target_compile_definitions(table_rec_core PUBLIC NOMINMAX)
-target_compile_options(table_rec_core PUBLIC $<$<CXX_COMPILER_ID:MSVC>:/O2>)
-set_source_files_properties(src/main.cpp src/recognizer.cpp src/mineru_table.cpp src/mineru_vlm.cpp src/cloud_ocr.cpp src/tencent_ocr.cpp src/pdf_render.cpp src/pdf_text.cpp src/doc_docx.cpp src/doc_converter.cpp
-  PROPERTIES COMPILE_OPTIONS "/utf-8;/W4;/WX")
-set_source_files_properties(third_party/clipper.cpp third_party/minidocx/src/minidocx.cpp third_party/minidocx/3rdparty/pugixml-1.13/pugixml.cpp PROPERTIES COMPILE_OPTIONS "/utf-8;/W0")
-
-target_link_libraries(table_rec_core PUBLIC
-  onnxruntime
-  opencv_imgcodecs500 opencv_imgproc500 opencv_geometry500
-  opencv_flann500 opencv_features500 opencv_core500
-  winhttp windowscodecs ole32 bcrypt runtimeobject shcore
-  libjpeg-turbo libpng zlib libclapack pdfium.dll.lib)
-
-if (HAS_NATIVE_LLAMA)
-  target_compile_definitions(table_rec_core PUBLIC SNAP2EXCEL_ENABLE_LLAMA=1)
-  target_include_directories(table_rec_core PUBLIC "${LLAMA_ROOT}/include")
-  target_link_directories(table_rec_core PUBLIC "${LLAMA_ROOT}/lib")
-  target_link_libraries(table_rec_core PUBLIC llama mtmd ggml)
-endif()
-
-add_executable(table_rec
-  src/main.cpp src/model_fetch.cpp src/mirror_fetch.cpp
-  third_party/miniz/miniz.c third_party/microtar/microtar.c
-  resources/app.rc)
-set_target_properties(table_rec PROPERTIES OUTPUT_NAME "Snap2Excel-PP-cli")
-target_compile_definitions(table_rec PRIVATE NOMINMAX)
-target_link_libraries(table_rec PRIVATE table_rec_core crypt32)
-
-add_executable(table_rec_gui WIN32
-  src/gui.cpp src/model_fetch.cpp src/mirror_fetch.cpp src/offline_bundle.cpp
-  third_party/miniz/miniz.c third_party/microtar/microtar.c
-  resources/app.rc)
-set_target_properties(table_rec_gui PROPERTIES OUTPUT_NAME "Snap2Excel-PP")
-target_compile_definitions(table_rec_gui PRIVATE UNICODE _UNICODE NOMINMAX)
-if (MSVC)
-  set_source_files_properties(third_party/miniz/miniz.c third_party/microtar/microtar.c
-    PROPERTIES COMPILE_OPTIONS "/W0")
-endif()
-set_source_files_properties(third_party/miniz/miniz.c
-  PROPERTIES COMPILE_DEFINITIONS "MINIZ_NO_ZLIB_APIS")
-set_source_files_properties(src/gui.cpp src/model_fetch.cpp src/mirror_fetch.cpp src/offline_bundle.cpp
-  PROPERTIES COMPILE_OPTIONS "/utf-8;/W4;/WX")
-target_link_libraries(table_rec_gui PRIVATE
-  table_rec_core
-  user32 gdi32 ole32 oleaut32 shell32 advapi32 comctl32 comdlg32 d2d1 dwrite windowscodecs crypt32)
-
-if (MSVC)
-  target_link_libraries(table_rec PRIVATE delayimp)
-  target_link_libraries(table_rec_gui PRIVATE delayimp)
-  set(_delay_flags "/MANIFEST:NO /WX /DELAYLOAD:onnxruntime.dll")
-  if (HAS_NATIVE_LLAMA)
-    set(_delay_flags "${_delay_flags} /DELAYLOAD:llama.dll /DELAYLOAD:mtmd.dll")
+  set(HAS_LLAMA OFF)
+  if(EXISTS "${CMAKE_SOURCE_DIR}/third_party/llama/include/llama.h"
+     AND EXISTS "${CMAKE_SOURCE_DIR}/third_party/llama/include/mtmd.h"
+     AND EXISTS "${CMAKE_SOURCE_DIR}/third_party/llama/lib/llama.lib"
+     AND EXISTS "${CMAKE_SOURCE_DIR}/third_party/llama/lib/mtmd.lib")
+    set(HAS_LLAMA ON)
   endif()
-  set_target_properties(table_rec table_rec_gui PROPERTIES LINK_FLAGS "${_delay_flags}")
-endif()
 
-set(_copy_extra_cmds "")
-if (EXISTS "${OPENVINO_ROOT}/bin")
-  list(APPEND _copy_extra_cmds
-    COMMAND ${CMAKE_COMMAND} -E copy_directory
-      "${OPENVINO_ROOT}/bin" "${CMAKE_BINARY_DIR}")
-endif()
+  set(COMMON_CORE_SRCS
+    src/model_fetch.cpp
+    src/mirror_fetch.cpp
+    src/recognizer.cpp
+    src/mineru_table.cpp
+    src/mineru_vlm.cpp
+    src/cloud_ocr.cpp
+    src/tencent_ocr.cpp
+    src/pdf_render.cpp
+    src/pdf_text.cpp
+    src/doc_docx.cpp
+    src/doc_converter.cpp
+  )
 
-add_custom_target(copy_runtime_dlls ALL
-  COMMAND ${CMAKE_COMMAND} -E copy_directory
-    "${ORT_ROOT}/bin" "${CMAKE_BINARY_DIR}"
-  ${_copy_extra_cmds}
-  COMMAND ${CMAKE_COMMAND} -E copy_if_different
-    "${PDFIUM_ROOT}/bin/pdfium.dll" "${CMAKE_BINARY_DIR}/pdfium.dll"
-  DEPENDS table_rec table_rec_gui
-  COMMENT "Copying ONNX Runtime / OpenVINO / PDFium runtime DLLs")
+  add_library(snap2excel_core STATIC ${COMMON_CORE_SRCS})
+  target_link_libraries(snap2excel_core PUBLIC snap2excel_vendor)
+  target_include_directories(snap2excel_core PUBLIC
+    "${CMAKE_SOURCE_DIR}/third_party/onnxruntime/include"
+    "${CMAKE_SOURCE_DIR}/third_party/opencv5_install/include"
+    "${CMAKE_SOURCE_DIR}/third_party/pdfium/include"
+  )
+  target_compile_definitions(snap2excel_core PUBLIC _CRT_SECURE_NO_WARNINGS NOMINMAX)
+  target_compile_options(snap2excel_core PRIVATE /W4 /WX /O2 /EHsc /utf-8)
+  if(HAS_LLAMA)
+    target_compile_definitions(snap2excel_core PUBLIC SNAP2EXCEL_ENABLE_LLAMA=1)
+    target_include_directories(snap2excel_core PUBLIC "${CMAKE_SOURCE_DIR}/third_party/llama/include")
+  endif()
 
-if (EXISTS "${LLAMA_ROOT}/bin")
-  add_custom_command(TARGET copy_runtime_dlls POST_BUILD
-    COMMAND ${CMAKE_COMMAND} -E copy_directory "${LLAMA_ROOT}/bin" "${CMAKE_BINARY_DIR}/llama"
-    COMMAND ${CMAKE_COMMAND} -E copy_if_different "${LLAMA_ROOT}/bin/ggml.dll"      "${CMAKE_BINARY_DIR}/ggml.dll"
-    COMMAND ${CMAKE_COMMAND} -E copy_if_different "${LLAMA_ROOT}/bin/ggml-base.dll" "${CMAKE_BINARY_DIR}/ggml-base.dll"
-    COMMAND ${CMAKE_COMMAND} -E copy_if_different "${LLAMA_ROOT}/bin/libomp.dll"    "${CMAKE_BINARY_DIR}/libomp.dll"
-    COMMAND ${CMAKE_COMMAND} -E copy_if_different "${LLAMA_ROOT}/bin/llama.dll"     "${CMAKE_BINARY_DIR}/llama.dll"
-    COMMAND ${CMAKE_COMMAND} -E copy_if_different "${LLAMA_ROOT}/bin/mtmd.dll"      "${CMAKE_BINARY_DIR}/mtmd.dll"
-    COMMENT "Copying llama.cpp VLM runtime binaries")
+  set(COMMON_LIB_DIRS
+    "${CMAKE_SOURCE_DIR}/third_party/onnxruntime/lib"
+    "${CMAKE_SOURCE_DIR}/third_party/opencv5_install/x64/vc17/staticlib"
+    "${CMAKE_SOURCE_DIR}/third_party/pdfium/lib"
+  )
+  set(COMMON_LIBS
+    onnxruntime.lib
+    opencv_imgcodecs500.lib opencv_imgproc500.lib opencv_geometry500.lib
+    opencv_flann500.lib opencv_features500.lib opencv_core500.lib
+    libjpeg-turbo.lib libpng.lib zlib.lib libclapack.lib
+    winhttp.lib windowscodecs.lib bcrypt.lib crypt32.lib
+    user32.lib gdi32.lib ole32.lib oleaut32.lib shell32.lib advapi32.lib
+    runtimeobject.lib shcore.lib pdfium.dll.lib delayimp.lib
+  )
+  set(COMMON_LINK_OPTS /MANIFEST:NO /WX /DELAYLOAD:onnxruntime.dll)
+  if(HAS_LLAMA)
+    list(APPEND COMMON_LIB_DIRS "${CMAKE_SOURCE_DIR}/third_party/llama/lib")
+    list(APPEND COMMON_LIBS llama.lib mtmd.lib ggml.lib)
+    list(APPEND COMMON_LINK_OPTS /DELAYLOAD:llama.dll /DELAYLOAD:mtmd.dll)
+  endif()
+
+  # CLI executable
+  add_executable(Snap2Excel-PP-cli src/main.cpp resources/app.rc)
+  target_include_directories(Snap2Excel-PP-cli PRIVATE "${CMAKE_SOURCE_DIR}/resources")
+  target_link_libraries(Snap2Excel-PP-cli PRIVATE snap2excel_core ${COMMON_LIBS})
+  target_link_directories(Snap2Excel-PP-cli PRIVATE ${COMMON_LIB_DIRS})
+  target_compile_options(Snap2Excel-PP-cli PRIVATE /W4 /WX /O2 /EHsc /utf-8)
+  target_link_options(Snap2Excel-PP-cli PRIVATE ${COMMON_LINK_OPTS})
+
+  # GUI executable
+  add_executable(Snap2Excel-PP WIN32 src/gui.cpp src/offline_bundle.cpp resources/app.rc)
+  target_include_directories(Snap2Excel-PP PRIVATE "${CMAKE_SOURCE_DIR}/resources")
+  target_compile_definitions(Snap2Excel-PP PRIVATE UNICODE _UNICODE)
+  target_link_libraries(Snap2Excel-PP PRIVATE
+    snap2excel_core ${COMMON_LIBS} comctl32.lib comdlg32.lib d2d1.lib dwrite.lib
+  )
+  target_link_directories(Snap2Excel-PP PRIVATE ${COMMON_LIB_DIRS})
+  target_compile_options(Snap2Excel-PP PRIVATE /W4 /WX /O2 /EHsc /utf-8)
+  target_link_options(Snap2Excel-PP PRIVATE /SUBSYSTEM:WINDOWS ${COMMON_LINK_OPTS})
 endif()

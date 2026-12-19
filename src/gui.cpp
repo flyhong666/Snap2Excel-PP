@@ -56,6 +56,7 @@
 
 #include <nlohmann/json.hpp>
 
+#include "crash_dump.h"
 #include "logger.h"
 #include "image_decode.h"
 #include "mineru_vlm.h"
@@ -19485,6 +19486,7 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR lpCmdLine, int nCmdSho
       logCfg.fileLevel = tr::detail::parseLogLevel(wideToUtf8(logLevelArg), tr::LogLevel::Info);
     }
     tr::initLogger(logCfg);
+    tr::installCrashDumpHandler(L"gui", tr::exeDir() + L"\\logs");
   }
   const bool configLoaded = tr::loadAppConfig(g_config);
   g->modelsDir = findModelsDir(lpCmdLine);
