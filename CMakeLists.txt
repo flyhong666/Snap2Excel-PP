@@ -32,8 +32,9 @@ target_compile_options(snap2excel_vendor PRIVATE /W0 /O2 /EHsc $<$<COMPILE_LANGU
 add_executable(unit_tests
   tests/unit_tests.cpp
   src/doc_docx.cpp
+  src/github_direct.cpp
 )
-target_link_libraries(unit_tests PRIVATE snap2excel_vendor)
+target_link_libraries(unit_tests PRIVATE snap2excel_vendor winhttp.lib ws2_32.lib secur32.lib crypt32.lib)
 target_compile_definitions(unit_tests PRIVATE _CRT_SECURE_NO_WARNINGS NOMINMAX)
 target_compile_options(unit_tests PRIVATE /W4 /WX /O2 /EHsc /utf-8)
 
@@ -53,6 +54,7 @@ if(EXISTS "${CMAKE_SOURCE_DIR}/third_party/onnxruntime/lib/onnxruntime.lib"
   set(COMMON_CORE_SRCS
     src/model_fetch.cpp
     src/mirror_fetch.cpp
+    src/github_direct.cpp
     src/recognizer.cpp
     src/mineru_table.cpp
     src/mineru_vlm.cpp
@@ -88,7 +90,7 @@ if(EXISTS "${CMAKE_SOURCE_DIR}/third_party/onnxruntime/lib/onnxruntime.lib"
     opencv_imgcodecs500.lib opencv_imgproc500.lib opencv_geometry500.lib
     opencv_flann500.lib opencv_features500.lib opencv_core500.lib
     libjpeg-turbo.lib libpng.lib zlib.lib libclapack.lib
-    winhttp.lib windowscodecs.lib bcrypt.lib crypt32.lib
+    winhttp.lib ws2_32.lib secur32.lib windowscodecs.lib bcrypt.lib crypt32.lib
     user32.lib gdi32.lib ole32.lib oleaut32.lib shell32.lib advapi32.lib
     runtimeobject.lib shcore.lib pdfium.dll.lib delayimp.lib
   )

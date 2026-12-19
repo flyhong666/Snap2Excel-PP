@@ -10,6 +10,7 @@
 
 #include "doc_docx.h"
 #include "export_formats.h"
+#include "github_direct.h"
 #include "xlsx.h"
 
 namespace {
@@ -174,14 +175,95 @@ void testDocxTableAndChartOoxml() {
   CHECK(bytes.find("word/embeddings/Microsoft_Excel_Worksheet1.xlsx") != std::string::npos);
   CHECK(bytes.find("footer1.xml") == std::string::npos);
 }
+void testGithubDirectHostMatching() {
+  CHECK(tr::isGithubDirectHost(L"github.com"));
+  CHECK(tr::isGithubDirectHost(L"GitHub.COM"));
+  CHECK(tr::isGithubDirectHost(L"api.github.com"));
+  CHECK(tr::isGithubDirectHost(L"codeload.github.com"));
+  CHECK(tr::isGithubDirectHost(L"release-assets.githubusercontent.com"));
+  CHECK(tr::isGithubDirectHost(L"objects.githubusercontent.com"));
+  CHECK(tr::isGithubDirectHost(L"raw.githubusercontent.com"));
+  CHECK(!tr::isGithubDirectHost(L"evilgithub.com"));
+  CHECK(!tr::isGithubDirectHost(L"githubusercontent.com"));
+  CHECK(!tr::isGithubDirectHost(L"example.com"));
+
+  CHECK(tr::isGithubDirectUrl(
+      L"https://github.com/x500x/Snap2Excel-PP/releases/latest/download/update.json"));
+  CHECK(tr::isGithubDirectUrl(L"https://release-assets.githubusercontent.com/abc"));
+  CHECK(!tr::isGithubDirectUrl(L"http://github.com/x500x/Snap2Excel-PP"));
+  CHECK(!tr::isGithubDirectUrl(L"https://gh-proxy.com/https://github.com/x500x/Snap2Excel-PP"));
+}
+
+void testGithubDirectLive() {
+  const auto ips = tr::resolveGithubHostIps(L"github.com");
+  CHECK(!ips.empty());
+  if (!ips.empty()) {
+    std::printf("[LIVE] DoH github.com -> %s (%zu IPs)\n", ips[0].c_str(), ips.size());
+  }
+
+  // 1) Full manifest fetch across 302 redirects (github.com -> release-assets.githubusercontent.com)
+  tr::DirectRequestOptions opt;
+  opt.connectTimeoutMs = 6000;
+  opt.ioTimeoutMs = 8000;
+  opt.noCache = true;
+  tr::DirectResponseHeaders hdrs;
+  std::string body;
+  std::wstring err;
+  const bool ok = tr::githubDirectGetStream(
+      L"https://github.com/x500x/Snap2Excel-PP/releases/latest/download/update.json", opt,
+      [&](const tr::DirectResponseHeaders& h, std::wstring& /*e*/) {
+        hdrs = h;
+        return h.status == 200;
+      },
+      [&](const char* data, size_t len, std::wstring& /*e*/) {
+        body.append(data, len);
+        return true;
+      },
+      err);
+  CHECK(ok);
+  CHECK(hdrs.status == 200);
+  CHECK(body.find("\"version\"") != std::string::npos);
+  CHECK(body.find("\"sha256\"") != std::string::npos);
+  std::printf("[LIVE] update.json: status=%d bytes=%zu\n", hdrs.status, body.size());
+
+  // 2) Range request (206 Partial Content) over empty-SNI SChannel TLS
+  opt.rangeHeader = L"Range: bytes=0-63\r\n";
+  tr::DirectResponseHeaders rHdrs;
+  std::string rBody;
+  std::wstring rErr;
+  const bool rok = tr::githubDirectGetStream(
+      L"https://github.com/x500x/Snap2Excel-PP/releases/latest/download/update.json", opt,
+      [&](const tr::DirectResponseHeaders& h, std::wstring& /*e*/) {
+        rHdrs = h;
+        return h.status == 206;
+      },
+      [&](const char* data, size_t len, std::wstring& /*e*/) {
+        rBody.append(data, len);
+        return true;
+      },
+      rErr);
+  CHECK(rok);
+  CHECK(rHdrs.status == 206);
+  CHECK(rBody.size() == 64);
+  CHECK(!rHdrs.contentRange.empty());
+  CHECK(body.size() >= 64 && rBody == body.substr(0, 64));
+  std::printf("[LIVE] Range 0-63: status=%d bytes=%zu match=%d\n", rHdrs.status, rBody.size(),
+              (int)(body.size() >= 64 && rBody == body.substr(0, 64)));
+}
 
 }  // namespace
 
-int main() {
+int main(int argc, char** argv) {
   testSmartNumberParsing();
   testXlsxGenerationAndSheetNames();
   testMarkdownAndTextExport();
   testDocxTableAndChartOoxml();
+  testGithubDirectHostMatching();
+  for (int i = 1; i < argc; ++i) {
+    if (std::string(argv[i]) == "--live-github") {
+      testGithubDirectLive();
+    }
+  }
   std::printf("Unit tests complete: %d passed, %d failed\n", gPassed, gFailed);
   return gFailed == 0 ? 0 : 1;
 }

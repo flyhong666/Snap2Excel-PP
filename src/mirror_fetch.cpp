@@ -1,4 +1,5 @@
 #include "mirror_fetch.h"
+#include "github_direct.h"
 
 #ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
@@ -54,6 +55,7 @@ const MirrorNode kMirrors[] = {
 
 struct Candidate {
   std::wstring url;
+  bool useGithubDirect = false;  // Watt Toolkit style empty-SNI direct TLS to GitHub
 };
 
 bool isGithubDownloadUrl(const std::wstring& url) {
@@ -70,9 +72,13 @@ bool isGithubDownloadUrl(const std::wstring& url) {
 
 std::vector<Candidate> candidatesFor(const std::wstring& url) {
   std::vector<Candidate> candidates;
-  candidates.push_back({url});
+  // 1) Built-in Watt Toolkit style empty-SNI direct connection to GitHub (authoritative).
+  if (isGithubDirectUrl(url)) candidates.push_back({url, true});
+  // 2) Standard WinHTTP direct connection (honours system/VPN proxy if configured).
+  candidates.push_back({url, false});
+  // 3) Third-party prefix mirrors as fallback / speed peers.
   for (const MirrorNode& mirror : kMirrors)
-    candidates.push_back({std::wstring(mirror.prefix) + url});
+    candidates.push_back({std::wstring(mirror.prefix) + url, false});
   return candidates;
 }
 
@@ -597,12 +603,179 @@ bool httpFetchToMemory(const std::wstring& url, const std::atomic<bool>* cancel,
   }
   return true;
 }
+bool looksLikeHtmlType(std::wstring type) {
+  for (wchar_t& c : type) c = (wchar_t)towlower(c);
+  return type.find(L"text/html") != std::wstring::npos;
+}
+
+bool hasUnwantedEncodingValue(std::wstring encoding) {
+  for (wchar_t& c : encoding) c = (wchar_t)towlower(c);
+  return !encoding.empty() && encoding != L"identity";
+}
+
+// Fetch a small manifest directly from GitHub via the built-in Watt Toolkit style
+// empty-SNI SChannel TLS path (authoritative because the certificate is verified
+// against the real GitHub hostname).
+bool githubDirectFetchToMemory(const std::wstring& url, const std::atomic<bool>* cancel,
+                               std::string& out, std::wstring& error, size_t maxBytes = 8u << 20,
+                               DirectAbortGroup* abortGroup = nullptr) {
+  out.clear();
+  DirectRequestOptions opt;
+  opt.connectTimeoutMs = 4000;
+  opt.ioTimeoutMs = 6000;
+  opt.noCache = true;
+  opt.cancel = cancel;
+  opt.abortGroup = abortGroup;
+
+  const bool ok = githubDirectGetStream(
+      url, opt,
+      [&](const DirectResponseHeaders& hdrs, std::wstring& hdrErr) -> bool {
+        if (hdrs.status != 200) {
+          hdrErr = L"下载失败（HTTP " + std::to_wstring(hdrs.status) + L"）";
+          return false;
+        }
+        if (looksLikeHtmlType(hdrs.contentType)) {
+          hdrErr = L"下载地址返回了网页而不是文件";
+          return false;
+        }
+        if (hasUnwantedEncodingValue(hdrs.contentEncoding)) {
+          hdrErr = L"下载地址返回了压缩内容";
+          return false;
+        }
+        if (hdrs.contentLength > (long long)maxBytes) {
+          hdrErr = L"更新清单体积异常";
+          return false;
+        }
+        if (hdrs.contentLength > 0) out.reserve((size_t)hdrs.contentLength);
+        return true;
+      },
+      [&](const char* data, size_t len, std::wstring& chunkErr) -> bool {
+        if (out.size() + len > maxBytes) {
+          out.clear();
+          chunkErr = L"更新清单体积异常";
+          return false;
+        }
+        out.append(data, len);
+        return true;
+      },
+      error);
+  if (!ok) {
+    out.clear();
+    return false;
+  }
+  if (out.empty()) {
+    error = L"下载内容为空";
+    return false;
+  }
+  return true;
+}
+
+// Single-stream download over the built-in Watt Toolkit style empty-SNI direct path.
+bool httpDownloadGithubDirect(const std::wstring& url, const std::wstring& destPath,
+                              const std::atomic<bool>* cancel,
+                              const std::function<void(int)>& onPct, std::wstring& error,
+                              bool quick, bool resumable) {
+  long long resumeFrom = 0;
+  if (resumable) {
+    long long size = 0;
+    if (fileSizeOf(destPath, size)) resumeFrom = size;
+  }
+
+  DirectRequestOptions opt;
+  opt.connectTimeoutMs = quick ? 4000 : 10000;
+  opt.ioTimeoutMs = quick ? 6000 : 30000;
+  opt.noCache = quick;
+  opt.cancel = cancel;
+  if (resumeFrom > 0) {
+    opt.rangeHeader = L"Range: bytes=" + std::to_wstring(resumeFrom) + L"-\r\n";
+  }
+
+  HANDLE file = INVALID_HANDLE_VALUE;
+  bool alreadyComplete = false;
+  unsigned long long total = 0;
+  unsigned long long received = 0;
+  Clock::time_point lastProgress{};
+  int lastPercent = -2;
+  auto emitPct = [&](bool force) {
+    if (!onPct) return;
+    const int pct = total ? (int)(received * 100 / total) : -1;
+    const Clock::time_point now = Clock::now();
+    if (!force && pct == lastPercent) return;
+    if (!force && lastPercent != -2 && pct < 100 &&
+        now - lastProgress < std::chrono::milliseconds(100))
+      return;
+    lastProgress = now;
+    lastPercent = pct;
+    onPct(pct);
+  };
+
+  const bool ok = githubDirectGetStream(
+      url, opt,
+      [&](const DirectResponseHeaders& hdrs, std::wstring& hdrErr) -> bool {
+        if (hdrs.status == 416) {
+          alreadyComplete = true;
+          return false;
+        }
+        const bool partial = resumeFrom > 0 && hdrs.status == 206;
+        if (hdrs.status != 200 && !partial) {
+          hdrErr = L"下载失败（HTTP " + std::to_wstring(hdrs.status) + L"）";
+          return false;
+        }
+        if (looksLikeHtmlType(hdrs.contentType)) {
+          hdrErr = L"下载地址返回了网页而不是文件";
+          return false;
+        }
+        if (hasUnwantedEncodingValue(hdrs.contentEncoding)) {
+          hdrErr = L"下载地址返回了压缩内容";
+          return false;
+        }
+        if (hdrs.contentLength >= 0) {
+          total = partial ? (unsigned long long)resumeFrom + (unsigned long long)hdrs.contentLength
+                          : (unsigned long long)hdrs.contentLength;
+        }
+        file = CreateFileW(destPath.c_str(), GENERIC_WRITE, 0, nullptr,
+                           partial ? OPEN_ALWAYS : CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+        if (file == INVALID_HANDLE_VALUE) {
+          hdrErr = L"无法写入下载文件（磁盘/权限？）";
+          return false;
+        }
+        if (partial) {
+          LARGE_INTEGER offset{};
+          offset.QuadPart = resumeFrom;
+          if (!SetFilePointerEx(file, offset, nullptr, FILE_BEGIN)) {
+            CloseHandle(file);
+            file = INVALID_HANDLE_VALUE;
+            hdrErr = L"无法写入下载文件（磁盘/权限？）";
+            return false;
+          }
+          received = (unsigned long long)resumeFrom;
+        }
+        return true;
+      },
+      [&](const char* data, size_t len, std::wstring& chunkErr) -> bool {
+        DWORD written = 0;
+        if (!WriteFile(file, data, (DWORD)len, &written, nullptr) || written != len) {
+          chunkErr = L"写入下载文件失败";
+          return false;
+        }
+        received += len;
+        emitPct(false);
+        return true;
+      },
+      error);
+
+  if (file != INVALID_HANDLE_VALUE) CloseHandle(file);
+  if (alreadyComplete) return true;
+  if (ok) emitPct(true);
+  if (!ok && !resumable) DeleteFileW(destPath.c_str());
+  return ok;
+}
 
 // A manifest is a trusted input (it names the update package and its hash), so it must not
-// be taken from a single third-party proxy. github.com is authoritative on its own; a
-// mirror's copy is accepted only when another independent mirror returns identical bytes.
-// Both sources start together, so a slow direct connection does not delay the mirrors, and
-// whichever trusted answer arrives first wins.
+// be taken from a single third-party proxy. Direct github.com (both built-in Watt Toolkit
+// empty-SNI direct and standard WinHTTP direct) is authoritative on its own; a mirror's copy
+// is accepted only when another independent mirror returns identical bytes.
+// All sources start together, so whichever trusted answer arrives first wins.
 bool downloadTrusted(const std::vector<Candidate>& candidates, const std::wstring& destPath,
                      const std::atomic<bool>* cancel, std::wstring& error) {
   struct TrustedState {
@@ -610,56 +783,63 @@ bool downloadTrusted(const std::vector<Candidate>& candidates, const std::wstrin
     std::condition_variable done;
     std::vector<bool> ok;
     std::vector<std::string> bodies;
-    size_t completedCount = 0;  // mirrors that finished
+    size_t completedCount = 0;
     size_t successCount = 0;
-    bool directDone = false;
     bool haveDirect = false;
     std::string directBody;
     bool haveAgreement = false;
     std::string agreed;
     std::atomic<bool> stop{false};
     AbortGroup abortGroup;
+    DirectAbortGroup directAbortGroup;
   };
   auto state = std::make_shared<TrustedState>();
   state->ok.assign(candidates.size(), false);
   state->bodies.resize(candidates.size());
 
+  // Direct sources sit at the front of `candidates` (Watt Toolkit direct + WinHTTP direct).
+  std::vector<bool> isDirect(candidates.size(), false);
+  for (size_t i = 0; i < candidates.size(); ++i) {
+    isDirect[i] = candidates[i].useGithubDirect || isGithubDownloadUrl(candidates[i].url);
+  }
+
   std::vector<std::thread> threads;
   threads.reserve(candidates.size());
-  threads.emplace_back([state, url = candidates[0].url] {
-    std::wstring directError;
-    std::string body;
-    const bool ok = httpFetchToMemory(url, &state->stop, body, directError, 8u << 20, &state->abortGroup);
-    {
-      std::lock_guard<std::mutex> lock(state->mutex);
-      state->directDone = true;
-      if (ok && !body.empty() && !state->haveAgreement && !state->haveDirect) {
-        state->directBody = std::move(body);
-        state->haveDirect = true;
-        state->stop = true;
-      }
-    }
-    state->done.notify_all();
-  });
-  for (size_t i = 1; i < candidates.size(); ++i) {
-    threads.emplace_back([state, i, url = candidates[i].url] {
-      std::wstring mirrorError;
+  for (size_t i = 0; i < candidates.size(); ++i) {
+    const bool direct = isDirect[i];
+    const bool useSniBypass = candidates[i].useGithubDirect;
+    threads.emplace_back([state, i, direct, useSniBypass, isDirect, url = candidates[i].url] {
+      std::wstring fetchError;
       std::string body;
-      const bool ok = httpFetchToMemory(url, &state->stop, body, mirrorError, 8u << 20, &state->abortGroup);
+      const bool ok =
+          useSniBypass
+              ? githubDirectFetchToMemory(url, &state->stop, body, fetchError, 8u << 20,
+                                          &state->directAbortGroup)
+              : httpFetchToMemory(url, &state->stop, body, fetchError, 8u << 20,
+                                  &state->abortGroup);
       {
         std::lock_guard<std::mutex> lock(state->mutex);
         ++state->completedCount;
         if (ok && !body.empty()) {
-          state->ok[i] = true;
-          state->bodies[i] = std::move(body);
-          ++state->successCount;
-          if (!state->haveAgreement && !state->haveDirect) {
-            for (size_t j = 1; j < state->ok.size(); ++j) {
-              if (j != i && state->ok[j] && state->bodies[j] == state->bodies[i]) {
-                state->agreed = state->bodies[i];
-                state->haveAgreement = true;
-                state->stop = true;
-                break;
+          if (direct) {
+            if (!state->haveAgreement && !state->haveDirect) {
+              state->directBody = std::move(body);
+              state->haveDirect = true;
+              state->stop = true;
+            }
+          } else {
+            state->ok[i] = true;
+            state->bodies[i] = std::move(body);
+            ++state->successCount;
+            if (!state->haveAgreement && !state->haveDirect) {
+              for (size_t j = 0; j < state->ok.size(); ++j) {
+                if (j != i && !isDirect[j] && state->ok[j] &&
+                    state->bodies[j] == state->bodies[i]) {
+                  state->agreed = state->bodies[i];
+                  state->haveAgreement = true;
+                  state->stop = true;
+                  break;
+                }
               }
             }
           }
@@ -678,7 +858,7 @@ bool downloadTrusted(const std::vector<Candidate>& candidates, const std::wstrin
     std::unique_lock<std::mutex> lock(state->mutex);
     const Clock::time_point deadline = Clock::now() + std::chrono::seconds(10);
     while (!state->haveDirect && !state->haveAgreement &&
-           !(state->directDone && state->completedCount == candidates.size() - 1)) {
+           state->completedCount < candidates.size()) {
       if (cancel && cancel->load()) break;
       if (Clock::now() >= deadline) break;
       state->done.wait_for(lock, std::chrono::milliseconds(100));
@@ -691,6 +871,7 @@ bool downloadTrusted(const std::vector<Candidate>& candidates, const std::wstrin
   }
   state->stop = true;
   state->abortGroup.abortAll();
+  state->directAbortGroup.abortAll();
   for (auto& thread : threads) {
     if (thread.joinable()) thread.join();
   }
@@ -738,7 +919,90 @@ struct ProbeState {
   size_t rangedCount = 0;
   std::atomic<bool> stop{false};
   AbortGroup abortGroup;
+  DirectAbortGroup directAbortGroup;
 };
+
+ProbeResult probeGithubDirect(const std::wstring& url, const std::atomic<bool>* stop,
+                              size_t probeLength, DirectAbortGroup* abortGroup = nullptr) {
+  ProbeResult result;
+  if (stop && stop->load()) {
+    result.error = L"已取消";
+    return result;
+  }
+  DirectRequestOptions opt;
+  opt.connectTimeoutMs = 2500;
+  opt.ioTimeoutMs = 2500;
+  opt.rangeHeader = L"Range: bytes=0-" + std::to_wstring(probeLength - 1) + L"\r\n";
+  opt.cancel = stop;
+  opt.abortGroup = abortGroup;
+
+  const Clock::time_point start = Clock::now();
+  const Clock::time_point deadline = start + std::chrono::seconds(3);
+  long long want = (long long)probeLength;
+  long long got = 0;
+  std::wstring streamErr;
+
+  const bool ok = githubDirectGetStream(
+      url, opt,
+      [&](const DirectResponseHeaders& hdrs, std::wstring& hdrErr) -> bool {
+        if (hdrs.status == 206) {
+          result.ranged = true;
+          long long begin = 0, end = 0, total = -1;
+          if (hdrs.contentRange.empty() ||
+              !parseContentRange(hdrs.contentRange, begin, end, total) || begin != 0 ||
+              total <= 0) {
+            hdrErr = L"直连返回的分段信息无效";
+            return false;
+          }
+          result.total = total;
+        } else if (hdrs.status == 200) {
+          result.total = hdrs.contentLength;
+          if (result.total < 0) {
+            hdrErr = L"直连未返回文件大小";
+            return false;
+          }
+        } else {
+          hdrErr = L"HTTP " + std::to_wstring(hdrs.status);
+          return false;
+        }
+        if (looksLikeHtmlType(hdrs.contentType)) {
+          hdrErr = L"直连返回了网页而不是文件";
+          return false;
+        }
+        if (hasUnwantedEncodingValue(hdrs.contentEncoding)) {
+          hdrErr = L"直连返回了压缩内容";
+          return false;
+        }
+        want = (std::min)((long long)probeLength, result.total);
+        return true;
+      },
+      [&](const char* /*data*/, size_t len, std::wstring& chunkErr) -> bool {
+        if (Clock::now() > deadline) {
+          chunkErr = L"直连响应过慢";
+          return false;
+        }
+        got += (long long)len;
+        if (got >= want) {
+          got = want;
+          return false;  // stop cleanly with empty chunkErr
+        }
+        return true;
+      },
+      streamErr);
+
+  if (!ok) {
+    result.error = streamErr.empty() ? L"直连探测失败" : streamErr;
+    return result;
+  }
+  if (got < want) {
+    result.error = L"直连返回的数据不完整";
+    return result;
+  }
+  const double seconds = std::chrono::duration<double>(Clock::now() - start).count();
+  result.ok = true;
+  result.bytesPerSecond = seconds > 0.0 ? (double)got / seconds : 0.0;
+  return result;
+}
 
 // Download the first `probeLength` bytes of the real file. This both measures throughput
 // and reveals the total size (from Content-Range) without a separate test asset.
@@ -826,6 +1090,7 @@ ProbeResult probeMirror(const std::wstring& url, const std::atomic<bool>* stop,
 
 struct RankedMirror {
   std::wstring url;
+  bool useGithubDirect = false;
   double bytesPerSecond = 0.0;
   bool ranged = false;
   long long total = -1;
@@ -874,6 +1139,119 @@ long long chooseSegmentSize(long long total) {
   if (size > 4 * mib) size = 4 * mib;
   size = (size / mib) * mib;
   return size < mib ? mib : size;
+}
+
+// Download [begin, end] of `url` into `path` via the built-in Watt Toolkit style
+// empty-SNI direct path, appending after whatever is already there.
+bool fetchRangeGithubDirect(const std::wstring& url, long long begin, long long end,
+                            const std::wstring& path, const std::atomic<bool>* cancel,
+                            const std::atomic<bool>* stop, long long expectedTotal,
+                            std::atomic<long long>& done, const std::function<void()>& onBytes,
+                            std::wstring& error) {
+  long long existing = 0;
+  if (!fileSizeOf(path, existing)) existing = 0;
+  const long long from = begin + existing;
+  if (from > end) return true;
+
+  std::atomic<bool> combinedCancel{false};
+  auto checkStopped = [&]() -> bool {
+    if ((cancel && cancel->load()) || (stop && stop->load())) {
+      combinedCancel = true;
+      return true;
+    }
+    return false;
+  };
+
+  DirectRequestOptions opt;
+  opt.connectTimeoutMs = 10000;
+  opt.ioTimeoutMs = 30000;
+  opt.rangeHeader = L"Range: bytes=" + std::to_wstring(from) + L"-" + std::to_wstring(end) + L"\r\n";
+  opt.cancel = cancel ? cancel : stop;
+
+  HANDLE file = INVALID_HANDLE_VALUE;
+  bool alreadyAtEnd = false;
+  const long long want = end - from + 1;
+  long long got = 0;
+
+  const bool ok = githubDirectGetStream(
+      url, opt,
+      [&](const DirectResponseHeaders& hdrs, std::wstring& hdrErr) -> bool {
+        if (checkStopped()) {
+          hdrErr = L"已取消";
+          return false;
+        }
+        if (hdrs.status == 416) {
+          alreadyAtEnd = (existing == end - begin + 1);
+          if (!alreadyAtEnd) hdrErr = L"直连不支持分段下载（HTTP 416）";
+          return false;
+        }
+        if (hdrs.status != 206) {
+          hdrErr = L"直连不支持分段下载（HTTP " + std::to_wstring(hdrs.status) + L"）";
+          return false;
+        }
+        if (looksLikeHtmlType(hdrs.contentType)) {
+          hdrErr = L"直连返回了网页而不是文件";
+          return false;
+        }
+        if (hasUnwantedEncodingValue(hdrs.contentEncoding)) {
+          hdrErr = L"直连返回了压缩内容";
+          return false;
+        }
+        long long rangeBegin = 0, rangeEnd = 0, total = -1;
+        if (hdrs.contentRange.empty() ||
+            !parseContentRange(hdrs.contentRange, rangeBegin, rangeEnd, total) ||
+            rangeBegin != from || rangeEnd != end || (total > 0 && total != expectedTotal)) {
+          hdrErr = L"直连返回的分段范围不正确";
+          return false;
+        }
+        if (hdrs.contentLength >= 0 && hdrs.contentLength != want) {
+          hdrErr = L"直连返回的数据长度不正确";
+          return false;
+        }
+        file = CreateFileW(path.c_str(), GENERIC_WRITE, FILE_SHARE_READ, nullptr, OPEN_ALWAYS,
+                           FILE_ATTRIBUTE_NORMAL, nullptr);
+        if (file == INVALID_HANDLE_VALUE) {
+          hdrErr = L"无法写入下载文件（磁盘/权限？）";
+          return false;
+        }
+        LARGE_INTEGER offset{};
+        offset.QuadPart = existing;
+        if (!SetFilePointerEx(file, offset, nullptr, FILE_BEGIN)) {
+          CloseHandle(file);
+          file = INVALID_HANDLE_VALUE;
+          hdrErr = L"无法写入下载文件（磁盘/权限？）";
+          return false;
+        }
+        return true;
+      },
+      [&](const char* data, size_t len, std::wstring& chunkErr) -> bool {
+        if (checkStopped()) {
+          chunkErr = L"已取消";
+          return false;
+        }
+        const size_t take = (size_t)(std::min<long long>)((long long)len, want - got);
+        if (take > 0) {
+          DWORD written = 0;
+          if (!WriteFile(file, data, (DWORD)take, &written, nullptr) || written != take) {
+            chunkErr = L"写入下载文件失败";
+            return false;
+          }
+          got += (long long)take;
+          done += (long long)take;
+          if (onBytes) onBytes();
+        }
+        return got < want;
+      },
+      error);
+
+  if (file != INVALID_HANDLE_VALUE) CloseHandle(file);
+  if (alreadyAtEnd) return true;
+  if (!ok) return false;
+  if (got != want) {
+    error = L"直连返回的数据不完整";
+    return false;
+  }
+  return true;
 }
 
 // Download [begin, end] of `url` into `path`, appending after whatever is already there.
@@ -1124,8 +1502,14 @@ bool downloadSegmented(const std::wstring& destPath, long long total,
             if (failures[i] < failures[mirrorIndex]) mirrorIndex = (int)i;
         }
         std::wstring rangeError;
-        if (fetchRange(mirrors[mirrorIndex].url, begin, end, partPath(destPath, part), cancel,
-                       &fatal, total, done, [&]() { reportProgress(false); }, rangeError)) {
+        const bool fetched =
+            mirrors[mirrorIndex].useGithubDirect
+                ? fetchRangeGithubDirect(mirrors[mirrorIndex].url, begin, end,
+                                         partPath(destPath, part), cancel, &fatal, total, done,
+                                         [&]() { reportProgress(false); }, rangeError)
+                : fetchRange(mirrors[mirrorIndex].url, begin, end, partPath(destPath, part), cancel,
+                             &fatal, total, done, [&]() { reportProgress(false); }, rangeError);
+        if (fetched) {
           partDone = true;
           break;
         }
@@ -1221,19 +1605,20 @@ bool downloadAcceleratedCandidates(const std::vector<Candidate>& candidates,
       std::vector<std::thread> threads;
       threads.reserve(batchEnd - batchStart);
       for (size_t i = batchStart; i < batchEnd; ++i) {
-        threads.emplace_back(
-            [state, slot = i - batchStart, url = candidates[i].url, probeLength] {
-              ProbeResult result = probeMirror(url, &state->stop, probeLength, &state->abortGroup);
-              {
-                std::lock_guard<std::mutex> lock(state->mutex);
-                state->results[slot] = std::move(result);
-                state->completed[slot] = true;
-                ++state->completedCount;
-                if (state->results[slot].ok && state->results[slot].ranged)
-                  ++state->rangedCount;
-              }
-              state->done.notify_all();
-            });
+        threads.emplace_back([state, slot = i - batchStart, cand = candidates[i], probeLength] {
+          ProbeResult result =
+              cand.useGithubDirect
+                  ? probeGithubDirect(cand.url, &state->stop, probeLength, &state->directAbortGroup)
+                  : probeMirror(cand.url, &state->stop, probeLength, &state->abortGroup);
+          {
+            std::lock_guard<std::mutex> lock(state->mutex);
+            state->results[slot] = std::move(result);
+            state->completed[slot] = true;
+            ++state->completedCount;
+            if (state->results[slot].ok && state->results[slot].ranged) ++state->rangedCount;
+          }
+          state->done.notify_all();
+        });
       }
       {
         std::unique_lock<std::mutex> lock(state->mutex);
@@ -1249,6 +1634,7 @@ bool downloadAcceleratedCandidates(const std::vector<Candidate>& candidates,
       // Abort any remaining slow/dead probe sockets immediately and join cleanly.
       state->stop = true;
       state->abortGroup.abortAll();
+      state->directAbortGroup.abortAll();
       for (auto& thread : threads) {
         if (thread.joinable()) thread.join();
       }
@@ -1270,8 +1656,8 @@ bool downloadAcceleratedCandidates(const std::vector<Candidate>& candidates,
   std::wstring firstError;
   for (size_t i = 0; i < probes.size(); ++i) {
     if (probes[i].ok) {
-      ranked.push_back(
-          {candidates[i].url, probes[i].bytesPerSecond, probes[i].ranged, probes[i].total});
+      ranked.push_back({candidates[i].url, candidates[i].useGithubDirect, probes[i].bytesPerSecond,
+                        probes[i].ranged, probes[i].total});
     } else if (firstError.empty()) {
       firstError = probes[i].error;
     }
@@ -1297,8 +1683,13 @@ bool downloadAcceleratedCandidates(const std::vector<Candidate>& candidates,
     std::wstring lastError;
     for (const RankedMirror& mirror : ranked) {
       std::wstring directError;
-      if (httpDownloadDirect(mirror.url, destPath, cancel, onPct, directError, false, resumable))
-        return true;
+      const bool ok =
+          mirror.useGithubDirect
+              ? httpDownloadGithubDirect(mirror.url, destPath, cancel, onPct, directError, false,
+                                         resumable)
+              : httpDownloadDirect(mirror.url, destPath, cancel, onPct, directError, false,
+                                   resumable);
+      if (ok) return true;
       if (cancel && cancel->load()) {
         error = L"已取消";
         return false;
@@ -1325,7 +1716,13 @@ bool downloadAcceleratedCandidates(const std::vector<Candidate>& candidates,
   std::wstring lastError = error;
   for (const RankedMirror& mirror : ranked) {
     std::wstring directError;
-    if (httpDownloadDirect(mirror.url, destPath, cancel, onPct, directError, false, resumable)) {
+    const bool ok =
+        mirror.useGithubDirect
+            ? httpDownloadGithubDirect(mirror.url, destPath, cancel, onPct, directError, false,
+                                       resumable)
+            : httpDownloadDirect(mirror.url, destPath, cancel, onPct, directError, false,
+                                 resumable);
+    if (ok) {
       removePartFiles(destPath);
       return true;
     }
@@ -1338,7 +1735,6 @@ bool downloadAcceleratedCandidates(const std::vector<Candidate>& candidates,
   error = lastError.empty() ? L"下载失败" : lastError;
   return false;
 }
-
 }  // namespace
 
 bool httpDownloadAccelerated(const std::wstring& url, const std::wstring& destPath,

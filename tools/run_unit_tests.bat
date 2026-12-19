@@ -17,5 +17,5 @@ cd /d "%~dp0.."
 if not exist build mkdir build
 if not exist build\pugixml.obj cl /nologo /std:c++17 /EHsc /MT /O2 /W0 /D_CRT_SECURE_NO_WARNINGS /DNOMINMAX /I"third_party\minidocx\3rdparty\pugixml-1.13" /Fo:build\pugixml.obj /c third_party\minidocx\3rdparty\pugixml-1.13\pugixml.cpp || exit /b 1
 if not exist build\minidocx.obj cl /nologo /std:c++17 /EHsc /MT /O2 /W0 /D_CRT_SECURE_NO_WARNINGS /DNOMINMAX /utf-8 /I"src" /I"third_party\minidocx\src" /I"third_party\minidocx\3rdparty\pugixml-1.13" /Fo:build\minidocx.obj /c third_party\minidocx\src\minidocx.cpp || exit /b 1
-cl /nologo /std:c++17 /EHsc /MT /O2 /W4 /WX /D_CRT_SECURE_NO_WARNINGS /DNOMINMAX /utf-8 /I"src" /I"third_party" /I"third_party\minidocx\src" /I"third_party\minidocx\3rdparty\pugixml-1.13" /Fo:build\ /Fe:build\unit_tests.exe tests\unit_tests.cpp src\doc_docx.cpp build\minidocx.obj build\pugixml.obj || exit /b 1
+cl /nologo /std:c++17 /EHsc /MT /O2 /W4 /WX /D_CRT_SECURE_NO_WARNINGS /DNOMINMAX /utf-8 /I"src" /I"third_party" /I"third_party\minidocx\src" /I"third_party\minidocx\3rdparty\pugixml-1.13" /Fo:build\ /Fe:build\unit_tests.exe tests\unit_tests.cpp src\doc_docx.cpp src\github_direct.cpp build\minidocx.obj build\pugixml.obj /link winhttp.lib ws2_32.lib secur32.lib crypt32.lib || exit /b 1
 build\unit_tests.exe
