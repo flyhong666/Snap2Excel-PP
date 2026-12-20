@@ -48,12 +48,24 @@ struct DocImage {
   std::string caption;
 };
 
+struct DocRun {
+  std::string text;
+  double fontSizePt = 0.0;  // 0 = inherit paragraph fontSizePt
+  bool bold = false;
+  bool italic = false;
+  bool underline = false;
+  std::string hexColor;  // optional 6-char RGB hex without '#', e.g. "1F4E79"
+};
+
 struct DocParagraph {
   std::string text;
+  std::vector<DocRun> runs;  // optional per-run styling; falls back to `text` when empty
   int headingLevel = 0;  // 0 = normal body, 1 = H1, 2 = H2, 3 = H3
   double fontSizePt = 10.5;
   bool bold = false;
   CellAlign align = CellAlign::Left;
+  double leftIndentChars = 0.0;  // > 0 => paragraph left indent in chars
+  double firstLineChars = 0.0;   // > 0 => first-line indent; < 0 => hanging indent
 };
 
 struct DocTable {

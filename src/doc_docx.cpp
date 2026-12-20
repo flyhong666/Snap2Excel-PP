@@ -447,8 +447,15 @@ DocWriteStats writeRichDocx(const std::string& outPath, const RichDocument& doc)
   for (const DocBlock& blk : doc.blocks) {
     switch (blk.kind) {
       case DocBlock::Kind::Paragraph: {
+        bool hasRunText = false;
+        for (const auto& r : blk.para.runs) {
+          if (!ooxml::sanitizeXmlText(r.text).empty()) {
+            hasRunText = true;
+            break;
+          }
+        }
         const std::string cleanParaText = ooxml::sanitizeXmlText(blk.para.text);
-        if (cleanParaText.empty()) break;
+        if (!hasRunText && cleanParaText.empty()) break;
         docx::Paragraph p = md.AppendParagraph();
         double sz = blk.para.fontSizePt;
         bool bold = blk.para.bold;
@@ -485,18 +492,53 @@ DocWriteStats writeRichDocx(const std::string& outPath, const RichDocument& doc)
           p.SetAlignment(docx::Paragraph::Alignment::Left);
         }
 
-        // Split embedded newlines into Word line breaks
-        size_t pos = 0;
-        while (pos <= cleanParaText.size()) {
-          size_t nl = cleanParaText.find('\n', pos);
-          std::string seg = (nl == std::string::npos) ? cleanParaText.substr(pos)
-                                                      : cleanParaText.substr(pos, nl - pos);
-          if (!seg.empty() && seg.back() == '\r') seg.pop_back();
-          docx::Run run = p.AppendRun(seg, sz, "Calibri", "Microsoft YaHei");
-          if (bold) run.SetFontStyle(docx::Run::Bold);
-          if (nl != std::string::npos) run.AppendLineBreak();
-          if (nl == std::string::npos) break;
-          pos = nl + 1;
+        if (blk.para.leftIndentChars > 0.05) {
+          p.SetLeftIndentChars(blk.para.leftIndentChars);
+        }
+        if (blk.para.firstLineChars > 0.05) {
+          p.SetFirstLineChars(blk.para.firstLineChars);
+        } else if (blk.para.firstLineChars < -0.05) {
+          p.SetHangingChars(-blk.para.firstLineChars);
+        }
+
+        auto emitStyledText = [&](const std::string& rawText, double runSz, bool runBold,
+                                  bool runItalic, bool runUnderline, const std::string& hexColor) {
+          const double effSz = (runSz > 0.0) ? runSz : sz;
+          unsigned int styleBits = 0;
+          if (runBold) styleBits |= static_cast<unsigned int>(docx::Run::Bold);
+          if (runItalic) styleBits |= static_cast<unsigned int>(docx::Run::Italic);
+          if (runUnderline) styleBits |= static_cast<unsigned int>(docx::Run::Underline);
+
+          size_t pos = 0;
+          while (pos <= rawText.size()) {
+            size_t nl = rawText.find('\n', pos);
+            std::string seg = (nl == std::string::npos) ? rawText.substr(pos)
+                                                        : rawText.substr(pos, nl - pos);
+            if (!seg.empty() && seg.back() == '\r') seg.pop_back();
+            docx::Run run = p.AppendRun(seg, effSz, "Calibri", "Microsoft YaHei");
+            if (styleBits != 0) {
+              run.SetFontStyle(static_cast<docx::Run::FontStyle>(styleBits));
+            }
+            if (hexColor.size() == 6) {
+              run.SetFontColor(hexColor);
+            }
+            if (nl != std::string::npos) run.AppendLineBreak();
+            if (nl == std::string::npos) break;
+            pos = nl + 1;
+          }
+        };
+
+        if (hasRunText) {
+          for (const auto& r : blk.para.runs) {
+            const std::string cleanRun = ooxml::sanitizeXmlText(r.text);
+            if (cleanRun.empty()) continue;
+            double runSz = (r.fontSizePt > 0.0) ? r.fontSizePt : sz;
+            if (blk.para.headingLevel > 0) runSz = std::max(runSz, sz);
+            const bool runBold = (blk.para.headingLevel > 0) ? true : r.bold;
+            emitStyledText(cleanRun, runSz, runBold, r.italic, r.underline, r.hexColor);
+          }
+        } else {
+          emitStyledText(cleanParaText, sz, bold, false, false, "");
         }
         break;
       }

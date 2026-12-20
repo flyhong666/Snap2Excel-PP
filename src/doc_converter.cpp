@@ -15,6 +15,7 @@
 #include <map>
 #include <mutex>
 #include <numeric>
+#include <set>
 #include <stdexcept>
 #include <string>
 #include <utility>
@@ -232,6 +233,7 @@ struct TextLine {
   double fontSize = 10.5;
   bool bold = false;
   std::string text;
+  std::vector<DocRun> runs;
 };
 
 struct VectorBar {
@@ -1074,6 +1076,30 @@ bool hasExplicitBoldFontToken(const std::string& lowerFontName) {
   return false;
 }
 
+bool hasExplicitItalicFontToken(const std::string& lowerFontName) {
+  static const char* kItalicTokens[] = {
+      "italic", "oblique", "slanted", "-it", "_it", ",it", "boldit", "regularit",
+  };
+  for (const char* tok : kItalicTokens) {
+    if (lowerFontName.find(tok) != std::string::npos) return true;
+  }
+  return false;
+}
+
+std::string extractMeaningfulTextColorHex(FPDF_TEXTPAGE tp, int charIdx) {
+  unsigned int r = 0, g = 0, b = 0, a = 0;
+  if (!FPDFText_GetFillColor(tp, charIdx, &r, &g, &b, &a)) return {};
+  if (a < 40) return {};
+  const unsigned int maxC = std::max({r, g, b});
+  const unsigned int minC = std::min({r, g, b});
+  // Ignore default black / near-black text and invisible near-white text.
+  if (maxC < 48) return {};
+  if (minC > 235) return {};
+  // Keep colored text (chroma >= 28) or intentional mid-gray text (e.g. #595959 subtitles).
+  if ((maxC - minC) < 28 && (minC < 72 || maxC > 185)) return {};
+  return rgbToHex(r, g, b);
+}
+
 void extractPdfPageTextLines(FPDF_PAGE page, const Affine2D& ptd, std::vector<TextLine>& outLines) {
   outLines.clear();
   FPDF_TEXTPAGE tp = FPDFText_LoadPage(page);
@@ -1084,6 +1110,8 @@ void extractPdfPageTextLines(FPDF_PAGE page, const Affine2D& ptd, std::vector<Te
     RectD loose;
     double fs = 10.5;
     bool bold = false;
+    bool italic = false;
+    std::string hexColor;
     std::string s;
   };
   std::vector<RawGlyph> glyphs;
@@ -1125,18 +1153,22 @@ void extractPdfPageTextLines(FPDF_PAGE page, const Affine2D& ptd, std::vector<Te
     char fontName[128] = {};
     int fontFlags = 0;
     FPDFText_GetFontInfo(tp, i, fontName, sizeof(fontName), &fontFlags);
+    std::string fn(fontName);
+    for (char& c : fn) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+
     const int weight = FPDFText_GetFontWeight(tp, i);
     const bool forceBoldFlag = (fontFlags & 0x40000) != 0;  // PDF FontDescriptor ForceBold (bit 19)
+    const bool italicFlag = (fontFlags & 0x40) != 0;        // PDF FontDescriptor Italic (bit 7)
     bool isBold = false;
     if (weight > 0) {
       isBold = (weight >= 600) || forceBoldFlag;
     } else {
-      std::string fn(fontName);
-      for (char& c : fn) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
       isBold = forceBoldFlag || hasExplicitBoldFontToken(fn);
     }
+    const bool isItalic = italicFlag || hasExplicitItalicFontToken(fn);
+    std::string hexColor = (cp == ' ' || cp == '\t') ? std::string() : extractMeaningfulTextColorHex(tp, i);
 
-    glyphs.push_back({inkBox, looseBox, fs, isBold, cpToUtf8Doc(cp)});
+    glyphs.push_back({inkBox, looseBox, fs, isBold, isItalic, std::move(hexColor), cpToUtf8Doc(cp)});
   }
   FPDFText_ClosePage(tp);
 
@@ -1194,6 +1226,33 @@ void extractPdfPageTextLines(FPDF_PAGE page, const Affine2D& ptd, std::vector<Te
       double fsSum = 0.0;
       int boldCnt = 0;
       int nonSpace = 0;
+      auto appendToRuns = [&](const std::string& ch, double fsVal, bool bVal, bool iVal,
+                              const std::string& colVal, bool isWhitespace) {
+        if (ch.empty()) return;
+        if (isWhitespace) {
+          if (!tl.runs.empty()) {
+            tl.runs.back().text += ch;
+          }
+          return;
+        }
+        const double clampedFs = std::clamp(fsVal, 7.0, 28.0);
+        if (!tl.runs.empty()) {
+          DocRun& back = tl.runs.back();
+          if (back.bold == bVal && back.italic == iVal && back.hexColor == colVal &&
+              std::fabs(back.fontSizePt - clampedFs) <= 0.8) {
+            back.text += ch;
+            return;
+          }
+        }
+        DocRun nr;
+        nr.text = ch;
+        nr.fontSizePt = clampedFs;
+        nr.bold = bVal;
+        nr.italic = iVal;
+        nr.hexColor = colVal;
+        tl.runs.push_back(std::move(nr));
+      };
+
       for (size_t k = segStart; k < segEnd; ++k) {
         const auto& g = rl[k];
         if (k > segStart && !tl.text.empty() && tl.text.back() != ' ' && g.s != " ") {
@@ -1202,9 +1261,12 @@ void extractPdfPageTextLines(FPDF_PAGE page, const Affine2D& ptd, std::vector<Te
           const double fs = std::max(6.0, g.fs);
           if (looseGap > std::max(2.2, fs * 0.24) && inkGap > std::max(3.4, fs * 0.44)) {
             tl.text.push_back(' ');
+            appendToRuns(" ", g.fs, g.bold, g.italic, g.hexColor, /*isWhitespace=*/true);
           }
         }
         tl.text += g.s;
+        const bool isWs = (g.s == " " || g.s == "\t");
+        appendToRuns(g.s, g.fs, g.bold, g.italic, g.hexColor, isWs);
         const RectD ubox = (g.loose.w() > 0.0 && g.loose.h() > 0.0) ? g.loose : g.ink;
         if (!haveBox) {
           tl.box = ubox;
@@ -1212,10 +1274,20 @@ void extractPdfPageTextLines(FPDF_PAGE page, const Affine2D& ptd, std::vector<Te
         } else {
           tl.box = rectUnion(tl.box, ubox);
         }
-        if (g.s != " " && g.s != "\t") {
+        if (!isWs) {
           fsSum += g.fs;
           if (g.bold) ++boldCnt;
           ++nonSpace;
+        }
+      }
+      // Trim trailing whitespace on the last run so runs match trimUtf8(tl.text).
+      while (!tl.runs.empty()) {
+        std::string& rt = tl.runs.back().text;
+        while (!rt.empty() && static_cast<unsigned char>(rt.back()) <= ' ') rt.pop_back();
+        if (rt.empty()) {
+          tl.runs.pop_back();
+        } else {
+          break;
         }
       }
       tl.text = trimUtf8(tl.text);
@@ -1539,6 +1611,152 @@ void sortPageItemsReadingOrder(std::vector<PageBlockItem>& items, double pageW) 
   items = std::move(result);
 }
 
+// Normalizes a candidate running header/footer string by lowercasing ASCII, collapsing
+// whitespace, and replacing digit runs with '#' so "Page 1 of 10" and "Page 2 of 10" match.
+std::string normalizeRunningMarginText(const std::string& raw) {
+  std::string s = trimUtf8(raw);
+  if (s.empty() || countCodepoints(s) > 64) return {};
+  std::string out;
+  out.reserve(s.size());
+  bool inDigits = false;
+  bool prevSpace = false;
+  for (size_t i = 0; i < s.size(); ++i) {
+    const unsigned char c = static_cast<unsigned char>(s[i]);
+    if (c >= '0' && c <= '9') {
+      if (!inDigits) {
+        out.push_back('#');
+        inDigits = true;
+      }
+      prevSpace = false;
+    } else if (c <= ' ') {
+      inDigits = false;
+      if (!prevSpace && !out.empty()) {
+        out.push_back(' ');
+        prevSpace = true;
+      }
+    } else {
+      inDigits = false;
+      prevSpace = false;
+      out.push_back(static_cast<char>(c < 0x80 ? std::tolower(c) : c));
+    }
+  }
+  while (!out.empty() && out.back() == ' ') out.pop_back();
+  return out;
+}
+
+bool isStandalonePageNumberLine(const TextLine& tl, double pageW, double pageH) {
+  if (pageH <= 0.0 || pageW <= 0.0) return false;
+  const double cy = tl.box.cy();
+  const bool inMargin = (cy < pageH * 0.11) || (cy > pageH * 0.89);
+  if (!inMargin) return false;
+  if (tl.box.w() > pageW * 0.45) return false;
+
+  std::string s = trimUtf8(tl.text);
+  if (s.empty() || countCodepoints(s) > 24) return false;
+
+  // Strip common decorative wrappers around page numbers: "- 3 -", "— 3 —", "[3]", "(3)", "· 3 ·"
+  auto stripWrap = [](std::string& t) {
+    bool changed = true;
+    while (changed && !t.empty()) {
+      changed = false;
+      t = trimUtf8(t);
+      if (t.size() >= 2 &&
+          ((t.front() == '-' && t.back() == '-') || (t.front() == '[' && t.back() == ']') ||
+           (t.front() == '(' && t.back() == ')') || (t.front() == '|' && t.back() == '|'))) {
+        t = t.substr(1, t.size() - 2);
+        changed = true;
+      } else if (t.size() >= 6 &&
+                 ((t.substr(0, 3) == "\xE2\x80\x94" && t.substr(t.size() - 3) == "\xE2\x80\x94") ||
+                  (t.substr(0, 3) == "\xE2\x80\x93" && t.substr(t.size() - 3) == "\xE2\x80\x93"))) {
+        t = t.substr(3, t.size() - 6);
+        changed = true;
+      } else if (t.size() >= 4 &&
+                 t.substr(0, 2) == "\xC2\xB7" && t.substr(t.size() - 2) == "\xC2\xB7") {
+        t = t.substr(2, t.size() - 4);
+        changed = true;
+      }
+    }
+    t = trimUtf8(t);
+  };
+  stripWrap(s);
+  if (s.empty()) return false;
+
+  auto isDigits1To4 = [](const std::string& t) {
+    if (t.empty() || t.size() > 4) return false;
+    for (unsigned char c : t) {
+      if (c < '0' || c > '9') return false;
+    }
+    return true;
+  };
+  if (isDigits1To4(s)) return true;
+
+  // "3 / 10" or "3/10"
+  const size_t slash = s.find('/');
+  if (slash != std::string::npos) {
+    const std::string left = trimUtf8(s.substr(0, slash));
+    const std::string right = trimUtf8(s.substr(slash + 1));
+    if (isDigits1To4(left) && isDigits1To4(right)) return true;
+  }
+
+  // English: "Page 3", "Page 3 of 10", "P. 3", "p.3"
+  std::string lower;
+  lower.reserve(s.size());
+  for (unsigned char c : s) {
+    lower.push_back(static_cast<char>(c < 0x80 ? std::tolower(c) : c));
+  }
+  auto checkPagePrefix = [&](const std::string& pref) {
+    if (lower.size() <= pref.size() || lower.compare(0, pref.size(), pref) != 0) return false;
+    std::string rest = trimUtf8(lower.substr(pref.size()));
+    if (isDigits1To4(rest)) return true;
+    const size_t ofPos = rest.find(" of ");
+    if (ofPos != std::string::npos) {
+      return isDigits1To4(trimUtf8(rest.substr(0, ofPos))) &&
+             isDigits1To4(trimUtf8(rest.substr(ofPos + 4)));
+    }
+    const size_t slPos = rest.find('/');
+    if (slPos != std::string::npos) {
+      return isDigits1To4(trimUtf8(rest.substr(0, slPos))) &&
+             isDigits1To4(trimUtf8(rest.substr(slPos + 1)));
+    }
+    return false;
+  };
+  if (checkPagePrefix("page ") || checkPagePrefix("p. ") || checkPagePrefix("p.")) return true;
+
+  // Chinese: "第 3 页", "第3页 共10页", "第3页/共10页"
+  const std::string kDi = "\xE7\xAC\xAC";     // 第
+  const std::string kYe = "\xE9\xA1\xB5";     // 页
+  if (s.size() > kDi.size() + kYe.size() && s.compare(0, kDi.size(), kDi) == 0) {
+    const size_t yePos = s.find(kYe, kDi.size());
+    if (yePos != std::string::npos) {
+      const std::string numPart = trimUtf8(s.substr(kDi.size(), yePos - kDi.size()));
+      if (isDigits1To4(numPart)) {
+        const std::string tail = trimUtf8(s.substr(yePos + kYe.size()));
+        if (tail.empty() || countCodepoints(tail) <= 10) return true;
+      }
+    }
+  }
+  return false;
+}
+
+void appendRunsCoalesced(std::vector<DocRun>& dst, const std::vector<DocRun>& src, bool addSpace) {
+  if (src.empty()) return;
+  if (addSpace && !dst.empty()) {
+    dst.back().text.push_back(' ');
+  }
+  for (const auto& r : src) {
+    if (r.text.empty()) continue;
+    if (!dst.empty()) {
+      DocRun& back = dst.back();
+      if (back.bold == r.bold && back.italic == r.italic && back.underline == r.underline &&
+          back.hexColor == r.hexColor && std::fabs(back.fontSizePt - r.fontSizePt) <= 0.8) {
+        back.text += r.text;
+        continue;
+      }
+    }
+    dst.push_back(r);
+  }
+}
+
 // Emits clustered headings & body paragraphs, grouping lines within the same X-column so
 // multi-column document pages maintain natural column-wise paragraph coherence.
 void buildParagraphBlocks(const std::vector<TextLine>& lines, double pageW,
@@ -1595,6 +1813,13 @@ void buildParagraphBlocks(const std::vector<TextLine>& lines, double pageW,
     blk.para.bold = first.bold || (heading > 0);
     blk.para.align = isCentered ? CellAlign::Center : CellAlign::Left;
     blk.para.text = first.text;
+    if (!first.runs.empty()) {
+      blk.para.runs = first.runs;
+    }
+    if (heading == 0 && !isCentered && startsWithListMarker(first.text)) {
+      blk.para.leftIndentChars = 2.0;
+      blk.para.firstLineChars = -2.0;
+    }
 
     RectD paraBox = first.box;
     double curBottom = first.box.y1;
@@ -1615,16 +1840,31 @@ void buildParagraphBlocks(const std::vector<TextLine>& lines, double pageW,
         }
         if (std::fabs(nxt.box.x0 - colLeft) > lineUnit * 3.5) break;
         if (std::fabs(nxt.fontSize - first.fontSize) > std::max(1.8, first.fontSize * 0.16)) break;
-        if (nxt.bold != first.bold) break;
+        const bool curTailBold = !blk.para.runs.empty() ? blk.para.runs.back().bold : first.bold;
+        const bool nxtHeadBold = !nxt.runs.empty() ? nxt.runs.front().bold : nxt.bold;
+        if (nxt.bold != first.bold && nxtHeadBold != curTailBold) break;
         if (startsWithListMarker(nxt.text)) break;
         if (isCaptionLine(nxt.text) && countCodepoints(nxt.text) <= 45) break;
 
+        bool needSpace = false;
         if (!blk.para.text.empty() && !nxt.text.empty()) {
           const unsigned char lastCh = static_cast<unsigned char>(blk.para.text.back());
           const unsigned char firstCh = static_cast<unsigned char>(nxt.text.front());
-          if (lastCh < 0x80 && firstCh < 0x80 && lastCh != '-') blk.para.text.push_back(' ');
+          if (lastCh < 0x80 && firstCh < 0x80 && lastCh != '-') needSpace = true;
         }
+        if (needSpace) blk.para.text.push_back(' ');
         blk.para.text += nxt.text;
+        if (!blk.para.runs.empty()) {
+          if (!nxt.runs.empty()) {
+            appendRunsCoalesced(blk.para.runs, nxt.runs, needSpace);
+          } else {
+            DocRun fallbackRun;
+            fallbackRun.text = nxt.text;
+            fallbackRun.fontSizePt = std::clamp(nxt.fontSize, 8.0, 26.0);
+            fallbackRun.bold = nxt.bold;
+            appendRunsCoalesced(blk.para.runs, {fallbackRun}, needSpace);
+          }
+        }
         paraBox = rectUnion(paraBox, nxt.box);
         curBottom = std::max(curBottom, nxt.box.y1);
         colRight = std::max(colRight, nxt.box.x1);
@@ -1933,6 +2173,7 @@ void processRasterPage(const cv::Mat& pageBgrIn, const DocConvertOptions& opt,
   // 5) Remaining OCR lines outside tables & graphics become headings / paragraphs
   std::vector<TextLine> bodyLines;
   for (const auto& tl : ocrLines) {
+    if (isStandalonePageNumberLine(tl, static_cast<double>(W), static_cast<double>(H))) continue;
     bool covered = false;
     for (const auto& gr : graphicRects) {
       if (rectOverlapRatio(tl.box, gr) > 0.45) {
@@ -2023,10 +2264,11 @@ DocWriteStats convertDocumentToDocx(const std::string& inputPath, const std::str
         TR_LOG_WARN("docx", "optional layoutDet model load failed (unknown exception)");
       }
     }
-    if (!dirs.det.empty() || dirs.useTencentOcr || dirs.useCloudOcr) {
+    if (!dirs.det.empty() || dirs.useTencentOcr || dirs.useCloudOcr ||
+        isMinerUVlmAlgorithm(dirs.tableAlgorithm)) {
       ModelDirs tableDirs = dirs;
       tableDirs.cleanup = ImageCleanupConfig{};  // pageBgr is already cleaned if active
-      tableDirs.tableAlgorithm = TableAlgorithm::SelfDeveloped;
+      // Respect caller's tableAlgorithm (defaults to Auto: wired -> built-in -> VLM fallback)
       tableRec = std::make_unique<Recognizer>(tableDirs, provision, /*multiTable=*/true);
     }
   };
@@ -2079,6 +2321,64 @@ DocWriteStats convertDocumentToDocx(const std::string& inputPath, const std::str
       }
     } docGuard{rawDoc};
 
+    // Lightweight multi-page pre-pass to cache electronic PDF text lines and detect
+    // repeating running headers/footers in the top/bottom 11% margin zones.
+    struct CachedPdfPageText {
+      bool loaded = false;
+      double pageW = 595.0;
+      double pageH = 842.0;
+      std::vector<TextLine> lines;
+    };
+    std::vector<CachedPdfPageText> cachedPageTexts(pages.size());
+    std::set<std::string> repeatingHeaders;
+    std::set<std::string> repeatingFooters;
+    if (rawDoc && effOpt.pdf.textLayer && pages.size() >= 2) {
+      std::map<std::string, int> topPageCounts;
+      std::map<std::string, int> botPageCounts;
+      for (size_t pi = 0; pi < pages.size(); ++pi) {
+        checkCancel();
+        const int page0 = pages[pi];
+        const bool cleanupThisPage =
+            dirs.cleanup.isActive() &&
+            (dirs.cleanup.applyToAllPdfPages || dirs.cleanup.targetPdfPage < 0 ||
+             dirs.cleanup.targetPdfPage == page0);
+        if (cleanupThisPage) continue;
+        std::lock_guard<std::mutex> lock(pdfiumMutex());
+        FPDF_PAGE page = FPDF_LoadPage(rawDoc, page0);
+        if (!page) continue;
+        auto& cp = cachedPageTexts[pi];
+        cp.pageW = std::max(1.0, static_cast<double>(FPDF_GetPageWidthF(page)));
+        cp.pageH = std::max(1.0, static_cast<double>(FPDF_GetPageHeightF(page)));
+        const Affine2D ptd = buildPageToDisplay(page, cp.pageW, cp.pageH);
+        extractPdfPageTextLines(page, ptd, cp.lines);
+        cp.loaded = true;
+        FPDF_ClosePage(page);
+
+        std::set<std::string> pageTopKeys;
+        std::set<std::string> pageBotKeys;
+        for (const auto& tl : cp.lines) {
+          if (tl.box.h() > cp.pageH * 0.05) continue;
+          const double cy = tl.box.cy();
+          const bool isTop = cy < cp.pageH * 0.11;
+          const bool isBot = cy > cp.pageH * 0.89;
+          if (!isTop && !isBot) continue;
+          const std::string key = normalizeRunningMarginText(tl.text);
+          if (key.empty()) continue;
+          if (isTop) pageTopKeys.insert(key);
+          if (isBot) pageBotKeys.insert(key);
+        }
+        for (const auto& k : pageTopKeys) ++topPageCounts[k];
+        for (const auto& k : pageBotKeys) ++botPageCounts[k];
+      }
+      const int minRepeat = static_cast<int>(std::max<size_t>(2, (pages.size() + 1) / 2));
+      for (const auto& kv : topPageCounts) {
+        if (kv.second >= minRepeat) repeatingHeaders.insert(kv.first);
+      }
+      for (const auto& kv : botPageCounts) {
+        if (kv.second >= minRepeat) repeatingFooters.insert(kv.first);
+      }
+    }
+
     for (size_t pi = 0; pi < pages.size(); ++pi) {
       checkCancel();
       const int page0 = pages[pi];
@@ -2115,7 +2415,11 @@ DocWriteStats convertDocumentToDocx(const std::string& inputPath, const std::str
           pageH = std::max(1.0, static_cast<double>(FPDF_GetPageHeightF(page)));
           const Affine2D ptd = buildPageToDisplay(page, pageW, pageH);
 
-          extractPdfPageTextLines(page, ptd, pdfLines);
+          if (cachedPageTexts[pi].loaded) {
+            pdfLines = std::move(cachedPageTexts[pi].lines);
+          } else {
+            extractPdfPageTextLines(page, ptd, pdfLines);
+          }
           extractPdfSinglePageTablesLocked(page, page1, &extractedTables);
 
           const int objCount = FPDFPage_CountObjects(page);
@@ -2392,6 +2696,24 @@ DocWriteStats convertDocumentToDocx(const std::string& inputPath, const std::str
               if (rectOverlapRatio(tl.box, gr) > 0.45) {
                 covered = true;
                 break;
+              }
+            }
+          }
+          if (!covered) {
+            if (isStandalonePageNumberLine(tl, pageW, pageH)) {
+              covered = true;
+            } else if ((!repeatingHeaders.empty() || !repeatingFooters.empty()) &&
+                       tl.box.h() <= pageH * 0.05) {
+              const double cy = tl.box.cy();
+              const bool isTop = cy < pageH * 0.11;
+              const bool isBot = cy > pageH * 0.89;
+              if (isTop || isBot) {
+                const std::string key = normalizeRunningMarginText(tl.text);
+                if (!key.empty() &&
+                    ((isTop && repeatingHeaders.count(key) > 0) ||
+                     (isBot && repeatingFooters.count(key) > 0))) {
+                  covered = true;
+                }
               }
             }
           }

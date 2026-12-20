@@ -135,6 +135,27 @@ void testDocxTableAndChartOoxml() {
     doc.blocks.push_back(std::move(h));
   }
   {
+    tr::DocBlock p;
+    p.kind = tr::DocBlock::Kind::Paragraph;
+    p.para.text = "Note: Revenue grew 18% YoY.";
+    p.para.fontSizePt = 10.5;
+    p.para.runs = {
+        {"Note: ", 10.5, true, false, false, "1F4E79"},
+        {"Revenue grew ", 10.5, false, false, false, ""},
+        {"18% YoY.", 10.5, false, true, true, "C00000"},
+    };
+    doc.blocks.push_back(std::move(p));
+  }
+  {
+    tr::DocBlock li;
+    li.kind = tr::DocBlock::Kind::Paragraph;
+    li.para.text = "1. Key highlight item with hanging indent";
+    li.para.fontSizePt = 10.5;
+    li.para.leftIndentChars = 2.0;
+    li.para.firstLineChars = -2.0;
+    doc.blocks.push_back(std::move(li));
+  }
+  {
     tr::DocBlock t;
     t.kind = tr::DocBlock::Kind::Table;
     t.table.grid = {
@@ -164,6 +185,7 @@ void testDocxTableAndChartOoxml() {
 
   tr::DocWriteStats stats = tr::writeRichDocx(docxPath, doc);
   CHECK(stats.headings == 1);
+  CHECK(stats.paragraphs == 2);
   CHECK(stats.tables == 1);
   CHECK(stats.editableCharts == 1);
 
