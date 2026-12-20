@@ -35,16 +35,16 @@
     light: {
       src: "assets/screenshot-light.png",
       fallback: `${RAW_BASE}screenshot-light.png`,
-      file: "测试图.png · 43×15",
-      caption: "亮色界面：43 行 × 15 列销售明细表，右侧还原合并表头与区域分组。",
-      alt: "Snap2Excel-PP 亮色界面：左侧识别配置、中间 43×15 表格预览、右侧识别结果",
+      file: "电子流水 PDF · 自动选择",
+      caption: "亮色界面（v1.3.4）：默认「自动选择」模式，电子 PDF 秒级直提并在状态栏显示实际命中引擎。",
+      alt: "Snap2Excel-PP v1.3.4 亮色界面：默认自动选择模式、中间电子 PDF 预览、右侧类 Excel 表格结果",
     },
     dark: {
       src: "assets/screenshot-dark.png",
       fallback: `${RAW_BASE}screenshot-dark.png`,
-      file: "测试图.png · 暗色主题",
-      caption: "暗色主题默认跟随 Windows 系统，也可在标题栏手动切换。",
-      alt: "Snap2Excel-PP 暗色界面：暗色主题下的 43×15 表格识别结果",
+      file: "电子流水 PDF · 暗色主题",
+      caption: "暗色界面（v1.3.4）：暗色主题默认跟随 Windows 系统，也可在标题栏一键切换。",
+      alt: "Snap2Excel-PP v1.3.4 暗色界面：暗色主题下的自动选择模式与表格识别结果",
     },
     cleanup: {
       src: "assets/cleanup-editor.png",
