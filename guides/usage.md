@@ -11,7 +11,7 @@ GUI 不需要提前手动下模型。首次点击「开始识别」时，程序�
 离线环境或给独立 CLI 预下载模型：
 
 ```bat
-rem 本地 OCR 与表格模型（自研算法和 MinerU v4.4.1 共用）
+rem 本地 OCR 与表格模型（内置引擎和 MinerU v4.4.1 共用）
 python tools\fetch_models.py
 
 rem 仅下载默认推荐模型组合
@@ -55,7 +55,7 @@ Snap2Excel-PP.exe --models models
 
 1. 点 **打开文件**、按 `Ctrl+V` 粘贴截图，或直接把单个/多个图片、PDF 或整个文件夹拖进中间预览区（多文件/文件夹自动加入批量识别队列）。
 2. 在左侧选择识别配置：
-   - 识别算法：默认 `self`（自研算法），也可切换 `MinerU v4.4.1`、`MinerU2.5-Pro Standard` 或 `MinerU2.5-Pro Advanced`。
+   - 识别算法：默认 `auto`（自动选择，推荐：电子 PDF 直提、常规表走内置引擎、疑难表自动切换 MinerU / VLM 兜底），也可手动切换 `内置引擎（PP-OCR）`、`MinerU v4.4.1`、`MinerU2.5-Pro Standard` 或 `MinerU2.5-Pro Advanced`；识别完成后状态栏会显示本次实际命中的引擎。
    - OCR 推理设备：`自动`（有 CUDA 12 EP 和 N 卡时优先 CUDA，否则走 OpenVINO FP32 + ONNX Runtime CPU）、`仅 GPU`（主包内置 DirectML，装了 `Snap2Excel-PP-cuda-ocr.zip` 后 N 卡走 CUDA 12）、`仅 CPU`（FP32 精度）。
    - VLM 推理设备（选 Standard / Advanced 时显示）：主包内置 Vulkan 和 CPU，装了 `Snap2Excel-PP-cuda-vlm.zip` 后 N 卡走 CUDA 12。
    - 文本来源与模型组合：默认离线本地模型，可随时点 **恢复推荐方案** 重置。
@@ -94,7 +94,7 @@ Snap2Excel-PP.exe --models models
 3. 预览区顶部选项：
    - 页码：1-based 范围，如 `1-3,5`、`2-`，留空识别全部；
    - 仅当前页：把范围设为当前页，再点恢复全部；
-   - 文本层：电子版 PDF 优先读原生文本层（`self` / `mineru-standard` 下有效，3 页约 0.1 秒），关闭则强制渲染后 OCR；
+   - 文本层：电子版 PDF 优先读原生文本层（`auto` / `self` / `mineru-standard` 下有效，3 页约 0.1 秒），关闭则强制渲染后 OCR；
    - 跨页合并：拼接连续页上的同结构表格并去掉重复表头，结构不同的表拆为独立工作表；
    - 去页眉脚：合并时过滤页码、打印时间等页眉页脚行。
 4. 加密 PDF 会弹窗要求输入密码，密码仅用于本次打开，不写磁盘。
@@ -191,9 +191,11 @@ Snap2Excel-PP-cli.exe a.png b.png --models models
 
 - `--styled`：导出时将数字/百分比/金额写成数值单元格，加细边框、表头底色和对齐（默认关闭，保证逐格文本与参考文件一致）。
 - `--grid-sensitivity auto|standard|adaptive|high`：网格线检测灵敏度，默认 `auto`。
+- `--doc`：整页文档转 Word（`.docx`），自动还原内嵌表格（跟随 `--algorithm`，默认 `auto`）、字级粗斜体/颜色样式、列表悬挂缩进、多页页眉页脚与页码过滤及可编辑图表（可配 `--no-editable-charts`）。
 - `--no-auto-download`：关闭缺失模型自动下载。
 - 识别算法：
-  - `--algorithm self`：自研流水线；
+  - `--algorithm auto`（默认推荐）：自动选择（电子 PDF 直提、常规表走内置引擎、疑难表自动 VLM 兜底）；
+  - `--algorithm self`：内置引擎（PP-OCR + 单元格检测 + 网格重建）；
   - `--algorithm mineru`（或 `--mineru`）：MinerU v4.4.1 C++ 移植；
   - `--algorithm standard`（或 `--mineru-standard`）：电子 PDF 走文本层，其余走 MinerU2.5-Pro VLM；
   - `--algorithm advanced`（或 `--mineru-advanced`）：全部走 VLM。

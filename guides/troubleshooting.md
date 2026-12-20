@@ -63,7 +63,7 @@ Windows 10 1803+ / Windows 11 x64。发布包自带全部运行时 DLL，不需�
 | 无法读取 PDF：`<原因>` | 文件损坏或 PDFium 加载失败 | 用 PDF 阅读器确认文件正常，必要时重导出 |
 | PDF 页码范围无效：`<原因>` | 超出总页数或语法错 | 用 `1-3,5`、`2-` 这类 1-based 格式 |
 | MinerU VLM 模型不可用 / VLM 下载失败 | 未下 MinerU2.5-Pro GGUF，或网络/磁盘空间不足 | 联网自动下载，或跑 `python tools\fetch_llama.py --backend vulkan --download-model` |
-| 缺少 llama.cpp 运行时（llama.dll / mtmd.dll / ggml*.dll） | 压缩包没解压完整或只拷了 exe | 完整解压发布包（含 `llama\` 目录），或切回自研 / MinerU v4.4.1 / 腾讯云 |
+| 缺少 llama.cpp 运行时（llama.dll / mtmd.dll / ggml*.dll） | 压缩包没解压完整或只拷了 exe | 完整解压发布包（含 `llama\` 目录），或切回内置引擎 / MinerU v4.4.1 / 腾讯云 |
 | 扫描件红/蓝印章或平铺水印导致漏识/错识 | 印章或水印压住文字和框线 | 点预览区 **清理** 用去章 / 去水印处理后再识；印章完全不透明压死笔画时建议用电子版 PDF |
 | 导出失败 / cannot write xlsx | 路径不可写或文件被 Excel/WPS 占着 | 关掉占用文件或换保存路径 |
 | 程序目录缺少本地推理组件 `onnxruntime.dll` | 没完整解压或只拷了 exe | 完整解压整个发布包 |

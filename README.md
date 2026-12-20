@@ -43,7 +43,7 @@ Windows x64 离线表格识别工具（C++17 / Win32 / Direct2D），把图片�
 
 ![多页 PDF 预览与跨页合并](assets/pdf-workflow.png)
 
-上图为 3 页加密网银回单 PDF：预览区底部可翻页或输入页码跳转，顶部可设页码范围、仅当前页、文本层、跨页合并与去页眉脚；右侧把三页合并为 52 行 × 7 列的单张表。电子版 PDF 在 `self` 和 `mineru-standard` 下直接读文本层，扫描件或 `mineru` / `mineru-advanced` 会渲染后走 OCR / VLM。
+上图为 3 页加密网银回单 PDF：预览区底部可翻页或输入页码跳转，顶部可设页码范围、仅当前页、文本层、跨页合并与去页眉脚；右侧把三页合并为 52 行 × 7 列的单张表。电子版 PDF 在 `auto`、`self` 和 `mineru-standard` 下直接读文本层，扫描件或 `mineru` / `mineru-advanced` 会渲染后走 OCR / VLM。
 
 ## 合并单元格效果
 
@@ -55,7 +55,8 @@ Windows x64 离线表格识别工具（C++17 / Win32 / Direct2D），把图片�
 
 | 算法 | 说明 | 适用场景 |
 | --- | --- | --- |
-| 自研算法（`self`，默认） | `PP-LCNet_x1_0_doc_ori` + `PP-DocLayout_plus-L` + PP-OCRv6 + `SLANeXt` / `SLANet_plus` + RT-DETR + CV 网格重建 | 日常截图、密集表、超长表、三线表 / 无线表、电子/扫描 PDF |
+| 自动选择（`auto`，默认推荐） | 电子 PDF 优先直提，常规表走内置引擎，疑难/低置信度表自动触发 MinerU / 本地 VLM 兜底 | 绝大多数日常截图、扫描件与混合 PDF 场景 |
+| 内置引擎（`self`） | `PP-LCNet_x1_0_doc_ori` + `PP-DocLayout_plus-L` + PP-OCRv6 + `SLANeXt` / `SLANet_plus` + RT-DETR + CV 网格重建 | 追求快速稳定的常规截图、密集表、超长表、三线表 / 无线表 |
 | MinerU v4.4.1（`mineru`） | MinerU PP-OCR 表格流水线 C++ 移植 | 常规有线表，或需要与 MinerU 原版逻辑对照时 |
 | MinerU2.5-Pro Standard（`mineru-standard`） | 电子 PDF 走文本层，复杂图片和扫描件走 1.2B VLM | 电子 PDF 与扫描件混合场景 |
 | MinerU2.5-Pro Advanced（`mineru-advanced`） | 图片与 PDF 全部走 1.2B VLM | 跨栏混排或传统网格模型拆不开的异形表 |
@@ -96,7 +97,7 @@ Snap2Excel-PP.exe --models models --image table.png --run 1 --styled --export re
 Snap2Excel-PP.exe --models models --config profile.json --image table.png --run 1 --export result.xlsx
 ```
 
-批量清单处理与整页转 Word（`--doc`）用的独立 `Snap2Excel-PP-cli.exe` 可从源码编译（示例：`Snap2Excel-PP-cli.exe --doc report.pdf --out report.docx`），详见 [使用指南](guides/usage.md)。
+批量清单处理与整页转 Word（`--doc`，支持 `Auto` 内嵌表格识别、字级富文本样式/列表缩进与多页页眉页脚过滤）用的独立 `Snap2Excel-PP-cli.exe` 可从源码编译（示例：`Snap2Excel-PP-cli.exe --doc report.pdf --out report.docx`），详见 [使用指南](guides/usage.md)。
 
 ## 相关文档
 

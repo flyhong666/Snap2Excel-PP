@@ -181,10 +181,10 @@
           <div class="engine-nav" role="tablist" aria-label="识别引擎列表">
             <button type="button" class="engine-btn active" data-engine="self" role="tab" aria-selected="true">
               <div class="engine-btn-top">
-                <span class="engine-name">自研算法</span>
-                <span class="tag-default">默认</span>
+                <span class="engine-name">自动选择 / 内置引擎</span>
+                <span class="tag-default">默认推荐</span>
               </div>
-              <span class="engine-brief">PP-OCRv6 + SLANet_plus + RT-DETR + CV 网格重建</span>
+              <span class="engine-brief">电子 PDF 直提 + 内置引擎 + 疑难表自动 VLM 兜底</span>
             </button>
 
             <button type="button" class="engine-btn" data-engine="mineru" role="tab" aria-selected="false">
@@ -216,11 +216,11 @@
             <!-- Panel: self -->
             <div class="engine-panel active" id="engine-self" role="tabpanel">
               <div class="engine-panel-head">
-                <h3>自研流水线（<code>self</code>）</h3>
-                <span class="engine-pill">默认引擎</span>
+                <h3>自动选择（<code>auto</code>）与内置引擎（<code>self</code>）</h3>
+                <span class="engine-pill">默认推荐</span>
               </div>
               <p class="engine-desc">
-                默认引擎，结合结构模型预测与原图 CV 网格重建，覆盖常规截图、超长有线表、无线表 / 三线表、窄列、复选框与多行中文单元格。
+                默认开启「自动选择」：电子 PDF 优先直提文本层，常规截图与表格由内置引擎（PP-OCRv6 + SLANet_plus / SLANeXt + RT-DETR + CV 网格重建）高速完成，遇到无框/倾斜/低置信度疑难表自动切换 MinerU / 本地 VLM 兜底；也可手动锁定纯内置引擎（<code>self</code>）。
               </p>
               <dl class="spec-dl">
                 <div><dt>默认模型</dt><dd><code>PP-OCRv6_medium_det</code> · <code>PP-OCRv6_small_rec</code> · <code>SLANet_plus</code> · <code>RT-DETR-L</code></dd></div>
@@ -236,7 +236,7 @@
                 <span class="engine-pill">独立流水线</span>
               </div>
               <p class="engine-desc">
-                将 MinerU v4.4.1 的 PP-OCR 表格流水线（<code>SLANet_plus</code> TableMatch + 有线表 TableRecover + 跨格文本切分）移植为 C++，与自研规则隔离。
+                将 MinerU v4.4.1 的 PP-OCR 表格流水线（<code>SLANet_plus</code> TableMatch + 有线表 TableRecover + 跨格文本切分）移植为 C++，与内置引擎规则隔离。
               </p>
               <dl class="spec-dl">
                 <div><dt>适用场景</dt><dd>常规密集有线表，或需要与 MinerU 原版逻辑对照的任务</dd></div>
