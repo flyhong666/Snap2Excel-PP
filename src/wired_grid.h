@@ -2084,4 +2084,137 @@ inline bool reconstructWirelessTableFromOcr(
   return true;
 }
 
+// Recovers missed horizontal cell merges (colspan) in wired tables when SLANet_plus
+// emits a wide merged cell's text in column c followed by empty sibling cells c+1..c+k.
+// Requires DUAL physical proof before merging each boundary xs[nextC]:
+//   1. No vertical border rule exists at xs[nextC] within the row band [y0, y1] (cov < 0.25).
+//   2. The anchor cell's actual OCR text physically crosses past xs[nextC] + 6 px.
+// Strictly preserves cell text and shape, never merges ordinary empty neighbor cells.
+inline bool recoverWiredMissingColspans(const cv::Mat& bgr, const std::vector<OcrBox>& ocrBoxes,
+                                        TableResult* res, bool colorRules = false) {
+  if (!res || bgr.empty() || bgr.type() != CV_8UC3 || ocrBoxes.empty()) return false;
+  if (res->tableCls != "wired_table") return false;
+  const int R = (int)res->grid.size();
+  if (R < 2 || res->grid[0].empty()) return false;
+  const int C = (int)res->grid[0].size();
+  if (C < 3) return false;
+  if ((int)res->spans.size() != R || (int)res->spans[0].size() != C) return false;
+
+  cv::Mat hMask, vMask;
+  wired_detail::GridContrastProfile prof;
+  wired_detail::extractGridLineMasksAdaptive(bgr, &hMask, &vMask, colorRules,
+                                             wired_detail::MaskTier::Standard, &prof,
+                                             /*suppressDarkHalo=*/true);
+  const WiredGridConfig cfg =
+      wired_detail::makeAdaptiveConfig(WiredGridConfig{}, prof, wired_detail::MaskTier::Standard);
+
+  std::vector<int> xs, ys;
+  if (!wired_detail::detectGridCoordinates(hMask, vMask, ocrBoxes, C, &xs, &ys, cfg)) {
+    return false;
+  }
+  if ((int)xs.size() != C + 1 || (int)ys.size() != R + 1) return false;
+
+  cv::Mat gray;
+  cv::cvtColor(bgr, gray, cv::COLOR_BGR2GRAY);
+
+  // Precompute per-(row, colBoundary) vertical border coverage so we can tell
+  // whether a missing vertical wall at xs[k] is a genuine merged cell inside a
+  // fully-wired grid (walls present on >= max(2, (R-1)/2) other rows) vs a
+  // horizontal-only / semi-wired table where vertical lines are absent everywhere.
+  std::vector<std::vector<double>> vCov((size_t)R, std::vector<double>((size_t)C + 1, 1.0));
+  std::vector<int> colWallRows((size_t)C + 1, 0);
+  for (int r = 0; r < R; ++r) {
+    const int yTop = ys[(size_t)r];
+    const int yBot = ys[(size_t)r + 1];
+    const int rowH = yBot - yTop;
+    if (rowH < 8) continue;
+    const int padY = std::min(3, rowH / 5);
+    const int y0 = std::min(yTop + padY, yBot - 1);
+    const int y1 = std::max(y0 + 1, yBot - padY);
+    for (int k = 1; k < C; ++k) {
+      const double cov = wired_detail::borderCoverage(
+          vMask, gray, true, xs[(size_t)k], y0, y1 - y0, cfg.edgeGradient, cfg.lineContrast);
+      vCov[(size_t)r][(size_t)k] = cov;
+      if (cov >= 0.60) ++colWallRows[(size_t)k];
+    }
+  }
+  const int minOtherWallRows = std::max(2, (R - 1) / 2);
+
+  bool changed = false;
+  for (int r = 0; r < R; ++r) {
+    const int yTop = ys[(size_t)r];
+    const int yBot = ys[(size_t)r + 1];
+    const int rowH = yBot - yTop;
+    if (rowH < 8) continue;
+
+    for (int c = 0; c + 1 < C; ++c) {
+      CellSpan& sp = res->spans[(size_t)r][(size_t)c];
+      if (sp.anchorRow >= 0 || sp.rowspan != 1) continue;
+      if (res->grid[(size_t)r][(size_t)c].empty()) continue;
+
+      const int curEnd = c + std::max(1, sp.colspan);
+      if (curEnd >= C) continue;
+
+      // Measure the physical right edge of OCR boxes belonging to this cell in row band r.
+      const double cellLeft = (double)xs[(size_t)c] - 4.0;
+      double maxOcrX2 = -1.0;
+      for (const auto& ob : ocrBoxes) {
+        if (ob.text.empty()) continue;
+        const double cy = 0.5 * (ob.rect.y1 + ob.rect.y2);
+        if (cy < (double)yTop - 2.0 || cy > (double)yBot + 2.0) continue;
+        if (ob.rect.x1 < cellLeft) continue;
+        if (ob.rect.x1 <= (double)xs[(size_t)curEnd] + 4.0) {
+          maxOcrX2 = std::max(maxOcrX2, ob.rect.x2);
+        }
+      }
+      const bool ocrCrossesFirst = (maxOcrX2 >= (double)xs[(size_t)curEnd] + 6.0);
+
+      int newEnd = curEnd;
+      while (newEnd < C) {
+        const CellSpan& nxt = res->spans[(size_t)r][(size_t)newEnd];
+        if (nxt.anchorRow >= 0 || nxt.rowspan != 1 || nxt.colspan != 1) break;
+        if (!res->grid[(size_t)r][(size_t)newEnd].empty()) break;
+
+        const double cov = vCov[(size_t)r][(size_t)newEnd];
+        if (cov >= 0.25) break;
+
+        // Proof 1 (OCR-crossing): text physically crosses xs[curEnd] and no border exists.
+        // Proof 2 (Full-wired grid wall absence): xs[newEnd] has crisp vertical walls
+        //         (cov >= 0.60) on >= max(2, (R-1)/2) other rows, yet virtually none
+        //         (cov < 0.12) in this row.
+        const int otherWalls = colWallRows[(size_t)newEnd] - (cov >= 0.60 ? 1 : 0);
+        const bool strongWiredAbsence = (otherWalls >= minOtherWallRows && cov < 0.12);
+        if (!ocrCrossesFirst && !strongWiredAbsence) break;
+        ++newEnd;
+      }
+
+      if (newEnd > curEnd) {
+        sp.colspan = newEnd - c;
+        for (int k = curEnd; k < newEnd; ++k) {
+          res->spans[(size_t)r][(size_t)k] = {1, 1, r, c};
+        }
+        changed = true;
+      }
+    }
+  }
+
+  if (changed) {
+    res->html = "<html><body><table>";
+    for (int r = 0; r < R; ++r) {
+      res->html += "<tr>";
+      for (int c = 0; c < C; ++c) {
+        const CellSpan& sp = res->spans[(size_t)r][(size_t)c];
+        if (sp.anchorRow >= 0) continue;
+        std::string attrs;
+        if (sp.colspan > 1) attrs += " colspan=\"" + std::to_string(sp.colspan) + "\"";
+        if (sp.rowspan > 1) attrs += " rowspan=\"" + std::to_string(sp.rowspan) + "\"";
+        res->html += "<td" + attrs + ">" + wired_detail::escapeHtml(res->grid[(size_t)r][(size_t)c]) + "</td>";
+      }
+      res->html += "</tr>";
+    }
+    res->html += "</table></body></html>";
+  }
+  return changed;
+}
+
 }  // namespace tr

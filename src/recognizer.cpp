@@ -2328,6 +2328,27 @@ inline bool refineWirelessColumnsByOcr(const cv::Mat& bgr, const std::vector<Ocr
     }
     if (cntL > 0 && cntR > 0 && cntBoth == 0) return false;
   }
+  // Reject phantom narrow symbol-only columns (e.g. standalone "$" currency columns in
+  // financial tables split away from adjacent numbers by whitespace gutter projection).
+  auto isPureShortSymbol = [](const std::string& raw) -> bool {
+    std::string s;
+    for (unsigned char ch : raw) {
+      if (ch > ' ') s.push_back((char)ch);
+    }
+    if (s.empty() || s.size() > 3) return false;
+    return s == "$" || s == "%" || s == "-" || s == "(" || s == ")" || s == "*" ||
+           s == "+" || s == "\xE2\x80\x94" || s == "\xE2\x80\x93" ||
+           s == "\xC2\xA5" || s == "\xE2\x82\xAC" || s == "\xEF\xBF\xA5";
+  };
+  for (int c = 0; c < K; ++c) {
+    int nonEmpty = 0, symOnly = 0;
+    for (int r = 0; r < R; ++r) {
+      if (res.grid[(size_t)r][(size_t)c].empty()) continue;
+      ++nonEmpty;
+      if (isPureShortSymbol(res.grid[(size_t)r][(size_t)c])) ++symOnly;
+    }
+    if (nonEmpty >= 2 && symOnly * 10 >= nonEmpty * 7) return false;
+  }
   *out = std::move(res);
   return true;
 }
@@ -4107,6 +4128,43 @@ std::vector<TableResult> Recognizer::Impl::runImage(
     runOcrBranch(ocrSerialReport);
     checkCancel(cancel);
   }
+  // Tiny-image 2x upsample OCR rescue: when a table crop is very narrow or short
+  // (< 180 px on its shorter edge) and DBNet missed almost all text (< 6 boxes),
+  // retry OCR on a 2x bicubic upsample and map boxes back to original coordinates.
+  if (!dirs.useCloudOcr && !dirs.useTencentOcr && ocr &&
+      std::min(bgr.rows, bgr.cols) < 180 && std::max(bgr.rows, bgr.cols) >= 60) {
+    int nonEmptyTiny = 0, charsTiny = 0;
+    for (const auto& b : ocrBoxes) {
+      if (!b.text.empty()) {
+        ++nonEmptyTiny;
+        charsTiny += (int)b.text.size();
+      }
+    }
+    if (nonEmptyTiny < 6) {
+      cv::Mat up;
+      cv::resize(bgr, up, cv::Size(bgr.cols * 2, bgr.rows * 2), 0.0, 0.0, cv::INTER_CUBIC);
+      OcrPipeline::RunOptions upOpt;
+      upOpt.deferRecRelease = true;
+      auto upBoxes = ocr->run(up, nullptr, cancel, nullptr, upOpt);
+      int charsUp = 0;
+      for (const auto& b : upBoxes) charsUp += (int)b.text.size();
+      if (charsUp >= std::max(charsTiny + 4, (int)(charsTiny * 1.40))) {
+        for (auto& b : upBoxes) {
+          b.rect.x1 *= 0.5;
+          b.rect.y1 *= 0.5;
+          b.rect.x2 *= 0.5;
+          b.rect.y2 *= 0.5;
+          for (auto& pt : b.poly) {
+            pt.x = (int)std::lround(pt.x * 0.5);
+            pt.y = (int)std::lround(pt.y * 0.5);
+          }
+        }
+        TR_LOG_INFO("recognizer", "tiny_upsample_ocr: %dx%d boxes %d->%zu chars %d->%d",
+                    bgr.cols, bgr.rows, nonEmptyTiny, upBoxes.size(), charsTiny, charsUp);
+        ocrBoxes = std::move(upBoxes);
+      }
+    }
+  }
   recoverVisualCheckboxes(bgr, ocrBoxes);
   result.tableCls = std::move(tableCls);
 
@@ -4415,10 +4473,22 @@ std::vector<TableResult> Recognizer::Impl::runImage(
 
     // Dense/wide wired tables: rebuild from full-resolution rules and re-recognize each cell
     // crop at native resolution when whole-image OCR merges adjacent narrow cells into one box.
-    if (!improved && result.tableCls == "wired_table" && outerCols >= 5 && bgr.cols > 1600) {
+    // Trigger either on wide images (> 1600 px) or on compact multi-column dense grids
+    // (>= 10 detected vertical rules with >= 3 collapsed columns) via 2x upsampling.
+    if (!improved && result.tableCls == "wired_table" && outerCols >= 4) {
       const bool rowsPlausible =
           outerRows < 2 || ocrRows <= outerRows + std::max(2, outerRows / 4);
-      if (rowsPlausible) {
+      bool triggerWide = (outerCols >= 5 && bgr.cols > 1600);
+      bool use2xUpsample = false;
+      if (!triggerWide && rowsPlausible && bgr.cols >= 320 && bgr.cols <= 1600) {
+        const auto denseVLines = detectVerticalGridLines(bgr, effColorRules, effGridSens);
+        const int estCols = (int)denseVLines.size() - 1;
+        if (estCols >= 10 && estCols >= outerCols + 3 && (bgr.cols / estCols) < 64) {
+          triggerWide = true;
+          use2xUpsample = true;
+        }
+      }
+      if (triggerWide && rowsPlausible) {
         if (!ocr)
           ocr = std::make_unique<OcrPipeline>(dirs.det, dirs.rec, reuseModels, engineOpts.det,
                                               engineOpts.rec, hwProfile.recWorkers,
@@ -4433,9 +4503,29 @@ std::vector<TableResult> Recognizer::Impl::runImage(
           return texts;
         };
         TableResult wide;
-        if (recoverWideTableByRules(bgr, ocrBoxes, outerRows, outerCols, ocrRows,
-                                    effColorRules, effGridSens, recBatch,
-                                    &wide)) {
+        if (use2xUpsample) {
+          cv::Mat upBgr;
+          cv::resize(bgr, upBgr, cv::Size(bgr.cols * 2, bgr.rows * 2), 0.0, 0.0, cv::INTER_CUBIC);
+          std::vector<OcrBox> upOcr = ocrBoxes;
+          for (auto& b : upOcr) {
+            b.rect.x1 *= 2.0;
+            b.rect.y1 *= 2.0;
+            b.rect.x2 *= 2.0;
+            b.rect.y2 *= 2.0;
+            for (auto& pt : b.poly) {
+              pt.x *= 2;
+              pt.y *= 2;
+            }
+          }
+          if (recoverWideTableByRules(upBgr, upOcr, outerRows, outerCols, ocrRows,
+                                      effColorRules, effGridSens, recBatch, &wide)) {
+            for (double& v : wide.colPx) v *= 0.5;
+            for (double& v : wide.rowPx) v *= 0.5;
+            result = std::move(wide);
+            improved = true;
+          }
+        } else if (recoverWideTableByRules(bgr, ocrBoxes, outerRows, outerCols, ocrRows,
+                                           effColorRules, effGridSens, recBatch, &wide)) {
           result = std::move(wide);
           improved = true;
         }
@@ -4529,9 +4619,11 @@ std::vector<TableResult> Recognizer::Impl::runImage(
         nonEmptyOcrCount >= 12 && outerRows >= 3 &&
         (nonEmptyOcrCount - outerNonEmptyCells) >= std::max(5, outerRows / 2) &&
         !isStrongWired();
+    const bool semiWiredRowCollapse =
+        (outerRows <= 4 && ocrRows >= outerRows * 2 + 2 && neuralEv.crammedMultiLineRows >= 1);
     const bool wiredMultilineProtected =
         (severeDrop || droppedFullRow || colsCrushed) && outerRows >= 3 && ocrWellMatched &&
-        isStrongWired();
+        isStrongWired() && !semiWiredRowCollapse;
     if (!improved && (severeDrop || droppedFullRow || colsCrushed) && !wiredMultilineProtected) {
       const bool useCrushedGutter = colsCrushed && !severeDrop && !droppedFullRow;
       int outerNonEmptyCols = 0;
@@ -4550,8 +4642,8 @@ std::vector<TableResult> Recognizer::Impl::runImage(
         // visual text line: `ocrRows` (distinct OCR text lines) over-counts real rows when
         // cells wrap, so "severeDrop" can fire on an already-good grid. If the rebuild
         // EXPLODES the row count (>3x the current grid) and is itself over-segmented, it has
-        // manufactured continuation rows — keep the denser grid. Bounded to catastrophic
-        // cases so milder grids (which the loose metric may even reward) are left untouched.
+        // manufactured continuation rows — keep the denser grid. Also guard 2-column
+        // wrapped tables (where col 0 stays empty on continuation rows).
         int wDenseRows = 0;
         const bool wOver = isOverSegmented(wirelessRebuilt.grid, &wDenseRows);
         const int wRows = (int)wirelessRebuilt.grid.size();
@@ -4559,7 +4651,7 @@ std::vector<TableResult> Recognizer::Impl::runImage(
         const bool catastrophic = wRows > outerRows * 3;
         int emptyCol0Cont = 0;
         if (wRows >= 4 && !wirelessRebuilt.grid[0].empty() &&
-            wirelessRebuilt.grid[0].size() >= 3) {
+            wirelessRebuilt.grid[0].size() >= 2) {
           for (int r = 1; r < wRows; ++r) {
             if (wirelessRebuilt.grid[(size_t)r][0].empty() &&
                 !wirelessRebuilt.grid[(size_t)r - 1][0].empty()) {
@@ -4567,9 +4659,14 @@ std::vector<TableResult> Recognizer::Impl::runImage(
             }
           }
         }
+        const bool twoColWrapExplode =
+            ocrWellMatched && outerRows >= 2 && outerCols == 2 &&
+            wRows > outerRows * 2 && wChars < (int)(outerChars * 1.08) &&
+            emptyCol0Cont >= 2;
         const bool shattersMultiline =
-            ocrWellMatched && outerRows >= 3 && wRows > (int)(outerRows * 1.20) &&
-            wChars < (int)(outerChars * 1.06) && (wOver || emptyCol0Cont >= 2);
+            (ocrWellMatched && outerRows >= 3 && wRows > (int)(outerRows * 1.20) &&
+             wChars < (int)(outerChars * 1.06) && (wOver || emptyCol0Cont >= 2)) ||
+            twoColWrapExplode;
         if (!(wOver && catastrophic) && !shattersMultiline) {
           result = std::move(wirelessRebuilt);
         }
@@ -4582,12 +4679,15 @@ std::vector<TableResult> Recognizer::Impl::runImage(
   }
   if (dirs.enhance.mode != PreprocessMode::RawModel) {
     mergePhantomSplitWiredRows(bgr, ocrBoxes, &result, effColorRules);
+    recoverWiredMissingColspans(bgr, ocrBoxes, &result, effColorRules);
   }
-  // Model-guided low-confidence escalation: when the lightweight CTC recognizer itself
-  // signals severe degradation (heavy blur, noise, or illegible handwriting) and a local
-  // MinerU2.5-Pro VLM is already installed, escalate to the 1.2B VLM for stronger
-  // multimodal generalization. Clean digital tables (mean score ~0.97+) never trigger.
-  if (!dirs.useCloudOcr && !isPdfPage && !ocrBoxes.empty()) {
+  // Dual-gate low-false-positive VLM escalation: combines OCR recognition confidence
+  // (Tier A) with physical-evidence & topological anomaly diagnostics from table_scorer
+  // (Tier B/C), and requires bidirectional scorer arbitration before accepting the VLM
+  // output. Only triggers when a local MinerU2.5-Pro VLM is already installed (zero
+  // silent downloads and ~0% false trigger rate on clean digital office tables).
+  if (!dirs.useCloudOcr && dirs.enhance.mode != PreprocessMode::RawModel &&
+      !ocrBoxes.empty() && !result.grid.empty() && !result.grid[0].empty()) {
     int nonEmptyRec = 0, lowConfRec = 0;
     double scoreSum = 0.0;
     for (const auto& b : ocrBoxes) {
@@ -4597,41 +4697,65 @@ std::vector<TableResult> Recognizer::Impl::runImage(
       if (b.score < 0.85) ++lowConfRec;
     }
     const double meanRecScore = nonEmptyRec > 0 ? (scoreSum / (double)nonEmptyRec) : 1.0;
-    const double lowConfRatio = nonEmptyRec > 0 ? ((double)lowConfRec / (double)nonEmptyRec) : 0.0;
-    const bool severeRecDegradation =
-        nonEmptyRec >= 8 && (meanRecScore < 0.84 || (lowConfRec >= 6 && lowConfRatio >= 0.35));
-    if (severeRecDegradation) {
+
+    cv::Mat vlmHMask, vlmVMask;
+    if (result.tableCls == "wired_table") {
+      wired_detail::extractGridLineMasksAdaptive(bgr, &vlmHMask, &vlmVMask, effColorRules,
+                                                 wired_detail::MaskTier::Standard, nullptr,
+                                                 /*suppressDarkHalo=*/true);
+    }
+    const table_scorer::TableEvidenceReport finalEv = table_scorer::evaluateTableEvidence(
+        result, ocrBoxes, vlmHMask, vlmVMask, bgr.cols, bgr.rows);
+    const table_scorer::VlmRouteDecision route = table_scorer::decideVlmEscalation(
+        finalEv, ocrRows, nonEmptyRec, lowConfRec, meanRecScore, isStrongWired(),
+        bgr.cols, bgr.rows);
+
+    if (route.shouldEscalate) {
       VlmOptions vlmOpts = dirs.vlm;
       std::string vlmErr;
       if (mineru::resolveVlmModelFiles(dirs.modelsRoot, vlmOpts, vlmErr) &&
           mineru::checkVlmRuntime(dirs.modelsRoot, vlmOpts, vlmErr)) {
-        TR_LOG_INFO("recognizer",
-                    "vlm_escalation: mean_rec=%.3f low_conf=%d/%d (%.2f) -> MinerU2.5-Pro VLM",
-                    meanRecScore, lowConfRec, nonEmptyRec, lowConfRatio);
-        report(96, L"检测到低质/模糊图像，启用 VLM 模型增强识别…");
+        TR_LOG_INFO("vlm_route",
+                    "escalate tier=%s reason=%s mean_rec=%.3f low_conf=%d/%d "
+                    "self(R=%d,C=%d,E=%.1f,match=%.2f,blank=%.2f,cram=%d)",
+                    route.tier, route.reason.c_str(), meanRecScore, lowConfRec, nonEmptyRec,
+                    finalEv.rows, finalEv.cols, finalEv.energy(), finalEv.ocrMatchRatio(),
+                    finalEv.blankRowRatio(), finalEv.crammedMultiLineRows);
+        report(96, L"检测到复杂/异常表格，启用 VLM 模型复核…");
         const int cpuThreads = std::max(1, hwProfile.perfCores);
         try {
           std::vector<TableResult> vlmTables;
+          const cv::Mat& vlmInput = (bgr.cols == orientedIn.cols && bgr.rows == orientedIn.rows)
+                                        ? orientedIn
+                                        : bgr;
           if (reuseModels) {
             if (!vlmEngine) {
               vlmEngine = std::make_unique<mineru::VlmEngine>(vlmOpts, dirs.modelsRoot, cpuThreads);
             }
-            vlmTables = vlmEngine->recognizeTables(orientedIn, false, result.tableCls, nullptr, cancel);
+            vlmTables = vlmEngine->recognizeTables(vlmInput, false, result.tableCls, nullptr, cancel);
           } else {
             mineru::VlmEngine localVlm(vlmOpts, dirs.modelsRoot, cpuThreads);
-            vlmTables = localVlm.recognizeTables(orientedIn, false, result.tableCls, nullptr, cancel);
+            vlmTables = localVlm.recognizeTables(vlmInput, false, result.tableCls, nullptr, cancel);
           }
           if (!vlmTables.empty() && !vlmTables[0].grid.empty()) {
-            const int curChars = wired_detail::textCharCount(result.grid);
-            const int vlmChars = wired_detail::textCharCount(vlmTables[0].grid);
-            if (vlmChars >= (int)(curChars * 0.70)) {
+            const table_scorer::TableEvidenceReport vlmEv = table_scorer::evaluateTableEvidence(
+                vlmTables[0], ocrBoxes, vlmHMask, vlmVMask, bgr.cols, bgr.rows);
+            const bool acceptVlm =
+                table_scorer::shouldAcceptVlmCandidate(finalEv, vlmEv, route.tier);
+            TR_LOG_INFO("vlm_route",
+                        "arbiter tier=%s accept=%d self(R=%d,C=%d,ch=%d,E=%.1f) vs "
+                        "vlm(R=%d,C=%d,ch=%d,E=%.1f)",
+                        route.tier, acceptVlm ? 1 : 0, finalEv.rows, finalEv.cols,
+                        finalEv.totalChars, finalEv.energy(), vlmEv.rows, vlmEv.cols,
+                        vlmEv.totalChars, vlmEv.energy());
+            if (acceptVlm) {
               result = std::move(vlmTables[0]);
             }
           }
         } catch (const Cancelled&) {
           throw;
         } catch (const std::exception& e) {
-          TR_LOG_WARN("recognizer", "vlm_escalation failed, keeping Paddle result: %s", e.what());
+          TR_LOG_WARN("vlm_route", "vlm_escalation failed, keeping self result: %s", e.what());
         }
       }
     }

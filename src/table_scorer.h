@@ -38,6 +38,10 @@ struct TableEvidenceReport {
   int spatialOrderViolations = 0;
   int interiorBlankRows = 0;
   int sparseRows = 0;
+  // Extended structural-anomaly diagnostics for VLM escalation routing.
+  int totalBlankRows = 0;
+  int crammedMultiLineRows = 0;
+  int mergeCount = 0;
 
   // Lower energy means higher physical consistency with the image and OCR boxes.
   double energy() const {
@@ -49,6 +53,28 @@ struct TableEvidenceReport {
     return crossRuleCellMerges > 0 || spatialOrderViolations > 0 ||
            unmatchedOcrBoxes > 0 || interiorBlankRows > 0;
   }
+
+  double ocrMatchRatio() const {
+    return totalNonEmptyOcr > 0
+               ? static_cast<double>(matchedOcrBoxes) / static_cast<double>(totalNonEmptyOcr)
+               : 1.0;
+  }
+
+  double blankRowRatio() const {
+    return rows > 0 ? static_cast<double>(totalBlankRows) / static_cast<double>(rows) : 0.0;
+  }
+
+  double crammedRowRatio() const {
+    return nonEmptyRows > 0
+               ? static_cast<double>(crammedMultiLineRows) / static_cast<double>(nonEmptyRows)
+               : 0.0;
+  }
+};
+
+struct VlmRouteDecision {
+  bool shouldEscalate = false;
+  const char* tier = "none";
+  std::string reason;
 };
 
 namespace detail {
@@ -228,10 +254,22 @@ inline TableEvidenceReport evaluateTableEvidence(
       if (firstPopRow < 0) firstPopRow = r;
       lastPopRow = r;
       if (rowCells <= sparseCap) ++ev.sparseRows;
+    } else {
+      ++ev.totalBlankRows;
     }
   }
   if (firstPopRow >= 0) {
     ev.interiorBlankRows = (lastPopRow - firstPopRow + 1) - ev.nonEmptyRows;
+  }
+  if (hasSpans) {
+    for (int r = 0; r < R; ++r) {
+      for (int c = 0; c < C; ++c) {
+        const auto& sp = res.spans[static_cast<size_t>(r)][static_cast<size_t>(c)];
+        if (sp.anchorRow < 0 && (sp.rowspan > 1 || sp.colspan > 1)) {
+          ++ev.mergeCount;
+        }
+      }
+    }
   }
 
   // Median OCR box height for scale-invariant geometric tolerances.
@@ -448,6 +486,39 @@ inline TableEvidenceReport evaluateTableEvidence(
 
     if (!rowYs.empty()) rowMedY[static_cast<size_t>(r)] = detail::medianOr(rowYs, -1.0);
 
+    // Detect collapsed/crammed multi-line rows: >=2 non-rowspanning columns in the same
+    // logical row each hold >=3 vertically stacked OCR lines spanning > 2.5 * medH.
+    // Normal wrapped single-column paragraph tables have at most 1 tall column per row,
+    // whereas row-collapsed tables (e.g. semi-wired academic tables) stack multiple rows
+    // across several columns simultaneously.
+    int tallMultiLineCols = 0;
+    for (int c = 0; c < C; ++c) {
+      if (hasSpans) {
+        const auto& sp = res.spans[static_cast<size_t>(r)][static_cast<size_t>(c)];
+        if (sp.anchorRow >= 0 || sp.rowspan > 1) continue;
+      }
+      const auto& mem = cellMembers[static_cast<size_t>(r)][static_cast<size_t>(c)];
+      if (mem.size() < 3) continue;
+      std::vector<double> cys;
+      cys.reserve(mem.size());
+      for (int bi : mem) {
+        const auto& rect = ocrBoxes[static_cast<size_t>(bi)].rect;
+        cys.push_back(0.5 * (rect.y1 + rect.y2));
+      }
+      std::sort(cys.begin(), cys.end());
+      if (cys.back() - cys.front() <= medH * 2.5) continue;
+      int distinctLines = 1;
+      double lastY = cys.front();
+      for (size_t i = 1; i < cys.size(); ++i) {
+        if (cys[i] - lastY > medH * 0.70) {
+          ++distinctLines;
+          lastY = cys[i];
+        }
+      }
+      if (distinctLines >= 3) ++tallMultiLineCols;
+    }
+    if (tallMultiLineCols >= 2) ++ev.crammedMultiLineRows;
+
     // Same logical row, two different columns vertically disjoint by > rowSepTol.
     bool rowHasVerticalSplit = false;
     for (size_t i = 0; i < rowCols.size(); ++i) {
@@ -560,6 +631,97 @@ inline bool shouldPreferCvCandidate(const TableEvidenceReport& neuralEv,
     return true;
   }
 
+  return false;
+}
+
+// Dual-gate low-false-positive router deciding whether a `self` table result should
+// escalate to the local MinerU2.5-Pro 1.2B VLM fallback.
+// Guardrail: refuses huge/ultra-dense sheets where a 1.2B VLM context window tends to
+// truncate or repeat rows. Clean digital office tables stay at 0% escalation overhead.
+inline VlmRouteDecision decideVlmEscalation(const TableEvidenceReport& ev, int ocrRows,
+                                            int nonEmptyRec, int lowConfRec, double meanRecScore,
+                                            bool isStrongWired, int imgW, int imgH) {
+  VlmRouteDecision d;
+  if (ev.rows <= 0 || ev.cols <= 0) return d;
+
+  // Context-budget guardrail: 1.2B VLM degrades on giant dense spreadsheets.
+  if (nonEmptyRec > 260 || ev.rows > 45 || std::max(imgW, imgH) > 2600) {
+    return d;
+  }
+
+  // Tier A: Severe OCR recognition degradation (heavy blur, shadow, handwriting).
+  const double lowConfRatio =
+      nonEmptyRec > 0 ? static_cast<double>(lowConfRec) / static_cast<double>(nonEmptyRec) : 0.0;
+  if (nonEmptyRec >= 8 &&
+      (meanRecScore < 0.84 || (lowConfRec >= 6 && lowConfRatio >= 0.35))) {
+    d.shouldEscalate = true;
+    d.tier = "tier_a_ocr";
+    d.reason = "low_ocr_confidence";
+    return d;
+  }
+
+  // Tier B: Hard physical-evidence violations (cross-rule merges, spatial inversions,
+  // or >28% OCR boxes dropped from the final table grid).
+  if (ev.crossRuleCellMerges >= 2 || ev.spatialOrderViolations >= 2 ||
+      (ev.totalNonEmptyOcr >= 12 && ev.ocrMatchRatio() < 0.72)) {
+    d.shouldEscalate = true;
+    d.tier = "tier_b_physical";
+    d.reason = "physical_evidence_violation";
+    return d;
+  }
+
+  // Tier C: Extreme topological anomalies on wireless / semi-wired / unknown tables
+  // (severe blank-row flooding, multi-column row collapse, or catastrophic row explosion).
+  const bool rowExplode = (ocrRows >= 2 && ev.rows > std::max(15, static_cast<int>(ocrRows * 2.2)));
+  const bool rowCollapse = (ocrRows >= 8 && ev.rows < static_cast<int>(ocrRows * 0.45));
+  const bool blankFlood = (ev.rows >= 6 && ev.blankRowRatio() >= 0.30);
+  const bool multiColCrammed = (ocrRows >= 8 && ev.crammedRowRatio() >= 0.50);
+  if (!isStrongWired && (blankFlood || multiColCrammed || rowExplode || rowCollapse)) {
+    d.shouldEscalate = true;
+    d.tier = "tier_c_topology";
+    d.reason = blankFlood ? "blank_row_flood"
+                          : (multiColCrammed ? "crammed_row_collapse"
+                                             : (rowExplode ? "row_explode" : "row_collapse"));
+    return d;
+  }
+
+  return d;
+}
+
+// Bidirectional physical-evidence arbiter between the `self` result and a VLM fallback
+// candidate: rejects truncated, hallucinated, or structurally worse VLM outputs.
+inline bool shouldAcceptVlmCandidate(const TableEvidenceReport& selfEv,
+                                     const TableEvidenceReport& vlmEv, const char* tier) {
+  if (vlmEv.rows <= 0 || vlmEv.cols <= 0 || vlmEv.totalChars <= 0) return false;
+
+  const bool isTierA = (tier && std::string(tier) == "tier_a_ocr");
+  const double minCharRatio = isTierA ? 0.75 : 0.85;
+  if (selfEv.totalChars > 0) {
+    if (vlmEv.totalChars < static_cast<int>(selfEv.totalChars * minCharRatio)) return false;
+    const int maxAllowedChars =
+        std::max(selfEv.totalChars + 24, static_cast<int>(selfEv.totalChars * 1.45));
+    if (vlmEv.totalChars > maxAllowedChars) return false;
+  }
+
+  if (isTierA) {
+    return vlmEv.spatialOrderViolations <= selfEv.spatialOrderViolations &&
+           vlmEv.blankRowRatio() <= std::max(0.25, selfEv.blankRowRatio() + 0.10);
+  }
+
+  // Structural escalation (Tier B / Tier C): VLM must demonstrably reduce defects.
+  if (vlmEv.energy() < selfEv.energy() * 0.75 - 1e-6) return true;
+  if (vlmEv.blankRowRatio() + 0.15 < selfEv.blankRowRatio() &&
+      vlmEv.energy() <= selfEv.energy() + 1e-6) {
+    return true;
+  }
+  if (vlmEv.ocrMatchRatio() > selfEv.ocrMatchRatio() + 0.10 &&
+      vlmEv.energy() <= selfEv.energy() + 1e-6) {
+    return true;
+  }
+  if (vlmEv.crammedMultiLineRows < selfEv.crammedMultiLineRows &&
+      vlmEv.rows > selfEv.rows && vlmEv.energy() <= selfEv.energy() + 1e-6) {
+    return true;
+  }
   return false;
 }
 
