@@ -4,9 +4,9 @@ on:
   workflow_dispatch:
     inputs:
       version:
-        description: "Version without leading v (e.g. 1.3.3)"
+        description: "Version without leading v (e.g. 1.3.4)"
         required: true
-        default: "1.3.3"
+        default: "1.3.4"
       publish:
         description: "Publish the release (otherwise create a draft)"
         type: boolean

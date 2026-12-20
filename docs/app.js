@@ -66,7 +66,7 @@
   const state = {
     proxyAvailable: false,
     routeMode: "direct",
-    tag: "v1.3.3",
+    tag: "v1.3.4",
     zipName: "Snap2Excel-PP-win64.zip",
     sha256: "",
     publishedAt: "",
@@ -327,7 +327,7 @@
 
   // Render downloads & manifest
   function renderDownloads() {
-    const tag = state.tag || "v1.3.3";
+    const tag = state.tag || "v1.3.4";
     const zipAsset =
       state.assets.find((a) => a.name === state.zipName) ||
       state.assets.find((a) => a.name.toLowerCase().endsWith(".zip")) ||

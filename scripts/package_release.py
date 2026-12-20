@@ -43,7 +43,7 @@ import build_diff
 
 BUILD = ROOT / "build"
 RELEASE = BUILD / "release"
-VERSION = os.environ.get("SNAP2EXCEL_VERSION", "1.3.3")
+VERSION = os.environ.get("SNAP2EXCEL_VERSION", "1.3.4")
 STAGE_NAME = f"Snap2Excel-PP-{VERSION}"
 STAGE = RELEASE / STAGE_NAME
 MAIN_ZIP = RELEASE / "Snap2Excel-PP-win64.zip"
