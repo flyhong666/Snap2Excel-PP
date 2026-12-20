@@ -470,8 +470,8 @@ struct TableResult {
   int pageEnd = 0;                             // 1-based last PDF page (0 for images)
   std::string preprocessMode;                  // resolved preprocess mode label (UTF-8)
   std::string preprocessDetail;                // detection reason or applied steps (UTF-8)
+  std::string engineUsed;                      // actual engine/route label for UI display (UTF-8)
 };
-
 // Progress is reported as 0..100 plus a short human-readable stage name.
 using ProgressFn = std::function<void(int percent, const std::wstring& stage)>;
 

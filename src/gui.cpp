@@ -1711,7 +1711,7 @@ const std::vector<ModelChoice> g_ocrDeviceChoices = {
 };
 const std::vector<ModelChoice> g_quickModeChoices = {
     {L"自动选择（默认推荐）", L"auto", true},
-    {L"自研引擎", L"self", false},
+    {L"内置引擎（PP-OCR）", L"self", false},
     {L"MinerU 基础版", L"mineru", false},
     {L"MinerU2.5 标准版", L"mineru-standard", false},
     {L"MinerU2.5 增强版", L"mineru-advanced", false},
@@ -3014,8 +3014,8 @@ tr::OcrDevice currentOcrDevice() {
 
 const wchar_t* quickModeHintText(int sel) {
   switch (sel) {
-    case 0: return L"智能路由：电子 PDF 直提，常规用自研，疑难表自动兜底 MinerU/VLM";
-    case 1: return L"纯自研引擎（PP-OCR + 单元格检测 + 网格重建），快速稳定";
+    case 0: return L"智能选择：电子 PDF 直提，常规用内置引擎，疑难表自动切换 MinerU / VLM";
+    case 1: return L"内置引擎（PP-OCR + 单元格检测 + 网格重建），快速稳定";
     case 2: return L"MinerU v4.4.1，常规图片与扫描件";
     case 3: return L"电子 PDF 直提，图片用本地视觉模型";
     case 4: return L"全本地视觉模型，适合复杂版式";
@@ -3028,16 +3028,15 @@ const wchar_t* quickModeHintText(int sel) {
 void syncQuickModeFromUnderlying() {
   Ctrl* qm = findCtrl(kCtrlComboQuickMode);
   if (!qm) return;
+  std::wstring target;
   if (sourceIsTencent()) {
-    qm->sel = 5;
-    return;
+    target = L"cloud-tencent";
+  } else if (sourceIsPaddleCloud()) {
+    target = L"cloud-baidu";
+  } else {
+    target = algorithmToDir(currentTableAlgorithm());
   }
-  if (sourceIsPaddleCloud()) {
-    qm->sel = 4;
-    return;
-  }
-  const std::wstring target = algorithmToDir(currentTableAlgorithm());
-  for (int i = 0; i < 4 && i < qm->itemCount; ++i) {
+  for (int i = 0; i < qm->itemCount; ++i) {
     if (qm->items[i].dir == target) {
       qm->sel = i;
       return;
@@ -3456,7 +3455,7 @@ void syncControlStates() {
       tl->tooltip = L"腾讯云模式由云端直接处理，不使用本地 PDF 文本层";
     } else if (!algoSupportsTextLayer) {
       tl->tooltip =
-          L"当前算法始终走渲染识别；切换为「自动选择」「自研」或「MinerU2.5-Pro 标准版」时优先提取电子 PDF 文本层";
+          L"当前算法始终走渲染识别；切换为「自动选择」「内置引擎」或「MinerU2.5-Pro 标准版」时优先提取电子 PDF 文本层";
     } else {
       tl->tooltip = L"电子版 PDF 优先直接提取原生文本层；关闭则强制渲染后 OCR";
     }
@@ -15576,7 +15575,7 @@ void onSelectComboItem(int comboIdx, int item) {
     saveHotkeySettings();
     if (g->tableAlgorithm == tr::TableAlgorithm::Auto) {
       setInfoBar(InfoSeverity::Info,
-                 L"已切换至自动选择（推荐）：电子 PDF 直提，常规表走自研，疑难表自动兜底 MinerU / 本地 VLM。");
+                 L"已切换至自动选择（推荐）：电子 PDF 直提，常规表用内置引擎，疑难表自动切换 MinerU / 本地 VLM。");
     } else if (g->tableAlgorithm == tr::TableAlgorithm::MinerU) {
       setInfoBar(InfoSeverity::Info,
                  L"已切换至 MinerU v4.4.1 Basic 算法（PP-OCR + SLANet_plus / 有线表重建），同时支持图片与 PDF。");
@@ -15587,7 +15586,7 @@ void onSelectComboItem(int comboIdx, int item) {
       setInfoBar(InfoSeverity::Info,
                  L"已切换至 MinerU2.5-Pro Advanced（图片与 PDF 全部走 VLM 端到端识别，支持 CPU/GPU）。");
     } else {
-      setInfoBar(InfoSeverity::Info, L"已切换至自研算法（PP-OCR + 单元格检测 + 网格重建）。");
+      setInfoBar(InfoSeverity::Info, L"已切换至内置引擎（PP-OCR + 单元格检测 + 网格重建）。");
     }
     syncControlStates();
     layoutUI();
@@ -19018,8 +19017,16 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
         setInfoBar(InfoSeverity::Warning, L"识别完成，但未识别出表格内容。");
       } else {
         std::wstring modeTag;
-        if (!g->tables.empty() && !g->tables[0].preprocessMode.empty()) {
-          modeTag = L"（" + utf8ToWide(g->tables[0].preprocessMode) + L"）";
+        if (!g->tables.empty()) {
+          std::wstring eng = utf8ToWide(g->tables[0].engineUsed);
+          std::wstring pre = utf8ToWide(g->tables[0].preprocessMode);
+          if (!eng.empty() && !pre.empty()) {
+            modeTag = L"（" + eng + L" · " + pre + L"）";
+          } else if (!eng.empty()) {
+            modeTag = L"（" + eng + L"）";
+          } else if (!pre.empty()) {
+            modeTag = L"（" + pre + L"）";
+          }
         }
         if ((autoCopyEnabled && g->autoExportPath.empty()) || g->autoCopyAndExit) {
           autoCopied = copyTableAsTsv();

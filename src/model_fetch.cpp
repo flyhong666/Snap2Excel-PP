@@ -736,7 +736,7 @@ bool parseAppConfigJson(const std::string& text, AppConfig& out) {
     } else {
       c.tableAlgorithms = {
           {L"自动选择（推荐）", L"auto", true},
-          {L"自研算法", L"self", false},
+          {L"内置引擎（PP-OCR）", L"self", false},
           {L"MinerU v4.4.1", L"mineru", false},
           {L"MinerU2.5-Pro Standard（VLM 混合）", L"mineru-standard", false},
           {L"MinerU2.5-Pro Advanced（VLM 全量）", L"mineru-advanced", false},

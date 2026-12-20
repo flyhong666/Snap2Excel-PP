@@ -2852,7 +2852,12 @@ std::vector<TableResult> Recognizer::run(const std::string& imagePath,
           }
         }
         applyWatermarkTextFilter(out, impl_->dirs.watermarkTextFilter);
-        TR_LOG_INFO("pdf", "text-layer extracted tables=%zu path=%s", out.size(), imagePath.c_str());
+        for (auto& t : out) {
+            t.engineUsed = (impl_->dirs.tableAlgorithm == TableAlgorithm::Auto)
+                               ? "自动 → PDF 文本层"
+                               : "PDF 文本层";
+          }
+          TR_LOG_INFO("pdf", "text-layer extracted tables=%zu path=%s", out.size(), imagePath.c_str());
         checkCancel(cancel);
         report(100, L"完成");
         return out;
@@ -2960,6 +2965,7 @@ std::vector<TableResult> Recognizer::run(const std::string& imagePath,
     std::vector<PdfPageTable> collected;
     std::string firstPreprocessMode;
     std::string firstPreprocessDetail;
+    std::string firstEngineUsed;
     const size_t totalPages = pages.size();
     for (size_t pi = 0; pi < totalPages; ++pi) {
       checkCancel(cancel);
@@ -3216,6 +3222,9 @@ std::vector<TableResult> Recognizer::run(const std::string& imagePath,
           firstPreprocessMode = trRes.preprocessMode;
           firstPreprocessDetail = trRes.preprocessDetail;
         }
+        if (firstEngineUsed.empty() && !trRes.engineUsed.empty()) {
+          firstEngineUsed = trRes.engineUsed;
+        }
         if (trRes.grid.empty()) continue;
         PdfPageTable pt;
         pt.grid = std::move(trRes.grid);
@@ -3276,6 +3285,7 @@ std::vector<TableResult> Recognizer::run(const std::string& imagePath,
       r.pageEnd = pt.pageEnd;
       r.preprocessMode = firstPreprocessMode;
       r.preprocessDetail = firstPreprocessDetail;
+      if (r.engineUsed.empty()) r.engineUsed = firstEngineUsed;
       out.push_back(std::move(r));
     }
     applyWatermarkTextFilter(out, impl_->dirs.watermarkTextFilter);
@@ -3638,6 +3648,7 @@ std::vector<TableResult> Recognizer::Impl::runImageMinerU(const cv::Mat& bgrIn,
   TableResult result = mineru::buildTableResultFromHtml(finalHtml, finalLogic, finalRects, tableCls);
   result.preprocessMode = applied.modeLabel;
   result.preprocessDetail = applied.modeDetail;
+  result.engineUsed = "MinerU 基础版";
   TR_LOG_INFO("mineru", "done table_cls=%s rows=%zu cols=%zu ocr_boxes=%zu",
               tableCls.c_str(), result.grid.size(),
               result.grid.empty() ? 0 : result.grid[0].size(), ocrBoxes.size());
@@ -3700,6 +3711,7 @@ std::vector<TableResult> Recognizer::Impl::runImageMinerUVlm(const cv::Mat& bgrI
   for (auto& t : tables) {
     t.preprocessMode = applied.modeLabel;
     t.preprocessDetail = applied.modeDetail;
+    t.engineUsed = (dirs.tableAlgorithm == TableAlgorithm::MinerUAdvanced) ? "MinerU2.5-Pro 增强版" : "MinerU2.5-Pro 标准版";
   }
   return tables;
 }
@@ -3718,7 +3730,9 @@ std::vector<TableResult> Recognizer::Impl::runImage(
   if (dirs.useTencentOcr) {
     TencentOcr tencent(TencentConfig{dirs.tencentVersion, dirs.tencentSecretId,
                                      dirs.tencentSecretKey, dirs.tencentRegion});
-    return tencent.run(bgrIn, pageProgress, cancel);
+    auto tTables = tencent.run(bgrIn, pageProgress, cancel);
+    for (auto& t : tTables) t.engineUsed = "腾讯云端";
+    return tTables;
   }
 
   if (dirs.tableAlgorithm == TableAlgorithm::MinerU) {
@@ -4738,6 +4752,7 @@ std::vector<TableResult> Recognizer::Impl::runImage(
                       mineruEv.totalChars, mineruEv.energy(), mineruEv.crammedMultiLineRows);
           if (acceptMineru) {
             result = std::move(mineruTables[0]);
+            result.engineUsed = "自动 → MinerU 基础版";
             finalEv = mineruEv;
           }
         }
@@ -4793,6 +4808,7 @@ std::vector<TableResult> Recognizer::Impl::runImage(
                         vlmEv.totalChars, vlmEv.energy());
             if (acceptVlm) {
               result = std::move(vlmTables[0]);
+              result.engineUsed = "自动 → MinerU2.5-Pro VLM";
             }
           }
         } catch (const Cancelled&) {
@@ -4962,6 +4978,15 @@ std::vector<TableResult> Recognizer::Impl::runImage(
 
     result.preprocessMode = applied.modeLabel;
     result.preprocessDetail = applied.modeDetail;
+    if (result.engineUsed.empty()) {
+      if (dirs.useCloudOcr) {
+        result.engineUsed = "百度云端";
+      } else if (dirs.tableAlgorithm == TableAlgorithm::Auto) {
+        result.engineUsed = "自动 → 内置引擎";
+      } else {
+        result.engineUsed = "内置引擎";
+      }
+    }
     return result;
   };
 

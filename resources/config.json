@@ -7,7 +7,7 @@
   },
   "table_algorithms": [
     { "label": "自动选择（推荐）", "value": "auto", "default": true },
-    { "label": "自研算法", "value": "self" },
+    { "label": "内置引擎（PP-OCR）", "value": "self" },
     { "label": "MinerU v4.4.1", "value": "mineru" },
     { "label": "MinerU2.5-Pro Standard（VLM 混合）", "value": "mineru-standard" },
     { "label": "MinerU2.5-Pro Advanced（VLM 全量）", "value": "mineru-advanced" }
