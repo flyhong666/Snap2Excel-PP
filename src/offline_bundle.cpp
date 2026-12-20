@@ -239,15 +239,16 @@ std::string buildOfflineSettingsJson(const OfflineBuildRequest& req, const Offli
     const std::string d = pickSelectedChoice(cfg.det, req.selection.detModel, plan.onnxModelIds);
     const std::string r = pickSelectedChoice(cfg.rec, req.selection.recModel, plan.onnxModelIds);
     const bool hasOcr = !s.empty() || !d.empty() || !r.empty();
-    int alg = 0;
+    int alg = 4;
     if (hasOcr) {
       if ((req.selection.tableAlgorithm == 2 || req.selection.tableAlgorithm == 3) &&
           plan.includeVlm) {
         alg = req.selection.tableAlgorithm;
-      } else if (req.selection.tableAlgorithm == 0 || req.selection.tableAlgorithm == 1) {
+      } else if (req.selection.tableAlgorithm == 0 || req.selection.tableAlgorithm == 1 ||
+                 req.selection.tableAlgorithm == 4) {
         alg = req.selection.tableAlgorithm;
       } else {
-        alg = 0;
+        alg = 4;
       }
     } else if (plan.includeVlm) {
       alg = (req.selection.tableAlgorithm == 2 || req.selection.tableAlgorithm == 3)
@@ -259,7 +260,7 @@ std::string buildOfflineSettingsJson(const OfflineBuildRequest& req, const Offli
     if (!d.empty()) settings["detModel"] = d;
     if (!r.empty()) settings["recModel"] = r;
   } else {
-    settings["tableAlgorithm"] = 0;  // self (recommended)
+    settings["tableAlgorithm"] = 4;  // auto (recommended)
     const std::string defStruct = defaultChoiceDir(cfg.structure);
     const std::string defDet = defaultChoiceDir(cfg.det);
     const std::string defRec = defaultChoiceDir(cfg.rec);
@@ -812,7 +813,7 @@ OfflinePlan planOfflineBundle(const AppConfig& cfg, const ModelCatalog& cat,
       pushUnique(plan.onnxModelIds, cfg.auxTableCls);
       pushUnique(plan.onnxModelIds, cfg.auxCellWired);
       pushUnique(plan.onnxModelIds, cfg.auxCellWireless);
-      if (sel.tableAlgorithm == 0) addSelfEnhancementModels();
+      if (sel.tableAlgorithm == 0 || sel.tableAlgorithm == 4) addSelfEnhancementModels();
       plan.includeVlm = false;
     }
   }

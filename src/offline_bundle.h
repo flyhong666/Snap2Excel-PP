@@ -50,7 +50,7 @@ enum class OfflineOutputFormat {
 };
 
 struct OfflineSelectionContext {
-  int tableAlgorithm = 0;  // 0=self, 1=mineru, 2=mineru-standard, 3=mineru-advanced
+  int tableAlgorithm = 4;  // 0=self, 1=mineru, 2=mineru-standard, 3=mineru-advanced, 4=auto
   std::string structureModel;
   std::string detModel;
   std::string recModel;

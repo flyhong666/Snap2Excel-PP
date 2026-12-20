@@ -236,7 +236,7 @@ void printUsage(FILE* stream) {
                "usage: Snap2Excel-PP-cli <image-or-pdf>... [--models <dir>] "
                "[--out out.xlsx | --out-dir <dir>] [--list <file>] [--doc [--no-editable-charts]] "
                "[--cloud PP-OCRv6|PP-OCRv5] [--tencent v1|v2|v3] "
-               "[--algorithm self|mineru|standard|advanced] [--styled] "
+               "[--algorithm auto|self|mineru|standard|advanced] [--styled] "
                "[--ocr-device auto|gpu|cpu] [--ocr-gpu-id <n>] "
                "[--vlm-device auto|gpu|cpu] [--vlm-model <gguf>] [--vlm-mmproj <gguf>] "
                "[--vlm-gpu-layers <n>] [--vlm-threads <n>] [--vlm-url <url>] [--llama-dir <dir>] "
@@ -396,11 +396,13 @@ int main(int argc, char** argv) {
       return 2;
     }
   }
-  dirs.tableAlgorithm = tr::TableAlgorithm::SelfDeveloped;
+  dirs.tableAlgorithm = tr::TableAlgorithm::Auto;
   if (!args.algorithm.empty()) {
     std::string algo = args.algorithm;
     for (char& c : algo) c = (char)std::tolower((unsigned char)c);
-    if (algo == "self" || algo == "default" || algo == "native") {
+    if (algo == "auto" || algo == "default") {
+      dirs.tableAlgorithm = tr::TableAlgorithm::Auto;
+    } else if (algo == "self" || algo == "native") {
       dirs.tableAlgorithm = tr::TableAlgorithm::SelfDeveloped;
     } else if (algo == "mineru" || algo == "mineru-basic" || algo == "basic" ||
                algo == "mineru-ppocr") {
@@ -410,7 +412,7 @@ int main(int argc, char** argv) {
     } else if (algo == "advanced" || algo == "mineru-advanced") {
       dirs.tableAlgorithm = tr::TableAlgorithm::MinerUAdvanced;
     } else {
-      std::fprintf(stderr, "--algorithm 只能取 self、mineru、standard 或 advanced\n");
+      std::fprintf(stderr, "--algorithm 只能取 auto、self、mineru、standard 或 advanced\n");
       return 2;
     }
   }

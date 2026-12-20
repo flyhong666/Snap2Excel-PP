@@ -1325,7 +1325,7 @@ struct AppState {
   std::string detModel;                   // persisted kCtrlComboDet dir
   std::string recModel;                   // persisted kCtrlComboRec dir
   tr::EnhanceOptions enhance;             // granular capture enhancements
-  tr::TableAlgorithm tableAlgorithm = tr::TableAlgorithm::SelfDeveloped;  // 0=self, 1=basic, 2=standard, 3=advanced
+  tr::TableAlgorithm tableAlgorithm = tr::TableAlgorithm::Auto;  // 0=self, 1=basic, 2=standard, 3=advanced, 4=auto
   tr::VlmDevice vlmDevice = tr::VlmDevice::Auto;                   // 0=auto, 1=gpu, 2=cpu
   tr::OcrDevice ocrDevice = tr::OcrDevice::Auto;                   // 0=auto, 1=gpu, 2=cpu
   bool xlsxSmartTypes = false;            // write numbers/percentages/amounts as native numbers
@@ -1710,7 +1710,8 @@ const std::vector<ModelChoice> g_ocrDeviceChoices = {
     {L"仅 CPU", L"cpu", false},
 };
 const std::vector<ModelChoice> g_quickModeChoices = {
-    {L"自研引擎（默认推荐）", L"self", true},
+    {L"自动选择（默认推荐）", L"auto", true},
+    {L"自研引擎", L"self", false},
     {L"MinerU 基础版", L"mineru", false},
     {L"MinerU2.5 标准版", L"mineru-standard", false},
     {L"MinerU2.5 增强版", L"mineru-advanced", false},
@@ -2918,22 +2919,25 @@ bool sourceIsPaddleCloud() {
 
 std::wstring algorithmToDir(tr::TableAlgorithm algo) {
   switch (algo) {
+    case tr::TableAlgorithm::SelfDeveloped: return L"self";
     case tr::TableAlgorithm::MinerU: return L"mineru";
     case tr::TableAlgorithm::MinerUStandard: return L"mineru-standard";
     case tr::TableAlgorithm::MinerUAdvanced: return L"mineru-advanced";
-    case tr::TableAlgorithm::SelfDeveloped:
-    default: return L"self";
+    case tr::TableAlgorithm::Auto:
+    default: return L"auto";
   }
 }
 
 tr::TableAlgorithm dirToAlgorithm(const std::wstring& dir) {
+  if (dir == L"self" || dir == L"native")
+    return tr::TableAlgorithm::SelfDeveloped;
   if (dir == L"mineru" || dir == L"mineru-basic" || dir == L"basic")
     return tr::TableAlgorithm::MinerU;
   if (dir == L"mineru-standard" || dir == L"standard")
     return tr::TableAlgorithm::MinerUStandard;
   if (dir == L"mineru-advanced" || dir == L"advanced")
     return tr::TableAlgorithm::MinerUAdvanced;
-  return tr::TableAlgorithm::SelfDeveloped;
+  return tr::TableAlgorithm::Auto;
 }
 
 std::wstring vlmDeviceToDir(tr::VlmDevice dev) {
@@ -2979,7 +2983,7 @@ int matchEnhanceTemplateIndex(const tr::EnhanceOptions& e) {
 std::wstring selectedAlgorithm() {
   Ctrl* c = findCtrl(kCtrlComboAlgorithm);
   if (!c || !c->items || c->sel < 0 || c->sel >= c->itemCount) {
-    return g ? algorithmToDir(g->tableAlgorithm) : L"self";
+    return g ? algorithmToDir(g->tableAlgorithm) : L"auto";
   }
   return c->items[c->sel].dir;
 }
@@ -3010,12 +3014,13 @@ tr::OcrDevice currentOcrDevice() {
 
 const wchar_t* quickModeHintText(int sel) {
   switch (sel) {
-    case 0: return L"图片与 PDF 全能，电子 PDF 优先直提";
-    case 1: return L"MinerU v4.4.1，常规图片与扫描件";
-    case 2: return L"电子 PDF 直提，图片用本地视觉模型";
-    case 3: return L"全本地视觉模型，适合复杂版式";
-    case 4: return L"百度 AI Studio 识别，需云端 Token";
-    case 5: return L"腾讯云表格识别 V3，需 SecretId/Key";
+    case 0: return L"智能路由：电子 PDF 直提，常规用自研，疑难表自动兜底 MinerU/VLM";
+    case 1: return L"纯自研引擎（PP-OCR + 单元格检测 + 网格重建），快速稳定";
+    case 2: return L"MinerU v4.4.1，常规图片与扫描件";
+    case 3: return L"电子 PDF 直提，图片用本地视觉模型";
+    case 4: return L"全本地视觉模型，适合复杂版式";
+    case 5: return L"百度 AI Studio 识别，需云端 Token";
+    case 6: return L"腾讯云表格识别 V3，需 SecretId/Key";
     default: return L"";
   }
 }
@@ -3451,7 +3456,7 @@ void syncControlStates() {
       tl->tooltip = L"腾讯云模式由云端直接处理，不使用本地 PDF 文本层";
     } else if (!algoSupportsTextLayer) {
       tl->tooltip =
-          L"当前算法始终走渲染识别；切换为「自研」或「MinerU2.5-Pro 标准版」时优先提取电子 PDF 文本层";
+          L"当前算法始终走渲染识别；切换为「自动选择」「自研」或「MinerU2.5-Pro 标准版」时优先提取电子 PDF 文本层";
     } else {
       tl->tooltip = L"电子版 PDF 优先直接提取原生文本层；关闭则强制渲染后 OCR";
     }
@@ -7145,7 +7150,7 @@ void startRecognition() {
     dirs.tableCls = join(g_config.auxTableCls);
     dirs.wiredCell = join(g_config.auxCellWired);
     dirs.wirelessCell = join(g_config.auxCellWireless);
-    if (dirs.tableAlgorithm == tr::TableAlgorithm::SelfDeveloped) {
+    if (tr::usesSelfPipeline(dirs.tableAlgorithm)) {
       const std::string docOriId =
           g_config.auxDocOri.empty() ? std::string("PP-LCNet_x1_0_doc_ori") : g_config.auxDocOri;
       const std::string layoutId =
@@ -12248,7 +12253,7 @@ bool loadHotkeySettings(const std::wstring& configPath = L"") {
   }
   readBool("autoCheckUpdate", g->autoCheckUpdate);
   readBool("notifyWhenBackground", g->notifyWhenBackground);
-  if (readInt("tableAlgorithm", v) && v >= 0 && v <= 3) {
+  if (readInt("tableAlgorithm", v) && v >= 0 && v <= 4) {
     g->tableAlgorithm = static_cast<tr::TableAlgorithm>(v);
   }
   if (readInt("vlmDevice", v) && v >= 0 && v <= 2) {
@@ -15467,10 +15472,10 @@ void onSelectComboItem(int comboIdx, int item) {
         }
       }
       if (!wantTencent && algorithmUsesVlm()) {
-        g->tableAlgorithm = tr::TableAlgorithm::SelfDeveloped;
+        g->tableAlgorithm = tr::TableAlgorithm::Auto;
         if (Ctrl* alg = findCtrl(kCtrlComboAlgorithm)) {
           for (int i = 0; i < alg->itemCount; ++i) {
-            if (alg->items[i].dir == L"self") { alg->sel = i; break; }
+            if (alg->items[i].dir == L"auto") { alg->sel = i; break; }
           }
         }
       }
@@ -15569,7 +15574,10 @@ void onSelectComboItem(int comboIdx, int item) {
   if (c.id == kCtrlComboAlgorithm) {
     g->tableAlgorithm = dirToAlgorithm(c.items[item].dir);
     saveHotkeySettings();
-    if (g->tableAlgorithm == tr::TableAlgorithm::MinerU) {
+    if (g->tableAlgorithm == tr::TableAlgorithm::Auto) {
+      setInfoBar(InfoSeverity::Info,
+                 L"已切换至自动选择（推荐）：电子 PDF 直提，常规表走自研，疑难表自动兜底 MinerU / 本地 VLM。");
+    } else if (g->tableAlgorithm == tr::TableAlgorithm::MinerU) {
       setInfoBar(InfoSeverity::Info,
                  L"已切换至 MinerU v4.4.1 Basic 算法（PP-OCR + SLANet_plus / 有线表重建），同时支持图片与 PDF。");
     } else if (g->tableAlgorithm == tr::TableAlgorithm::MinerUStandard) {

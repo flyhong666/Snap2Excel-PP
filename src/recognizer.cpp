@@ -4681,12 +4681,16 @@ std::vector<TableResult> Recognizer::Impl::runImage(
     mergePhantomSplitWiredRows(bgr, ocrBoxes, &result, effColorRules);
     recoverWiredMissingColspans(bgr, ocrBoxes, &result, effColorRules);
   }
-  // Dual-gate low-false-positive VLM escalation: combines OCR recognition confidence
-  // (Tier A) with physical-evidence & topological anomaly diagnostics from table_scorer
-  // (Tier B/C), and requires bidirectional scorer arbitration before accepting the VLM
-  // output. Only triggers when a local MinerU2.5-Pro VLM is already installed (zero
-  // silent downloads and ~0% false trigger rate on clean digital office tables).
-  if (!dirs.useCloudOcr && dirs.enhance.mode != PreprocessMode::RawModel &&
+  // Automatic multi-engine routing (TableAlgorithm::Auto only; explicit SelfDeveloped
+  // stays purely on the self-developed pipeline for deterministic behavior and speed):
+  //   1. Evaluate physical/topological evidence on the SelfDeveloped result.
+  //   2. If anomalies remain (energy >= 18, low OCR match, blank-row flood, or crammed
+  //      rows), try MinerU Basic (reusing loaded Paddle models) with strict scorer
+  //      arbitration first.
+  //   3. If decideVlmEscalation still triggers and local MinerU2.5-Pro VLM weights are
+  //      already installed, run VLM with bidirectional scorer arbitration.
+  if (dirs.tableAlgorithm == TableAlgorithm::Auto && !dirs.useCloudOcr &&
+      dirs.enhance.mode != PreprocessMode::RawModel &&
       !ocrBoxes.empty() && !result.grid.empty() && !result.grid[0].empty()) {
     int nonEmptyRec = 0, lowConfRec = 0;
     double scoreSum = 0.0;
@@ -4704,8 +4708,47 @@ std::vector<TableResult> Recognizer::Impl::runImage(
                                                  wired_detail::MaskTier::Standard, nullptr,
                                                  /*suppressDarkHalo=*/true);
     }
-    const table_scorer::TableEvidenceReport finalEv = table_scorer::evaluateTableEvidence(
+    table_scorer::TableEvidenceReport finalEv = table_scorer::evaluateTableEvidence(
         result, ocrBoxes, vlmHMask, vlmVMask, bgr.cols, bgr.rows);
+
+    // Stage 1: Fast MinerU Basic fallback when SelfDeveloped shows residual anomalies.
+    const bool needsMineruFallback =
+        (finalEv.energy() >= 18.0 || finalEv.ocrMatchRatio() < 0.92 ||
+         finalEv.blankRowRatio() >= 0.30 || finalEv.crammedMultiLineRows >= 1);
+    if (needsMineruFallback) {
+      try {
+        std::vector<TableResult> mineruTables = runImageMinerU(bgr, nullptr, cancel, isPdfPage);
+        if (mineruTables.size() == 1 && !mineruTables[0].grid.empty() &&
+            !mineruTables[0].grid[0].empty()) {
+          const table_scorer::TableEvidenceReport mineruEv = table_scorer::evaluateTableEvidence(
+              mineruTables[0], ocrBoxes, vlmHMask, vlmVMask, bgr.cols, bgr.rows);
+          const bool textPreserved =
+              mineruEv.totalChars >= (int)std::round((double)finalEv.totalChars * 0.90);
+          const bool energyMuchBetter = (mineruEv.energy() + 10.0 < finalEv.energy()) &&
+                                        (mineruEv.crammedMultiLineRows <= finalEv.crammedMultiLineRows);
+          const bool uncrammed =
+              (finalEv.crammedMultiLineRows >= 1 && mineruEv.crammedMultiLineRows == 0 &&
+               mineruEv.energy() <= finalEv.energy() + 6.0);
+          const bool acceptMineru = textPreserved && (energyMuchBetter || uncrammed);
+          TR_LOG_INFO("auto_route",
+                      "mineru_fallback accept=%d self(R=%d,C=%d,ch=%d,E=%.1f,cram=%d) vs "
+                      "mineru(R=%d,C=%d,ch=%d,E=%.1f,cram=%d)",
+                      acceptMineru ? 1 : 0, finalEv.rows, finalEv.cols, finalEv.totalChars,
+                      finalEv.energy(), finalEv.crammedMultiLineRows, mineruEv.rows, mineruEv.cols,
+                      mineruEv.totalChars, mineruEv.energy(), mineruEv.crammedMultiLineRows);
+          if (acceptMineru) {
+            result = std::move(mineruTables[0]);
+            finalEv = mineruEv;
+          }
+        }
+      } catch (const Cancelled&) {
+        throw;
+      } catch (const std::exception& e) {
+        TR_LOG_WARN("auto_route", "mineru_fallback failed, keeping self result: %s", e.what());
+      }
+    }
+
+    // Stage 2: Dual-gate low-false-positive local VLM escalation.
     const table_scorer::VlmRouteDecision route = table_scorer::decideVlmEscalation(
         finalEv, ocrRows, nonEmptyRec, lowConfRec, meanRecScore, isStrongWired(),
         bgr.cols, bgr.rows);

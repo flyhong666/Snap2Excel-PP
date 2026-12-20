@@ -28,21 +28,29 @@ enum class GridSensitivity {
 };
 
 // Table recognition algorithm backend:
-//   SelfDeveloped:  Snap2Excel-PP native pipeline (PP-OCR + SLANet + RT-DETR cell det + CV wired grid)
+//   SelfDeveloped:  Snap2Excel-PP native pipeline (PP-OCR + SLANet/SLANeXt + RT-DETR cell det + CV wired grid)
 //   MinerU:         MinerU basic C++ port (PP-OCR + SLANet_plus TableMatch + wired TableRecover)
 //   MinerUStandard: MinerU standard — electronic PDFs prefer native text-layer tables; images,
 //                   scanned PDFs, and complex tables use MinerU2.5-Pro-1.2B VLM (CPU + GPU)
 //   MinerUAdvanced: MinerU advanced — thoroughly uses MinerU2.5-Pro-1.2B VLM end-to-end for
 //                   all images and PDF pages (CPU + GPU)
+//   Auto:           Recommended automatic router — electronic PDFs prefer native text layer;
+//                   images/scans run SelfDeveloped first and escalate to MinerU Basic / local
+//                   MinerU2.5-Pro VLM with bidirectional scorer arbitration only on anomalies.
 enum class TableAlgorithm {
   SelfDeveloped = 0,
   MinerU = 1,
   MinerUStandard = 2,
   MinerUAdvanced = 3,
+  Auto = 4,
 };
 
 inline bool isMinerUVlmAlgorithm(TableAlgorithm a) {
   return a == TableAlgorithm::MinerUStandard || a == TableAlgorithm::MinerUAdvanced;
+}
+
+inline bool usesSelfPipeline(TableAlgorithm a) {
+  return a == TableAlgorithm::SelfDeveloped || a == TableAlgorithm::Auto;
 }
 
 // Execution device preference for MinerU2.5-Pro VLM (llama.cpp):
@@ -399,20 +407,15 @@ struct ModelDirs {
   // because they can change the recognised text; the Golden Test's references were
   // produced without them.
   EnhanceOptions enhance;
-
-  // Grid-line detection sensitivity policy for dense wired-table recovery and
-  // high-res column-rule text splitting. Defaults to Auto (progressive escalation).
+  // Wired-table gridline sensitivity (Auto / Standard / Adaptive / High).
   GridSensitivity gridSensitivity = GridSensitivity::Auto;
 
   // PDF rasterization, password, page selection, and cross-page merging options.
   PdfOptions pdf;
 
-  // Table recognition algorithm (defaults to MinerU basic; select SelfDeveloped explicitly
-  // for the self-developed pipeline and Golden Test parity, or MinerUStandard / MinerUAdvanced
-  // for MinerU2.5-Pro VLM).
-  TableAlgorithm tableAlgorithm = TableAlgorithm::MinerU;
-
-  // Execution device for local Paddle Inference (PP-OCR / SLANet / PP-LCNet / RT-DETR).
+  // Table recognition algorithm (defaults to Auto, which runs SelfDeveloped first and
+  // escalates to MinerU Basic / local MinerU2.5-Pro VLM only on detected anomalies).
+  TableAlgorithm tableAlgorithm = TableAlgorithm::Auto;
   OcrDevice ocrDevice = OcrDevice::Auto;
   int ocrGpuId = 0;
 
