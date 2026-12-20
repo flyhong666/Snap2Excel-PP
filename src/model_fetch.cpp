@@ -732,7 +732,18 @@ bool parseAppConfigJson(const std::string& text, AppConfig& out) {
       return false;
     if (j.contains("table_algorithms") &&
         parseChoiceList(j["table_algorithms"], c.tableAlgorithms, true)) {
-      // Parsed from config.json
+      // Ensure "auto" is always present even when loading an older external config.json
+      bool hasAuto = false;
+      for (const auto& item : c.tableAlgorithms) {
+        if (item.dir == L"auto") {
+          hasAuto = true;
+          break;
+        }
+      }
+      if (!hasAuto) {
+        c.tableAlgorithms.insert(c.tableAlgorithms.begin(),
+                                 {L"自动选择（推荐）", L"auto", false});
+      }
     } else {
       c.tableAlgorithms = {
           {L"自动选择（推荐）", L"auto", true},

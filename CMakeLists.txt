@@ -101,6 +101,12 @@ if(EXISTS "${CMAKE_SOURCE_DIR}/third_party/onnxruntime/lib/onnxruntime.lib"
     list(APPEND COMMON_LINK_OPTS /DELAYLOAD:llama.dll /DELAYLOAD:mtmd.dll)
   endif()
 
+  # Track embedded JSON manifests as explicit dependencies of app.rc so Ninja/CMake
+  # always recompiles app.rc.res whenever config.json or models.json changes.
+  set_source_files_properties(resources/app.rc PROPERTIES
+    OBJECT_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/resources/config.json;${CMAKE_CURRENT_SOURCE_DIR}/resources/models.json"
+  )
+
   # CLI executable
   add_executable(Snap2Excel-PP-cli src/main.cpp resources/app.rc)
   target_include_directories(Snap2Excel-PP-cli PRIVATE "${CMAKE_SOURCE_DIR}/resources")
