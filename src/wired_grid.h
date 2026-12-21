@@ -517,14 +517,12 @@ inline bool detectGridCoordinates(const cv::Mat& hMask, const cv::Mat& vMask,
   // (where double/thick borders span more pixels) without merging tight rows on
   // ordinary screenshots.
   std::vector<double> heights;
-  double ocrMinY = 1e18, ocrMaxY = -1e18, ocrMinX = 1e18, ocrMaxX = -1e18;
+  double ocrMinY = 1e18, ocrMaxY = -1e18;
   for (const auto& b : ocrBoxes) {
     if (b.text.empty()) continue;
     heights.push_back(b.rect.y2 - b.rect.y1);
     ocrMinY = std::min(ocrMinY, b.rect.y1);
     ocrMaxY = std::max(ocrMaxY, b.rect.y2);
-    ocrMinX = std::min(ocrMinX, b.rect.x1);
-    ocrMaxX = std::max(ocrMaxX, b.rect.x2);
   }
   const double medH = medianOr(heights, 10.0);
   const int effMinRowGap =
@@ -653,11 +651,22 @@ inline bool detectGridCoordinates(const cv::Mat& hMask, const cv::Mat& vMask,
   if (ys->size() < 2 || xs->size() < 2) return false;  // < 2 vertical rules: cannot form a wired grid
   const double margin = std::max(10.0, medH * 0.5);
   if (!ocrBoxes.empty()) {
+    const int tableY0 = ys->front();
+    const int tableY1 = ys->back();
+    double inTableMinX = 1e18, inTableMaxX = -1e18;
+    for (const auto& b : ocrBoxes) {
+      if (b.text.empty()) continue;
+      const double cy = 0.5 * (b.rect.y1 + b.rect.y2);
+      if (cy >= tableY0 && cy <= tableY1) {
+        inTableMinX = std::min(inTableMinX, b.rect.x1);
+        inTableMaxX = std::max(inTableMaxX, b.rect.x2);
+      }
+    }
     if (ys->front() > (int)(medH * 0.5) && ocrMinY < ys->front() - margin)
       ys->insert(ys->begin(), 0);
     if (ys->back() < h - 1 && ocrMaxY > ys->back() + margin) ys->push_back(h - 1);
-    if (xs->front() > 2 && ocrMinX < xs->front() - 10) xs->insert(xs->begin(), 0);
-    if (xs->back() < w - 1 && ocrMaxX > xs->back() + 10) xs->push_back(w - 1);
+    if (xs->front() > 2 && inTableMinX < xs->front() - 10) xs->insert(xs->begin(), 0);
+    if (xs->back() < w - 1 && inTableMaxX > xs->back() + 10) xs->push_back(w - 1);
   }
 
   // A grid with far fewer columns than the structure model cannot be trusted
@@ -676,18 +685,52 @@ inline bool detectGridCoordinates(const cv::Mat& hMask, const cv::Mat& vMask,
 // by a coloured fill disappears from the neutral mask while the fills still differ.
 inline double borderCoverage(const cv::Mat& mask, const cv::Mat& gray, bool vertical,
                              int x, int y, int span, int gradient, int lineContrast = 0) {
+  if (span <= 0) return 0.0;
   const int h = mask.rows, w = mask.cols;
   int drawn = 0, total = 0;
+
+  auto computeFillStep = [&](const std::vector<int>& flankA, const std::vector<int>& flankB,
+                             int* stepSignOut) -> bool {
+    *stepSignOut = 0;
+    if (flankA.empty() || flankB.empty()) return false;
+    std::vector<int> a = flankA, b = flankB;
+    const int p75A = percentileInt(a, 0.75, 255);
+    const int p75B = percentileInt(b, 0.75, 255);
+    const int p25A = percentileInt(a, 0.25, 0);
+    const int p25B = percentileInt(b, 0.25, 0);
+    int diff = 0;
+    if (p75A >= 128 && p75B >= 128) {
+      diff = p75A - p75B;
+    } else if (p25A < 128 && p25B < 128) {
+      diff = p25A - p25B;
+    } else {
+      diff = p75A - p75B;
+    }
+    if (std::abs(diff) <= gradient) return false;
+    *stepSignOut = (diff > 0) ? 1 : -1;
+    return true;
+  };
+
   if (vertical) {
     const int x0 = std::max(0, x - 2), x1 = std::min(w, x + 3);
     const int gl = std::max(0, x - 4), gr = std::min(w - 1, x + 4);
     const int cx0 = std::max(0, x - 1), cx1 = std::min(w - 1, x + 1);
+    std::vector<int> flankL, flankR;
+    flankL.reserve((size_t)span);
+    flankR.reserve((size_t)span);
     for (int yy = y; yy < y + span; ++yy) {
+      flankL.push_back((int)gray.at<uchar>(yy, gl));
+      flankR.push_back((int)gray.at<uchar>(yy, gr));
+    }
+    int stepSign = 0;
+    const bool hasFillStep = computeFillStep(flankL, flankR, &stepSign);
+    for (int i = 0; i < span; ++i) {
+      const int yy = y + i;
       bool hit = cv::countNonZero(mask.row(yy).colRange(x0, x1)) > 0;
       if (!hit) {
-        const int vl = (int)gray.at<uchar>(yy, gl);
-        const int vr = (int)gray.at<uchar>(yy, gr);
-        if (std::abs(vl - vr) > gradient) {
+        const int vl = flankL[(size_t)i];
+        const int vr = flankR[(size_t)i];
+        if (hasFillStep && (vl - vr) * stepSign > gradient) {
           hit = true;
         } else if (lineContrast > 0) {
           // A thin rule between two identical fills has vl == vr; detect its local
@@ -707,12 +750,22 @@ inline double borderCoverage(const cv::Mat& mask, const cv::Mat& gray, bool vert
     const int y0 = std::max(0, y - 2), y1 = std::min(h, y + 3);
     const int gt = std::max(0, y - 4), gb = std::min(h - 1, y + 4);
     const int cy0 = std::max(0, y - 1), cy1 = std::min(h - 1, y + 1);
+    std::vector<int> flankT, flankB;
+    flankT.reserve((size_t)span);
+    flankB.reserve((size_t)span);
     for (int xx = x; xx < x + span; ++xx) {
+      flankT.push_back((int)gray.at<uchar>(gt, xx));
+      flankB.push_back((int)gray.at<uchar>(gb, xx));
+    }
+    int stepSign = 0;
+    const bool hasFillStep = computeFillStep(flankT, flankB, &stepSign);
+    for (int i = 0; i < span; ++i) {
+      const int xx = x + i;
       bool hit = cv::countNonZero(mask.col(xx).rowRange(y0, y1)) > 0;
       if (!hit) {
-        const int vt = (int)gray.at<uchar>(gt, xx);
-        const int vb = (int)gray.at<uchar>(gb, xx);
-        if (std::abs(vt - vb) > gradient) {
+        const int vt = flankT[(size_t)i];
+        const int vb = flankB[(size_t)i];
+        if (hasFillStep && (vt - vb) * stepSign > gradient) {
           hit = true;
         } else if (lineContrast > 0) {
           const int flank = (vt + vb) / 2;
@@ -745,9 +798,11 @@ inline std::vector<std::vector<cv::Point>> splitPolygonsAtGridRules(
     const cv::Mat& bgr, const std::vector<std::vector<cv::Point>>& polys,
     bool colorRules = false, GridSensitivity sensitivity = GridSensitivity::Auto) {
   if (bgr.empty() || bgr.type() != CV_8UC3 || polys.empty()) return polys;
-  // Only high-resolution pages reach the detection scale where a line of text
-  // bridges a rule; ordinary screenshots keep the unmodified DB polygons.
-  if (std::max(bgr.rows, bgr.cols) <= 1600) return polys;
+  // High-res pages (>1600 px) always reach the DBNet downscale regime where text bridges
+  // rules. Medium-res pages (961..1600 px) only need splitting when the table actually has
+  // dense narrow columns; ordinary screenshots keep the unmodified DB polygons.
+  const int longSide = std::max(bgr.rows, bgr.cols);
+  if (longSide <= 960) return polys;
 
   const int h = bgr.rows, w = bgr.cols;
   const int thresh = std::max(3, h / 10);
@@ -774,6 +829,12 @@ inline std::vector<std::vector<cv::Point>> splitPolygonsAtGridRules(
     rules = findRules(MaskTier::Adaptive, &vMask, &cfg);
   }
   if (rules.empty()) return polys;
+  if (longSide <= 1600) {
+    if (rules.size() < 14) return polys;
+    const double avgColW =
+        static_cast<double>(rules.back() - rules.front()) / static_cast<double>(rules.size() - 1);
+    if (avgColW > 60.0) return polys;
+  }
 
   cv::Mat gray;
   cv::cvtColor(bgr, gray, cv::COLOR_BGR2GRAY);
@@ -890,6 +951,19 @@ inline bool buildMergedCellsFromMasks(const cv::Mat& hMask, const cv::Mat& vMask
       hOpen[(size_t)r][(size_t)c] = cov < cfg.mergeEdgeThreshold ? 1 : 0;
     }
   }
+
+  // When both synthetic outer margin rows (y=0 / y=h-1) and synthetic outer margin
+  // columns (x=0 / x=w-1) are present, their unbordered corners would otherwise unite
+  // into a non-rectangular L/C/O-shaped frame wrapping the table. Keep outer title/footer
+  // bands separated horizontally from side margin columns at those corners.
+  const bool hasTopMargin = (R >= 2 && ys.front() == 0);
+  const bool hasBotMargin = (R >= 2 && ys.back() == gray.rows - 1);
+  const bool hasLeftMargin = (C >= 2 && xs.front() == 0);
+  const bool hasRightMargin = (C >= 2 && xs.back() == gray.cols - 1);
+  if (hasTopMargin && hasLeftMargin) hOpen[0][0] = 0;
+  if (hasTopMargin && hasRightMargin) hOpen[0][(size_t)(C - 1)] = 0;
+  if (hasBotMargin && hasLeftMargin) hOpen[(size_t)(R - 2)][0] = 0;
+  if (hasBotMargin && hasRightMargin) hOpen[(size_t)(R - 2)][(size_t)(C - 1)] = 0;
 
   auto computeRegions = [&](std::vector<int>* atomRegion) {
     Dsu dsu(R * C);
