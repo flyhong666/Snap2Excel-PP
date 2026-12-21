@@ -1309,7 +1309,7 @@ PaddleDevice resolvePaddleDevice(OcrDevice requested, int& gpuId) {
     if (const char* env = std::getenv("SNAP2EXCEL_OCR_DEVICE"); env && *env) {
       std::string v = env;
       for (char& c : v) c = (char)std::tolower((unsigned char)c);
-      if (v == "gpu" || v == "cuda") eff = OcrDevice::Gpu;
+      if (v == "gpu" || v == "cuda" || v == "dml" || v == "directml") eff = OcrDevice::Gpu;
       else if (v == "cpu") eff = OcrDevice::Cpu;
       else if (v == "auto") eff = OcrDevice::Auto;
     }
@@ -1368,23 +1368,42 @@ Recognizer::Recognizer(const ModelDirs& dirs, ProvisionFn provision, bool reuseM
   const bool needsPaddle = !dirs.useTencentOcr && !isMinerUVlmAlgorithm(dirs.tableAlgorithm);
   const bool useCuda =
       needsPaddle && (paddleDev != PaddleDevice::Cpu) && ortCudaEpAvailable(gpuId);
+  const bool useOvGpu =
+      needsPaddle && (paddleDev == PaddleDevice::Gpu) && !useCuda && openVinoGpuAvailable();
   const bool useDmlOnly =
-      needsPaddle && (paddleDev == PaddleDevice::Gpu) && !useCuda &&
-      !detail::fileExistsNearExe(L"openvino_intel_gpu_plugin.dll") && ortDmlEpAvailable();
-  if (useCuda || useDmlOnly) {
+      needsPaddle && (paddleDev == PaddleDevice::Gpu) && !useCuda && !useOvGpu &&
+      ortDmlHardwareGpuAvailable(gpuId);
+  if (useCuda) {
     impl_->hwProfile.allowParallelBranches = false;
     impl_->hwProfile.recWorkers = 1;
   } else if (const char* envW = std::getenv("SNAP2EXCEL_REC_WORKERS"); envW && *envW) {
     const int parsed = std::atoi(envW);
     if (parsed >= 1) impl_->hwProfile.recWorkers = parsed;
   }
+  const char* gpuBackend = "cpu";
+  std::string gpuName;
+  if (useCuda) {
+    gpuBackend = "cuda";
+  } else if (useOvGpu) {
+    gpuBackend = "openvino-gpu";
+  } else if (useDmlOnly) {
+    gpuBackend = "dml";
+    gpuName = probeDxgiGpu(gpuId).description;
+  } else if (needsPaddle && paddleDev == PaddleDevice::Auto) {
+    gpuBackend = "auto";
+    if (ortDmlEpAvailable()) {
+      const DxgiGpuInfo dxgi = probeDxgiGpu(gpuId);
+      if (dxgi.hasHardwareGpu) gpuName = dxgi.description;
+    }
+  }
   TR_LOG_INFO("recognizer",
-              "init algo=%d reuse=%d cores=%d/%d mem_low=%d mem_high=%d parallel=%d rec_workers=%d paddle_gpu=%d",
+              "init algo=%d reuse=%d cores=%d/%d mem_low=%d mem_high=%d parallel=%d rec_workers=%d paddle_gpu=%d backend=%s adapter=%s",
               (int)dirs.tableAlgorithm, reuseModels ? 1 : 0,
               impl_->hwProfile.perfCores, impl_->hwProfile.physicalCores,
               impl_->hwProfile.lowMemory ? 1 : 0, impl_->hwProfile.highMemory ? 1 : 0,
               impl_->hwProfile.allowParallelBranches ? 1 : 0, impl_->hwProfile.recWorkers,
-              (useCuda || useDmlOnly) ? 1 : 0);
+              (useCuda || useDmlOnly) ? 1 : 0, gpuBackend,
+              gpuName.empty() ? "-" : gpuName.c_str());
 }
 
 void Recognizer::releaseModels() const {

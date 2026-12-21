@@ -15,6 +15,7 @@
 #include <vector>
 
 #pragma warning(push, 0)
+#include <dxgi.h>
 #include "onnxruntime_cxx_api.h"
 #pragma warning(pop)
 
@@ -520,28 +521,165 @@ inline std::atomic<bool>& ortCudaRuntimeFaulted() {
   return faulted;
 }
 
+inline std::atomic<bool>& ortDmlRuntimeFaulted() {
+  static std::atomic<bool> faulted{false};
+  return faulted;
+}
+
 inline std::atomic<bool>& ovCpuRuntimeFaulted() {
   static std::atomic<bool> faulted{false};
   return faulted;
 }
 
+inline std::string envOcrBackendOverride() {
+  static const std::string val = []() {
+    const char* env = std::getenv("SNAP2EXCEL_OCR_BACKEND");
+    if (!env || !*env) return std::string();
+    std::string s(env);
+    for (char& c : s) c = (char)std::tolower((unsigned char)c);
+    return s;
+  }();
+  return val;
+}
+
+struct DxgiGpuInfo {
+  bool hasHardwareGpu = false;
+  bool isAmd = false;
+  bool isIntel = false;
+  bool isNvidia = false;
+  bool isIntegrated = false;
+  int preferredAdapterIndex = 0;
+  uint32_t vendorId = 0;
+  uint64_t dedicatedVramMB = 0;
+  uint64_t sharedSysMemMB = 0;
+  std::string description;
+};
+
+// Dynamically probes DXGI hardware adapters (zero link-time dxgi.lib dependency) so DirectML
+// can detect AMD / Intel / NVIDIA GPUs, skip Microsoft WARP software renderers, and distinguish
+// integrated GPUs (e.g. Ryzen 4750U Vega 7 UMA) from discrete GPUs.
+inline DxgiGpuInfo probeDxgiGpu(int requestedGpuId = 0) {
+  struct AdapterEntry {
+    int index = 0;
+    uint32_t vendorId = 0;
+    uint64_t dedicatedMB = 0;
+    uint64_t sharedMB = 0;
+    bool isIntegrated = false;
+    std::string description;
+  };
+  static std::mutex probeMutex;
+  static bool probed = false;
+  static std::vector<AdapterEntry> hwAdapters;
+
+  std::lock_guard<std::mutex> lock(probeMutex);
+  if (!probed) {
+    probed = true;
+    HMODULE hDxgi = LoadLibraryExW(L"dxgi.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
+    if (hDxgi) {
+      using CreateFactory1Fn = HRESULT(WINAPI*)(REFIID, void**);
+      auto createFactory1 =
+          reinterpret_cast<CreateFactory1Fn>(GetProcAddress(hDxgi, "CreateDXGIFactory1"));
+      if (createFactory1) {
+        IDXGIFactory1* factory = nullptr;
+        if (SUCCEEDED(createFactory1(__uuidof(IDXGIFactory1),
+                                     reinterpret_cast<void**>(&factory))) &&
+            factory) {
+          for (UINT idx = 0;; ++idx) {
+            IDXGIAdapter1* adapter = nullptr;
+            if (factory->EnumAdapters1(idx, &adapter) == DXGI_ERROR_NOT_FOUND || !adapter) break;
+            DXGI_ADAPTER_DESC1 desc{};
+            if (SUCCEEDED(adapter->GetDesc1(&desc))) {
+              const bool isSoftware =
+                  ((desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE) != 0) || (desc.VendorId == 0x1414u);
+              if (!isSoftware) {
+                AdapterEntry e;
+                e.index = (int)idx;
+                e.vendorId = desc.VendorId;
+                e.dedicatedMB = (uint64_t)(desc.DedicatedVideoMemory / (1024ULL * 1024ULL));
+                e.sharedMB = (uint64_t)(desc.SharedSystemMemory / (1024ULL * 1024ULL));
+                // Integrated GPUs (e.g. AMD Ryzen Vega / Intel Iris Xe) report <= 1.5 GB dedicated
+                // UMA carve-out with much larger shared system memory.
+                e.isIntegrated =
+                    (e.dedicatedMB <= 1536ULL) && (e.sharedMB >= e.dedicatedMB * 2ULL);
+                e.description = narrowUtf8(desc.Description);
+                hwAdapters.push_back(std::move(e));
+              }
+            }
+            adapter->Release();
+          }
+          factory->Release();
+        }
+      }
+      FreeLibrary(hDxgi);
+    }
+  }
+
+  DxgiGpuInfo info;
+  if (hwAdapters.empty()) return info;
+
+  const AdapterEntry* chosen = nullptr;
+  if (requestedGpuId > 0) {
+    for (const auto& a : hwAdapters) {
+      if (a.index == requestedGpuId) {
+        chosen = &a;
+        break;
+      }
+    }
+    if (!chosen) return info;
+  } else {
+    // Prefer discrete GPU with largest dedicated VRAM when multiple hardware adapters exist;
+    // on single-iGPU laptops (e.g. 4750U + Vega 7), this selects adapter 0 directly.
+    chosen = &hwAdapters.front();
+    for (const auto& a : hwAdapters) {
+      if (a.dedicatedMB > chosen->dedicatedMB) chosen = &a;
+    }
+  }
+
+  info.hasHardwareGpu = true;
+  info.preferredAdapterIndex = chosen->index;
+  info.vendorId = chosen->vendorId;
+  info.isAmd = (chosen->vendorId == 0x1002u);
+  info.isNvidia = (chosen->vendorId == 0x10DEu);
+  info.isIntel = (chosen->vendorId == 0x8086u);
+  info.isIntegrated = chosen->isIntegrated;
+  info.dedicatedVramMB = chosen->dedicatedMB;
+  info.sharedSysMemMB = chosen->sharedMB;
+  info.description = chosen->description;
+  return info;
+}
+
 inline bool ortCudaEpAvailable(int gpuId = 0) {
+  const std::string ov = envOcrBackendOverride();
+  if (ov == "dml" || ov == "directml" || ov == "openvino" || ov == "cpu") return false;
   return !ortCudaRuntimeFaulted().load(std::memory_order_relaxed) &&
          detail::fileExistsNearExe(L"onnxruntime_providers_cuda.dll") &&
          cudaDriverDeviceAvailable(gpuId);
 }
 
 inline bool ortDmlEpAvailable() {
-  return detail::getOrtDmlApi() != nullptr &&
+  const std::string ov = envOcrBackendOverride();
+  if (ov == "cpu" || ov == "openvino" || ov == "cuda") return false;
+  return !ortDmlRuntimeFaulted().load(std::memory_order_relaxed) &&
+         detail::getOrtDmlApi() != nullptr &&
          (detail::fileExistsNearExe(L"DirectML.dll") ||
           GetModuleHandleW(L"DirectML.dll") != nullptr);
 }
 
+inline bool ortDmlHardwareGpuAvailable(int gpuId = 0) {
+  return ortDmlEpAvailable() && probeDxgiGpu(gpuId).hasHardwareGpu;
+}
+
+inline bool ortDmlGpuIsIntegrated(int gpuId = 0) {
+  return probeDxgiGpu(gpuId).isIntegrated;
+}
+
 inline bool openVinoGpuAvailable() {
+  const std::string ov = envOcrBackendOverride();
+  if (ov == "dml" || ov == "directml" || ov == "cpu" || ov == "cuda") return false;
   if (!detail::fileExistsNearExe(L"openvino_intel_gpu_plugin.dll")) return false;
-  auto& ov = detail::OpenVinoApi::instance();
-  ov.ensureGpuProbed();
-  return ov.gpuAvailable;
+  auto& api = detail::OpenVinoApi::instance();
+  api.ensureGpuProbed();
+  return api.gpuAvailable;
 }
 
 inline bool openVinoGpuIsIntegrated() {
@@ -556,9 +694,9 @@ inline bool paddleCompiledWithGpu() {
          openVinoGpuAvailable() || ortDmlEpAvailable();
 }
 
-// Compatibility name: true when a discrete CUDA GPU or OpenVINO Intel GPU is ready for Auto mode.
+// Compatibility name: true when a CUDA GPU, OpenVINO Intel GPU, or DirectML hardware GPU is ready.
 inline bool paddleGpuAvailable(int gpuId = 0) {
-  return ortCudaEpAvailable(gpuId) || openVinoGpuAvailable();
+  return ortCudaEpAvailable(gpuId) || openVinoGpuAvailable() || ortDmlHardwareGpuAvailable(gpuId);
 }
 
 // Per-model engine configuration. `enableOnednn` opts a model (det/cell) into the
@@ -656,6 +794,47 @@ class Engine {
       usingGpu_ = false;
     };
 
+    auto tryBuildDirectMl = [&](bool allowStaticAndDynamic) {
+      // Keep models that either trigger DirectML numerical/operator bugs or severe D3D12
+      // shader-compile stalls on fast, lossless CPU:
+      //   - PP-OCR rec (_rec): DirectML miscomputes SVTR attention/Reshape ops (corrupting cells)
+      //   - RT-DETR cell_det: 2200+ Constants / 370+ Reshapes cause ~40-50s cold HLSL compile stalls
+      //   - SLANet / SLANeXt: Loop-17 autoregressive decoder triggers per-step CPU<->D3D12 syncs
+      //   - table_cls: ~1.8ms tiny classifier (faster on CPU than D3D12 init)
+      // Pure CNN models (PP-OCR det, layout_det, doc_ori) run cleanly on DirectML (AMD/Intel/NVIDIA)
+      // while 4750U / multi-core CPUs handle rec/cell/structure in true heterogeneous CPU+GPU mode.
+      const bool isSlaNet = onnxPath_.find(L"SLANet") != std::wstring::npos ||
+                            onnxPath_.find(L"SLANeXt") != std::wstring::npos;
+      const bool isCls = onnxPath_.find(L"table_cls") != std::wstring::npos;
+      const bool isCell = onnxPath_.find(L"cell_det") != std::wstring::npos;
+      const bool isRec = onnxPath_.find(L"_rec\\") != std::wstring::npos ||
+                         onnxPath_.find(L"_rec/") != std::wstring::npos;
+      if (isSlaNet || isCls || isRec || isCell) {
+        if (isCell && opt.enableOnednn && tryBuildOpenVino(numThreads, false, "f32")) {
+          usingGpu_ = false;
+          usingDml_ = false;
+          return;
+        }
+        session_ = buildOrtSession(numThreads, false, false);
+        usingGpu_ = false;
+        usingDml_ = false;
+        return;
+      }
+      if (!allowStaticAndDynamic && opt.staticInputShape.empty()) {
+        return;
+      }
+      try {
+        session_ = buildOrtSession(numThreads, false, true);
+        usingGpu_ = true;
+        usingDml_ = true;
+      } catch (...) {
+        ortDmlRuntimeFaulted().store(true, std::memory_order_relaxed);
+        session_.reset();
+        usingGpu_ = false;
+        usingDml_ = false;
+      }
+    };
+
     if (opt.device == PaddleDevice::Gpu) {
       if (ortCudaEpAvailable(opt.gpuId)) {
         try {
@@ -672,21 +851,11 @@ class Engine {
       if (!session_ && !ov_) {
         if (openVinoGpuAvailable()) {
           buildOpenVinoIntelGpu();
-        } else if (ortDmlEpAvailable()) {
-          // SLANet's Loop-17 autoregressive decoder triggers per-step CPU<->D3D12 syncs on
-          // DirectML and is far faster on ORT CPU (~220 ms). Keep it on CPU under DirectML.
-          const bool isSlaNet = onnxPath_.find(L"SLANet") != std::wstring::npos ||
-                                onnxPath_.find(L"SLANeXt") != std::wstring::npos;
-          if (isSlaNet) {
-            session_ = buildOrtSession(numThreads, false, false);
-            usingGpu_ = false;
-          } else {
-            session_ = buildOrtSession(numThreads, false, true);
-            usingGpu_ = true;
-          }
+        } else if (ortDmlHardwareGpuAvailable(opt.gpuId)) {
+          tryBuildDirectMl(/*allowStaticAndDynamic=*/true);
         } else {
           throw std::runtime_error(
-              "未检测到可用的 GPU 推理后端（需要 CUDA EP、OpenVINO Intel GPU 或 DirectML.dll）。"
+              "未检测到可用的 GPU 推理后端（需要 CUDA EP、OpenVINO Intel GPU 或支持 DirectML 的硬件显卡）。"
               "请检查显卡驱动与程序目录 DLL，或切换回 CPU / 自动模式。");
         }
       }
@@ -703,12 +872,14 @@ class Engine {
           usingCuda_ = false;
         }
       } else {
-        // Avoid probing/loading OpenCL drivers in Auto mode unless an explicit static-shape
-        // Intel GPU fast-path engine (e.g. RecModel >=96 boxes or extreme-tall DetModel) asks
-        // for it; dynamic models (det, cell_det, table_cls, SLANet) stay on fast low-RAM CPU.
-        const bool wantsOvGpu = !opt.staticInputShape.empty();
-        if (wantsOvGpu && openVinoGpuAvailable()) {
+        // Avoid probing/loading GPU drivers in Auto mode unless a static-shape GPU fast-path
+        // (RecModel >= 96 boxes on Intel OpenVINO GPU, or 2D-tiled DetModel on OpenVINO/DirectML)
+        // asks for it; dynamic models (det, cell_det, table_cls, SLANet) stay on fast low-RAM CPU.
+        const bool wantsStaticGpu = !opt.staticInputShape.empty();
+        if (wantsStaticGpu && openVinoGpuAvailable()) {
           buildOpenVinoIntelGpu();
+        } else if (wantsStaticGpu && ortDmlHardwareGpuAvailable(opt.gpuId)) {
+          tryBuildDirectMl(/*allowStaticAndDynamic=*/false);
         }
       }
     }
@@ -778,8 +949,13 @@ class Engine {
       ortOuts = session_->Run(runOpts, inNames.data(), inVals.data(),
                               inVals.size(), outNames.data(), outNames.size());
     } catch (const Ort::Exception&) {
-      if (!usingCuda_) throw;
-      fallbackFromCuda();
+      if (usingCuda_) {
+        fallbackFromCuda();
+      } else if (usingDml_) {
+        fallbackFromDml();
+      } else {
+        throw;
+      }
       if (ov_) return runOpenVino(inputs);
       Ort::RunOptions cpuRunOpts{nullptr};
       if (!usingGpu_) {
@@ -825,8 +1001,13 @@ class Engine {
     try {
       ortOuts = session_->Run(runOpts, &inName, &inVal, 1, &outName, 1);
     } catch (const Ort::Exception&) {
-      if (!usingCuda_) throw;
-      fallbackFromCuda();
+      if (usingCuda_) {
+        fallbackFromCuda();
+      } else if (usingDml_) {
+        fallbackFromDml();
+      } else {
+        throw;
+      }
       if (ov_) {
         auto res = runOpenVino({{inputNames_[0], in}});
         out = std::move(res.front());
@@ -892,6 +1073,8 @@ class Engine {
   }
 
   bool usingGpu() const { return usingGpu_; }
+  bool usingDml() const { return usingDml_; }
+  bool usingOpenVino() const { return ov_ != nullptr; }
 
  private:
   std::shared_ptr<Ort::Session> buildOrtSession(int numThreads, bool tryCuda, bool tryDml) const {
@@ -926,7 +1109,10 @@ class Engine {
         throw std::runtime_error("DirectML EP 不可用");
       }
       so.DisableMemPattern();
-      OrtStatus* st = dml->SessionOptionsAppendExecutionProvider_DML(so, std::max(0, opt_.gpuId));
+      const DxgiGpuInfo dxgi = probeDxgiGpu(opt_.gpuId);
+      const int effectiveGpuId =
+          (opt_.gpuId > 0) ? opt_.gpuId : (dxgi.hasHardwareGpu ? dxgi.preferredAdapterIndex : 0);
+      OrtStatus* st = dml->SessionOptionsAppendExecutionProvider_DML(so, effectiveGpuId);
       if (st) {
         std::string msg = Ort::GetApi().GetErrorMessage(st);
         Ort::GetApi().ReleaseStatus(st);
@@ -1072,25 +1258,49 @@ class Engine {
     ov_.reset();
     ovParentRef_.reset();
     const int numThreads = opt_.threads > 0 ? opt_.threads : detectPhysicalCores();
-    if (opt_.device == PaddleDevice::Gpu && ortDmlEpAvailable()) {
+    if (opt_.device == PaddleDevice::Gpu && ortDmlHardwareGpuAvailable(opt_.gpuId)) {
       const bool isSlaNet = onnxPath_.find(L"SLANet") != std::wstring::npos ||
                             onnxPath_.find(L"SLANeXt") != std::wstring::npos;
-      if (!isSlaNet) {
+      const bool isCls = onnxPath_.find(L"table_cls") != std::wstring::npos;
+      const bool isCell = onnxPath_.find(L"cell_det") != std::wstring::npos;
+      const bool isRec = onnxPath_.find(L"_rec\\") != std::wstring::npos ||
+                         onnxPath_.find(L"_rec/") != std::wstring::npos;
+      if (!isSlaNet && !isCls && !isCell && !isRec) {
         try {
           session_ = buildOrtSession(numThreads, false, true);
           usingGpu_ = true;
+          usingDml_ = true;
           return;
         } catch (...) {
+          ortDmlRuntimeFaulted().store(true, std::memory_order_relaxed);
           session_.reset();
         }
       }
     }
     if (opt_.enableOnednn && tryBuildOpenVino(numThreads, false, "f32")) {
       usingGpu_ = false;
+      usingDml_ = false;
       return;
     }
     session_ = buildOrtSession(numThreads, false, false);
     usingGpu_ = false;
+    usingDml_ = false;
+  }
+
+  // Fallback when DirectML EP fails lazily during Run() (e.g. DXGI device removed,
+  // driver TDR, or unsupported op on an AMD/Intel iGPU) so recognition completes on CPU.
+  void fallbackFromDml() {
+    ortDmlRuntimeFaulted().store(true, std::memory_order_relaxed);
+    usingDml_ = false;
+    usingGpu_ = false;
+    session_.reset();
+    ov_.reset();
+    ovParentRef_.reset();
+    const int numThreads = opt_.threads > 0 ? opt_.threads : detectPhysicalCores();
+    if (opt_.enableOnednn && tryBuildOpenVino(numThreads, false, "f32")) {
+      return;
+    }
+    session_ = buildOrtSession(numThreads, false, false);
   }
 
   // Fallback when OpenVINO CPU faults at runtime (e.g. SEH 0xc0000094 inside
@@ -1246,6 +1456,7 @@ class Engine {
   std::vector<std::string> outputNames_;
   bool usingGpu_ = false;
   bool usingCuda_ = false;
+  bool usingDml_ = false;
 };
 
 }  // namespace tr

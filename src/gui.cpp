@@ -1705,8 +1705,8 @@ const std::vector<ModelChoice> g_vlmDeviceChoices = {
     {L"仅 CPU", L"cpu", false},
 };
 const std::vector<ModelChoice> g_ocrDeviceChoices = {
-    {L"自动（CUDA 优先 / CPU 回退）", L"auto", true},
-    {L"仅 GPU（CUDA）", L"gpu", false},
+    {L"自动（GPU 协同 / CPU 回退）", L"auto", true},
+    {L"GPU 加速（CUDA / DirectML / OpenVINO）", L"gpu", false},
     {L"仅 CPU", L"cpu", false},
 };
 const std::vector<ModelChoice> g_quickModeChoices = {
@@ -15610,9 +15610,11 @@ void onSelectComboItem(int comboIdx, int item) {
     if (g->ocrDevice == tr::OcrDevice::Cpu) {
       setInfoBar(InfoSeverity::Info, L"PP-OCR / 表格模型推理设备已切换为仅 CPU 模式。");
     } else if (g->ocrDevice == tr::OcrDevice::Gpu) {
-      setInfoBar(InfoSeverity::Info, L"PP-OCR / 表格模型推理设备已切换为仅 GPU（CUDA）模式。");
+      setInfoBar(InfoSeverity::Info,
+                 L"PP-OCR / 表格模型推理设备已切换为 GPU 加速模式（CUDA / DirectML / OpenVINO）。");
     } else {
-      setInfoBar(InfoSeverity::Info, L"PP-OCR / 表格模型推理设备已切换为自动模式（CUDA 优先，不可用时自动回退 CPU）。");
+      setInfoBar(InfoSeverity::Info,
+                 L"PP-OCR / 表格模型推理设备已切换为自动模式（自动协同 GPU / CPU，不可用时回退 CPU）。");
     }
     InvalidateRect(g->hwnd, nullptr, FALSE);
   }

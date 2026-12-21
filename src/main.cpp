@@ -425,10 +425,11 @@ int main(int argc, char** argv) {
     std::string dev = args.ocrDevice;
     for (char& c : dev) c = (char)std::tolower((unsigned char)c);
     if (dev == "auto") dirs.ocrDevice = tr::OcrDevice::Auto;
-    else if (dev == "gpu" || dev == "cuda") dirs.ocrDevice = tr::OcrDevice::Gpu;
+    else if (dev == "gpu" || dev == "cuda" || dev == "dml" || dev == "directml")
+      dirs.ocrDevice = tr::OcrDevice::Gpu;
     else if (dev == "cpu") dirs.ocrDevice = tr::OcrDevice::Cpu;
     else {
-      std::fprintf(stderr, "--ocr-device 只能取 auto、gpu（或 cuda）或 cpu\n");
+      std::fprintf(stderr, "--ocr-device 只能取 auto、gpu（含 cuda/dml）或 cpu\n");
       return 2;
     }
   }

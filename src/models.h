@@ -413,11 +413,12 @@ class DetModel {
     // (~2.4s/band vs ~6-13s/band on CPU, max prob diff < 2e-4).
     constexpr int kStaticH = 1728;
     constexpr int kStaticW = 2560;
-    const bool canOvGpuStatic =
+    const bool canStaticGpu =
         preferStaticGpu && !eng_.usingGpu() && rh <= kStaticH && rw <= kStaticW &&
         (opt_.device == PaddleDevice::Gpu || opt_.device == PaddleDevice::Auto) &&
-        !ortCudaEpAvailable(opt_.gpuId) && openVinoGpuAvailable();
-    if (canOvGpuStatic) {
+        !ortCudaEpAvailable(opt_.gpuId) &&
+        (openVinoGpuAvailable() || ortDmlHardwareGpuAvailable(opt_.gpuId));
+    if (canStaticGpu) {
       if (!gpuStaticEng_) {
         EngineOptions gopt = opt_;
         gopt.staticInputShape = {1, 3, kStaticH, kStaticW};
@@ -709,9 +710,17 @@ class RecModel {
         const int batchEnd = std::min(total, start + kMaxBatch);
         const int bsz = batchEnd - start;
         const int rawMaxW = widths[(size_t)order[(size_t)batchEnd - 1]];
-        // Quantize width to a multiple of 64 so GPU EPs (DirectML/CUDA) reuse compiled
-        // kernels across batches instead of recompiling for every distinct crop width.
-        const int maxW = std::min(cfg_.maxImgW, ((rawMaxW + 63) / 64) * 64);
+        // Quantize width so GPU EPs reuse compiled kernels across batches instead of
+        // recompiling for every distinct crop width. On DirectML (AMD/Intel), snap into
+        // coarse 320 / 640 / 128-aligned buckets to minimize D3D12 metacommand recompiles.
+        int maxW = 0;
+        if (eng_.usingDml()) {
+          if (rawMaxW <= cfg_.imgW) maxW = cfg_.imgW;
+          else if (rawMaxW <= cfg_.imgW * 2) maxW = cfg_.imgW * 2;
+          else maxW = std::min(cfg_.maxImgW, ((rawMaxW + 127) / 128) * 128);
+        } else {
+          maxW = std::min(cfg_.maxImgW, ((rawMaxW + 63) / 64) * 64);
+        }
         const int imgC = cfg_.imgC;
         const int imgH = cfg_.imgH;
         const size_t plane = (size_t)imgH * (size_t)maxW;
@@ -756,11 +765,12 @@ class RecModel {
       }
       return out;
     }
-
     // On Intel iGPU (OpenVINO GPU), run standard-width (<= imgW) crops through a single
     // static [16, 3, 48, 320] FP16 GPU model with 2 pipelined infer requests (~3.4x faster
     // than CPU on dense 600-box tables, single cached kernel blob forever), while keeping
     // any wide crops (> imgW) on exact ORT CPU so Golden titles stay 100% bit-exact.
+    // (DirectML is intentionally excluded for RecModel because SVTR ops produce numerical
+    // errors under DirectML EP; AMD/DirectML systems run RecModel on multi-worker CPU.)
     const bool canOvGpuStatic =
         total >= 96 && !eng_.usingGpu() &&
         (opt_.device == PaddleDevice::Gpu || opt_.device == PaddleDevice::Auto) &&
@@ -791,7 +801,9 @@ class RecModel {
           gopt.staticInputShape = {kStaticBatch, cfg_.imgC, cfg_.imgH, imgW};
           auto g1 = std::make_unique<Engine>(dir_, gopt);
           if (g1->usingGpu()) {
-            gpuStaticEng2_ = std::make_unique<Engine>(g1->clone());
+            if (g1->usingOpenVino()) {
+              gpuStaticEng2_ = std::make_unique<Engine>(g1->clone());
+            }
             gpuStaticEng_ = std::move(g1);
           }
         }
@@ -806,7 +818,9 @@ class RecModel {
               gopt640.staticInputShape = {kMedBatch, cfg_.imgC, cfg_.imgH, medW};
               auto g640 = std::make_unique<Engine>(dir_, gopt640);
               if (g640->usingGpu()) {
-                gpuStatic640Eng2_ = std::make_unique<Engine>(g640->clone());
+                if (g640->usingOpenVino()) {
+                  gpuStatic640Eng2_ = std::make_unique<Engine>(g640->clone());
+                }
                 gpuStatic640Eng_ = std::move(g640);
               }
             }
