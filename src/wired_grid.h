@@ -741,6 +741,21 @@ inline double borderCoverage(const cv::Mat& mask, const cv::Mat& gray, bool vert
           for (int cx = cx0; cx <= cx1; ++cx)
             bestDev = std::max(bestDev, std::abs((int)grow[cx] - flank));
           if (bestDev > lineContrast) hit = true;
+        } else if (std::abs(vl - vr) <= gradient && (vl + vr) < 320) {
+          // Thin light-on-dark rule between matching dark fills (e.g. light vertical
+          // dividers inside a dark-blue header row, which dark-polarity vMask drops):
+          // require the center pixel to be brighter than BOTH flanks so one-sided
+          // text ink next to a column boundary does not false-trigger.
+          const int ridgeThresh = std::max(20, gradient);
+          const uchar* grow = gray.ptr<uchar>(yy);
+          for (int cx = cx0; cx <= cx1; ++cx) {
+            const int dl = (int)grow[cx] - vl;
+            const int dr = (int)grow[cx] - vr;
+            if (dl > ridgeThresh && dr > ridgeThresh) {
+              hit = true;
+              break;
+            }
+          }
         }
       }
       drawn += hit ? 1 : 0;
@@ -773,6 +788,16 @@ inline double borderCoverage(const cv::Mat& mask, const cv::Mat& gray, bool vert
           for (int cy = cy0; cy <= cy1; ++cy)
             bestDev = std::max(bestDev, std::abs((int)gray.at<uchar>(cy, xx) - flank));
           if (bestDev > lineContrast) hit = true;
+        } else if (std::abs(vt - vb) <= gradient && (vt + vb) < 320) {
+          const int ridgeThresh = std::max(20, gradient);
+          for (int cy = cy0; cy <= cy1; ++cy) {
+            const int dt = (int)gray.at<uchar>(cy, xx) - vt;
+            const int db = (int)gray.at<uchar>(cy, xx) - vb;
+            if (dt > ridgeThresh && db > ridgeThresh) {
+              hit = true;
+              break;
+            }
+          }
         }
       }
       drawn += hit ? 1 : 0;

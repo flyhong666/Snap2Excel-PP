@@ -31,6 +31,7 @@ struct TableEvidenceReport {
   int nonEmptyRows = 0;
   int nonEmptyCells = 0;
   int totalChars = 0;
+  int ocrTotalChars = 0;
   int totalNonEmptyOcr = 0;
   int matchedOcrBoxes = 0;
   int unmatchedOcrBoxes = 0;
@@ -276,8 +277,10 @@ inline TableEvidenceReport evaluateTableEvidence(
   std::vector<double> heights;
   heights.reserve(ocrBoxes.size());
   for (const auto& b : ocrBoxes) {
-    if (detail::stripWs(b.text).empty()) continue;
+    const std::string stripped = detail::stripWs(b.text);
+    if (stripped.empty()) continue;
     ++ev.totalNonEmptyOcr;
+    ev.ocrTotalChars += static_cast<int>(stripped.size());
     heights.push_back(std::max(1.0, b.rect.y2 - b.rect.y1));
   }
   const double medH = detail::medianOr(heights, 12.0);
@@ -563,12 +566,17 @@ inline bool shouldPreferCvCandidate(const TableEvidenceReport& neuralEv,
 
   const int gainedRows = cvEv.rows - neuralEv.rows;
   const int gainedCols = cvEv.cols - neuralEv.cols;
+  // Cap baseline character count at actual OCR total so duplicated text inside
+  // overlapping/collapsed neural cells cannot make a clean non-duplicating CV grid fail.
+  const int refChars = (neuralEv.ocrTotalChars > 0)
+                           ? std::min(neuralEv.totalChars, neuralEv.ocrTotalChars)
+                           : neuralEv.totalChars;
   const bool isRowReduction = allowRowReduction && gainedRows <= -2;
   const bool fixesCrossRuleOverSplit =
       neuralEv.crossRuleCellMerges >= 2 && cvEv.crossRuleCellMerges == 0 &&
       cvEv.cols == neuralEv.cols && cvEv.rows >= 2 && cvEv.rows < neuralEv.rows &&
       cvEv.energy() <= neuralEv.energy() * 0.60 &&
-      cvEv.totalChars >= static_cast<int>(neuralEv.totalChars * 0.98) &&
+      cvEv.totalChars >= static_cast<int>(refChars * 0.98) &&
       (neuralEv.matchedOcrBoxes == 0 ||
        cvEv.matchedOcrBoxes >= static_cast<int>(neuralEv.matchedOcrBoxes * 0.95));
 
@@ -578,8 +586,8 @@ inline bool shouldPreferCvCandidate(const TableEvidenceReport& neuralEv,
     return false;
   }
   const double charKeepRatio = isRowReduction ? 0.98 : 0.95;
-  if (neuralEv.totalChars > 0 &&
-      cvEv.totalChars < static_cast<int>(neuralEv.totalChars * charKeepRatio)) {
+  if (refChars > 0 &&
+      cvEv.totalChars < static_cast<int>(refChars * charKeepRatio)) {
     return false;
   }
   if (cvEv.interiorBlankRows > neuralEv.interiorBlankRows) return false;
@@ -617,8 +625,12 @@ inline bool shouldPreferCvCandidate(const TableEvidenceReport& neuralEv,
     // accept CV as long as it reduces energy and keeps all text (never crushing cells).
     if (fixesCrossRuleOverSplit) return true;
     if (neuralEv.crossRuleCellMerges > 0 || neuralEv.spatialOrderViolations > 0) {
-      return cvEv.matchedOcrBoxes >= neuralEv.matchedOcrBoxes &&
-             cvEv.totalChars >= static_cast<int>(neuralEv.totalChars * 0.95);
+      const bool severeNeuralCollapse =
+          (neuralEv.crossRuleCellMerges >= 2 || neuralEv.spatialOrderViolations >= 2) &&
+          eCv <= eNeural * 0.50 &&
+          cvEv.crossRuleCellMerges <= neuralEv.crossRuleCellMerges;
+      const bool boxesOk = severeNeuralCollapse || cvEv.matchedOcrBoxes >= neuralEv.matchedOcrBoxes;
+      return boxesOk && cvEv.totalChars >= static_cast<int>(refChars * 0.95);
     }
     // Otherwise (only unmatched boxes or interior blank rows), require equal or finer cells.
     return cvEv.matchedOcrBoxes >= neuralEv.matchedOcrBoxes &&
@@ -628,6 +640,19 @@ inline bool shouldPreferCvCandidate(const TableEvidenceReport& neuralEv,
   // Secondary rule: large row/column recovery on dense tables without increasing violations.
   if ((gainedRows >= 2 || gainedCols >= 2) && eCv <= eNeural + 1e-6) {
     if (gainedCols >= 2 && gainedRows < 0 && cvEv.rows < neuralEv.rows - 1) return false;
+    // When neural is already defect-free, adding rows or columns without recovering
+    // materially more populated cells (> 1 per gained row/col) indicates wrapped-line
+    // or phantom-rule over-splitting rather than genuine structure recovery.
+    if (eNeural <= 1e-6) {
+      if (gainedCols <= 0 && gainedRows >= 2 &&
+          cvEv.nonEmptyCells <= neuralEv.nonEmptyCells + gainedRows) {
+        return false;
+      }
+      if (gainedRows <= 0 && gainedCols >= 2 &&
+          cvEv.nonEmptyCells <= neuralEv.nonEmptyCells + gainedCols) {
+        return false;
+      }
+    }
     return true;
   }
 

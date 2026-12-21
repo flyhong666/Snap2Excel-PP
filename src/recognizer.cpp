@@ -4521,14 +4521,16 @@ std::vector<TableResult> Recognizer::Impl::runImage(
       improved = true;
     } else if (!improved && allowCvGridEval && neuralEv.rows > 0) {
       TR_LOG_INFO("scorer",
-                  "neural(R=%d,C=%d,cross=%d,order=%d,unmatched=%d,blank=%d,E=%.1f) vs "
-                  "cv(R=%d,C=%d,cross=%d,order=%d,unmatched=%d,blank=%d,E=%.1f) -> pick=neural",
+                  "neural(R=%d,C=%d,cross=%d,order=%d,unmatched=%d,blank=%d,m=%d,ch=%d,ne=%d,E=%.1f) vs "
+                  "cv(R=%d,C=%d,cross=%d,order=%d,unmatched=%d,blank=%d,m=%d,ch=%d,ne=%d,E=%.1f) -> pick=neural",
                   neuralEv.rows, neuralEv.cols, neuralEv.crossRuleCellMerges,
                   neuralEv.spatialOrderViolations, neuralEv.unmatchedOcrBoxes,
-                  neuralEv.interiorBlankRows, neuralEv.energy(),
+                  neuralEv.interiorBlankRows, neuralEv.matchedOcrBoxes, neuralEv.totalChars,
+                  neuralEv.nonEmptyCells, neuralEv.energy(),
                   cvEv.rows, cvEv.cols, cvEv.crossRuleCellMerges,
                   cvEv.spatialOrderViolations, cvEv.unmatchedOcrBoxes,
-                  cvEv.interiorBlankRows, cvEv.energy());
+                  cvEv.interiorBlankRows, cvEv.matchedOcrBoxes, cvEv.totalChars,
+                  cvEv.nonEmptyCells, cvEv.energy());
     }
     if (!improved && result.tableCls == "wired_table" &&
                outerRows < (int)(ocrRows * 0.85) && outerCols >= 9) {
@@ -4584,7 +4586,10 @@ std::vector<TableResult> Recognizer::Impl::runImage(
     if (!improved && result.tableCls == "wired_table" && outerCols >= 4) {
       const bool rowsPlausible =
           outerRows < 2 || ocrRows <= outerRows + std::max(2, outerRows / 4);
-      bool triggerWide = (outerCols >= 5 && bgr.cols > 1600);
+      const bool neuralHealthy =
+          neuralEv.rows > 0 && !neuralEv.hasPhysicalDefect() &&
+          outerRows >= (int)(ocrRows * 0.85);
+      bool triggerWide = (!neuralHealthy && outerCols >= 5 && bgr.cols > 1600);
       bool use2xUpsample = false;
       if (!triggerWide && rowsPlausible && bgr.cols >= 320 && bgr.cols <= 1600) {
         const auto denseVLines = detectVerticalGridLines(bgr, effColorRules, effGridSens);
