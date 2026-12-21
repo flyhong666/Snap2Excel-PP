@@ -604,8 +604,7 @@ inline bool shouldPreferCvCandidate(const TableEvidenceReport& neuralEv,
       return false;
     }
     if (gainedCols <= 0 && neuralEv.nonEmptyCells > 0 &&
-        cvEv.sparseRows >= std::max(2, gainedRows) &&
-        cvEv.nonEmptyCells < neuralEv.nonEmptyCells + gainedRows * std::max(2, cvEv.cols / 2)) {
+        cvEv.nonEmptyCells < neuralEv.nonEmptyCells + gainedRows * std::max(2, cvEv.cols / 3)) {
       return false;
     }
   }

@@ -746,6 +746,85 @@ void normalizeTableColumns(TableResult& res) {
       changed = true;
     }
   }
+  // Pass 0b: Collapse complementary zero-overlap split columns (e.g. SLANet+ splitting one
+  // column into a header/partial column + an adjacent headerless partial column on faint or
+  // dotted grids). Strict guardrails protect Debit/Credit tables: requires ZERO overlap on
+  // ALL non-banner rows (including the header row), one column missing its header on the
+  // first non-banner row, union density >= 85%, and >= 2 other dense columns in the table.
+  if (R >= 5 && C >= 4) {
+    auto spanCoversAdj = [&](int r, int c0, int c1) -> bool {
+      if (!hasSpans) return false;
+      const CellSpan sp0 = getSpan(r, c0);
+      const CellSpan sp1 = getSpan(r, c1);
+      if (sp0.anchorRow < 0 && sp0.colspan > 1) return (c0 + sp0.colspan > c1);
+      if (sp0.anchorRow >= 0) return (sp1.anchorRow == sp0.anchorRow && sp1.anchorCol == sp0.anchorCol);
+      return false;
+    };
+    auto tryMergeComplementary = [&](int leftC, int rightC) -> bool {
+      int nonBannerRows = 0, firstUnspannedRow = -1;
+      int cntL = 0, cntR = 0;
+      for (int r = 0; r < R; ++r) {
+        const CellSpan lSp = getSpan(r, leftC);
+        const CellSpan rSp = getSpan(r, rightC);
+        const bool lSpan = (lSp.anchorRow >= 0 || lSp.colspan > 1 || lSp.rowspan > 1);
+        const bool rSpan = (rSp.anchorRow >= 0 || rSp.colspan > 1 || rSp.rowspan > 1);
+        if (lSpan || rSpan) {
+          if (spanCoversAdj(r, leftC, rightC) && lSp.rowspan <= 1 && rSp.rowspan <= 1) continue;
+          return false;
+        }
+        ++nonBannerRows;
+        if (firstUnspannedRow < 0) firstUnspannedRow = r;
+        const std::string lt = trimWs(res.grid[(size_t)r][(size_t)leftC]);
+        const std::string rt = trimWs(res.grid[(size_t)r][(size_t)rightC]);
+        if (!lt.empty() && !rt.empty()) return false;  // must be 100% disjoint on every row
+        if (!lt.empty()) {
+          if (isStrictCurrency(lt) || lt == "S") return false;
+          ++cntL;
+        }
+        if (!rt.empty()) {
+          if (isStrictCurrency(rt) || rt == "S") return false;
+          ++cntR;
+        }
+      }
+      if (nonBannerRows < 4 || firstUnspannedRow < 0 || cntL < 1 || cntR < 1) return false;
+      // Union must fill >= 85% of non-banner rows (e.g. 1+12=13/13 or 8+5=13/13).
+      if ((cntL + cntR) * 100 < nonBannerRows * 85) return false;
+      // Header row must have text in exactly one of the two columns (one is headerless).
+      const bool hdrL = !trimWs(res.grid[(size_t)firstUnspannedRow][(size_t)leftC]).empty();
+      const bool hdrR = !trimWs(res.grid[(size_t)firstUnspannedRow][(size_t)rightC]).empty();
+      if (hdrL == hdrR) return false;
+      // Table itself must have >= 2 other dense columns (>= 85% non-banner rows).
+      int denseOthers = 0;
+      for (int k = 0; k < C; ++k) {
+        if (k == leftC || k == rightC) continue;
+        int filled = 0;
+        for (int r = firstUnspannedRow; r < R; ++r) {
+          if (!trimWs(res.grid[(size_t)r][(size_t)k]).empty()) ++filled;
+        }
+        if (filled * 100 >= nonBannerRows * 85) ++denseOthers;
+      }
+      if (denseOthers < 2) return false;
+
+      // Merge the sparser (or headerless) column into the denser column.
+      const int dstCol = (cntR > cntL) ? rightC : leftC;
+      const int srcCol = (dstCol == rightC) ? leftC : rightC;
+      for (int r = 0; r < R; ++r) {
+        const CellSpan sSp = getSpan(r, srcCol);
+        if (sSp.anchorRow >= 0 || sSp.colspan > 1 || sSp.rowspan > 1) continue;
+        if (!trimWs(res.grid[(size_t)r][(size_t)srcCol]).empty()) {
+          res.grid[(size_t)r][(size_t)dstCol] = std::move(res.grid[(size_t)r][(size_t)srcCol]);
+          res.grid[(size_t)r][(size_t)srcCol].clear();
+        }
+      }
+      emptiedByMerge[(size_t)srcCol] = true;
+      changed = true;
+      return true;
+    };
+    for (int c = 0; c + 1 < C; ++c) {
+      if (emptiedByMerge[(size_t)c] || emptiedByMerge[(size_t)(c + 1)]) continue;
+      tryMergeComplementary(c, c + 1);
+    }
+  }
   // Pass A: Merge standalone accounting currency columns into adjacent numeric column.
   if (C >= 3) {
     for (int c = 0; c + 1 < C; ++c) {
@@ -1644,7 +1723,7 @@ inline bool recoverWideTableByRules(const cv::Mat& bgr, const std::vector<OcrBox
     }
 
     std::vector<wired_detail::CellRegion> regions;
-    if (!wired_detail::buildMergedCellsFromMasks(hMask, vMask, gray, xs, ys, cfg, &regions) ||
+    if (!wired_detail::buildMergedCellsFromMasks(hMask, vMask, gray, xs, ys, cfg, &regions, &bgr) ||
         regions.empty()) {
       // Non-rectangular DSU components: fall back to single-cell regions so the data is
       // still re-recognized (merged titles may be split, but the data grid is recovered).

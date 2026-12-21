@@ -684,9 +684,12 @@ inline bool detectGridCoordinates(const cv::Mat& hMask, const cv::Mat& vMask,
 // primary signal; a grey step across the border also counts, because a rule tinted
 // by a coloured fill disappears from the neutral mask while the fills still differ.
 inline double borderCoverage(const cv::Mat& mask, const cv::Mat& gray, bool vertical,
-                             int x, int y, int span, int gradient, int lineContrast = 0) {
+                             int x, int y, int span, int gradient, int lineContrast = 0,
+                             const cv::Mat* bgr = nullptr) {
   if (span <= 0) return 0.0;
   const int h = mask.rows, w = mask.cols;
+  const bool useBgr =
+      (bgr != nullptr && bgr->type() == CV_8UC3 && bgr->rows == h && bgr->cols == w);
   int drawn = 0, total = 0;
 
   auto computeFillStep = [&](const std::vector<int>& flankA, const std::vector<int>& flankB,
@@ -711,6 +714,12 @@ inline double borderCoverage(const cv::Mat& mask, const cv::Mat& gray, bool vert
     return true;
   };
 
+  auto isSaturated = [](const cv::Vec3b& px) -> bool {
+    const int mn = std::min({(int)px[0], (int)px[1], (int)px[2]});
+    const int mx = std::max({(int)px[0], (int)px[1], (int)px[2]});
+    return (mx - mn) >= 24;
+  };
+
   if (vertical) {
     const int x0 = std::max(0, x - 2), x1 = std::min(w, x + 3);
     const int gl = std::max(0, x - 4), gr = std::min(w - 1, x + 4);
@@ -718,12 +727,32 @@ inline double borderCoverage(const cv::Mat& mask, const cv::Mat& gray, bool vert
     std::vector<int> flankL, flankR;
     flankL.reserve((size_t)span);
     flankR.reserve((size_t)span);
+    std::vector<int> bgrL[3], bgrR[3];
+    if (useBgr) {
+      for (int ch = 0; ch < 3; ++ch) {
+        bgrL[ch].reserve((size_t)span);
+        bgrR[ch].reserve((size_t)span);
+      }
+    }
     for (int yy = y; yy < y + span; ++yy) {
       flankL.push_back((int)gray.at<uchar>(yy, gl));
       flankR.push_back((int)gray.at<uchar>(yy, gr));
+      if (useBgr) {
+        const cv::Vec3b& pl = bgr->at<cv::Vec3b>(yy, gl);
+        const cv::Vec3b& pr = bgr->at<cv::Vec3b>(yy, gr);
+        for (int ch = 0; ch < 3; ++ch) {
+          bgrL[ch].push_back((int)pl[ch]);
+          bgrR[ch].push_back((int)pr[ch]);
+        }
+      }
     }
     int stepSign = 0;
     const bool hasFillStep = computeFillStep(flankL, flankR, &stepSign);
+    int chSign[3] = {0, 0, 0};
+    bool hasChStep[3] = {false, false, false};
+    if (useBgr) {
+      for (int ch = 0; ch < 3; ++ch) hasChStep[ch] = computeFillStep(bgrL[ch], bgrR[ch], &chSign[ch]);
+    }
     for (int i = 0; i < span; ++i) {
       const int yy = y + i;
       bool hit = cv::countNonZero(mask.row(yy).colRange(x0, x1)) > 0;
@@ -732,7 +761,15 @@ inline double borderCoverage(const cv::Mat& mask, const cv::Mat& gray, bool vert
         const int vr = flankR[(size_t)i];
         if (hasFillStep && (vl - vr) * stepSign > gradient) {
           hit = true;
-        } else if (lineContrast > 0) {
+        } else if (useBgr) {
+          for (int ch = 0; ch < 3; ++ch) {
+            if (hasChStep[ch] && (bgrL[ch][(size_t)i] - bgrR[ch][(size_t)i]) * chSign[ch] > gradient) {
+              hit = true;
+              break;
+            }
+          }
+        }
+        if (!hit && lineContrast > 0) {
           // A thin rule between two identical fills has vl == vr; detect its local
           // luminance dip or ridge relative to the two flanks.
           const int flank = (vl + vr) / 2;
@@ -741,7 +778,7 @@ inline double borderCoverage(const cv::Mat& mask, const cv::Mat& gray, bool vert
           for (int cx = cx0; cx <= cx1; ++cx)
             bestDev = std::max(bestDev, std::abs((int)grow[cx] - flank));
           if (bestDev > lineContrast) hit = true;
-        } else if (std::abs(vl - vr) <= gradient && (vl + vr) < 320) {
+        } else if (!hit && std::abs(vl - vr) <= gradient && (vl + vr) < 320) {
           // Thin light-on-dark rule between matching dark fills (e.g. light vertical
           // dividers inside a dark-blue header row, which dark-polarity vMask drops):
           // require the center pixel to be brighter than BOTH flanks so one-sided
@@ -757,6 +794,31 @@ inline double borderCoverage(const cv::Mat& mask, const cv::Mat& gray, bool vert
             }
           }
         }
+        // Chromatic ridge on saturated highlight fills (e.g. gray rule on bright yellow
+        // #FFFF00 or pink #FFCACA, where grayscale contrast is ~6-8 while B/R channel
+        // contrast is 25-100+).
+        if (!hit && useBgr) {
+          const cv::Vec3b& pl = bgr->at<cv::Vec3b>(yy, gl);
+          const cv::Vec3b& pr = bgr->at<cv::Vec3b>(yy, gr);
+          if (isSaturated(pl) && isSaturated(pr) &&
+              std::abs((int)pl[0] - (int)pr[0]) <= gradient &&
+              std::abs((int)pl[1] - (int)pr[1]) <= gradient &&
+              std::abs((int)pl[2] - (int)pr[2]) <= gradient) {
+            const int chThresh = std::max(14, gradient);
+            const cv::Vec3b* brow = bgr->ptr<cv::Vec3b>(yy);
+            for (int cx = cx0; cx <= cx1 && !hit; ++cx) {
+              const cv::Vec3b& pc = brow[cx];
+              for (int ch = 0; ch < 3; ++ch) {
+                const int dl = (int)pc[ch] - (int)pl[ch];
+                const int dr = (int)pc[ch] - (int)pr[ch];
+                if (dl > chThresh && dr > chThresh) {
+                  hit = true;
+                  break;
+                }
+              }
+            }
+          }
+        }
       }
       drawn += hit ? 1 : 0;
       ++total;
@@ -768,12 +830,32 @@ inline double borderCoverage(const cv::Mat& mask, const cv::Mat& gray, bool vert
     std::vector<int> flankT, flankB;
     flankT.reserve((size_t)span);
     flankB.reserve((size_t)span);
+    std::vector<int> bgrT[3], bgrB[3];
+    if (useBgr) {
+      for (int ch = 0; ch < 3; ++ch) {
+        bgrT[ch].reserve((size_t)span);
+        bgrB[ch].reserve((size_t)span);
+      }
+    }
     for (int xx = x; xx < x + span; ++xx) {
       flankT.push_back((int)gray.at<uchar>(gt, xx));
       flankB.push_back((int)gray.at<uchar>(gb, xx));
+      if (useBgr) {
+        const cv::Vec3b& pt = bgr->at<cv::Vec3b>(gt, xx);
+        const cv::Vec3b& pb = bgr->at<cv::Vec3b>(gb, xx);
+        for (int ch = 0; ch < 3; ++ch) {
+          bgrT[ch].push_back((int)pt[ch]);
+          bgrB[ch].push_back((int)pb[ch]);
+        }
+      }
     }
     int stepSign = 0;
     const bool hasFillStep = computeFillStep(flankT, flankB, &stepSign);
+    int chSign[3] = {0, 0, 0};
+    bool hasChStep[3] = {false, false, false};
+    if (useBgr) {
+      for (int ch = 0; ch < 3; ++ch) hasChStep[ch] = computeFillStep(bgrT[ch], bgrB[ch], &chSign[ch]);
+    }
     for (int i = 0; i < span; ++i) {
       const int xx = x + i;
       bool hit = cv::countNonZero(mask.col(xx).rowRange(y0, y1)) > 0;
@@ -782,13 +864,21 @@ inline double borderCoverage(const cv::Mat& mask, const cv::Mat& gray, bool vert
         const int vb = flankB[(size_t)i];
         if (hasFillStep && (vt - vb) * stepSign > gradient) {
           hit = true;
-        } else if (lineContrast > 0) {
+        } else if (useBgr) {
+          for (int ch = 0; ch < 3; ++ch) {
+            if (hasChStep[ch] && (bgrT[ch][(size_t)i] - bgrB[ch][(size_t)i]) * chSign[ch] > gradient) {
+              hit = true;
+              break;
+            }
+          }
+        }
+        if (!hit && lineContrast > 0) {
           const int flank = (vt + vb) / 2;
           int bestDev = 0;
           for (int cy = cy0; cy <= cy1; ++cy)
             bestDev = std::max(bestDev, std::abs((int)gray.at<uchar>(cy, xx) - flank));
           if (bestDev > lineContrast) hit = true;
-        } else if (std::abs(vt - vb) <= gradient && (vt + vb) < 320) {
+        } else if (!hit && std::abs(vt - vb) <= gradient && (vt + vb) < 320) {
           const int ridgeThresh = std::max(20, gradient);
           for (int cy = cy0; cy <= cy1; ++cy) {
             const int dt = (int)gray.at<uchar>(cy, xx) - vt;
@@ -796,6 +886,27 @@ inline double borderCoverage(const cv::Mat& mask, const cv::Mat& gray, bool vert
             if (dt > ridgeThresh && db > ridgeThresh) {
               hit = true;
               break;
+            }
+          }
+        }
+        if (!hit && useBgr) {
+          const cv::Vec3b& pt = bgr->at<cv::Vec3b>(gt, xx);
+          const cv::Vec3b& pb = bgr->at<cv::Vec3b>(gb, xx);
+          if (isSaturated(pt) && isSaturated(pb) &&
+              std::abs((int)pt[0] - (int)pb[0]) <= gradient &&
+              std::abs((int)pt[1] - (int)pb[1]) <= gradient &&
+              std::abs((int)pt[2] - (int)pb[2]) <= gradient) {
+            const int chThresh = std::max(14, gradient);
+            for (int cy = cy0; cy <= cy1 && !hit; ++cy) {
+              const cv::Vec3b& pc = bgr->at<cv::Vec3b>(cy, xx);
+              for (int ch = 0; ch < 3; ++ch) {
+                const int dt = (int)pc[ch] - (int)pt[ch];
+                const int db = (int)pc[ch] - (int)pb[ch];
+                if (dt > chThresh && db > chThresh) {
+                  hit = true;
+                  break;
+                }
+              }
             }
           }
         }
@@ -936,7 +1047,8 @@ inline std::vector<std::vector<cv::Point>> splitPolygonsAtGridRules(
 inline bool buildMergedCellsFromMasks(const cv::Mat& hMask, const cv::Mat& vMask,
                                       const cv::Mat& gray, const std::vector<int>& xs,
                                       const std::vector<int>& ys, const WiredGridConfig& cfg,
-                                      std::vector<CellRegion>* regions) {
+                                      std::vector<CellRegion>* regions,
+                                      const cv::Mat* bgr = nullptr) {
   const int R = (int)ys.size() - 1, C = (int)xs.size() - 1;
   // Store per-edge coverage so minor L-shaped glitches caused by a single faint/broken
   // edge can be repaired locally rather than discarding the entire grid.
@@ -955,7 +1067,7 @@ inline bool buildMergedCellsFromMasks(const cv::Mat& hMask, const cv::Mat& vMask
     }
     for (int c = 0; c + 1 < C; ++c) {
       const double cov = borderCoverage(vMask, gray, true, xs[(size_t)c + 1], y0, y1 - y0,
-                                        cfg.edgeGradient, cfg.lineContrast);
+                                        cfg.edgeGradient, cfg.lineContrast, bgr);
       vCov[(size_t)r][(size_t)c] = cov;
       vOpen[(size_t)r][(size_t)c] = cov < cfg.mergeEdgeThreshold ? 1 : 0;
     }
@@ -971,12 +1083,11 @@ inline bool buildMergedCellsFromMasks(const cv::Mat& hMask, const cv::Mat& vMask
         x1 = xs[(size_t)c + 1] - 1;
       }
       const double cov = borderCoverage(hMask, gray, false, x0, y, x1 - x0, cfg.edgeGradient,
-                                        cfg.lineContrast);
+                                        cfg.lineContrast, bgr);
       hCov[(size_t)r][(size_t)c] = cov;
       hOpen[(size_t)r][(size_t)c] = cov < cfg.mergeEdgeThreshold ? 1 : 0;
     }
   }
-
   // When both synthetic outer margin rows (y=0 / y=h-1) and synthetic outer margin
   // columns (x=0 / x=w-1) are present, their unbordered corners would otherwise unite
   // into a non-rectangular L/C/O-shaped frame wrapping the table. Keep outer title/footer
@@ -1406,7 +1517,7 @@ inline bool reconstructWiredTableFromGridLines(
       return false;
 
     std::vector<wired_detail::CellRegion> regions;
-    if (!wired_detail::buildMergedCellsFromMasks(hMask, vMask, gray, xs, ys, tierCfg, &regions))
+    if (!wired_detail::buildMergedCellsFromMasks(hMask, vMask, gray, xs, ys, tierCfg, &regions, &bgr))
       return false;
 
     TableResult res;
@@ -2232,7 +2343,7 @@ inline bool recoverWiredMissingColspans(const cv::Mat& bgr, const std::vector<Oc
     const int y1 = std::max(y0 + 1, yBot - padY);
     for (int k = 1; k < C; ++k) {
       const double cov = wired_detail::borderCoverage(
-          vMask, gray, true, xs[(size_t)k], y0, y1 - y0, cfg.edgeGradient, cfg.lineContrast);
+          vMask, gray, true, xs[(size_t)k], y0, y1 - y0, cfg.edgeGradient, cfg.lineContrast, &bgr);
       vCov[(size_t)r][(size_t)k] = cov;
       if (cov >= 0.60) ++colWallRows[(size_t)k];
     }
