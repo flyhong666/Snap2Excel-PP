@@ -749,26 +749,6 @@ void normalizeTableColumns(TableResult& res) {
   // Pass A: Merge standalone accounting currency columns into adjacent numeric column.
   if (C >= 3) {
     for (int c = 0; c + 1 < C; ++c) {
-      bool spanBlocked = false;
-      int nonEmpty = 0, strictCur = 0, sCount = 0;
-      for (int r = 0; r < R; ++r) {
-        const CellSpan sp = getSpan(r, c);
-        if (sp.anchorRow >= 0 || sp.colspan > 1) {
-          spanBlocked = true;
-          break;
-        }
-        const std::string t = trimWs(res.grid[(size_t)r][(size_t)c]);
-        if (t.empty()) continue;
-        ++nonEmpty;
-        if (isStrictCurrency(t)) ++strictCur;
-        else if (t == "S") ++sCount;
-        else {
-          spanBlocked = true;
-          break;
-        }
-      }
-      if (spanBlocked || nonEmpty == 0) continue;
-
       // Skip at most 1 completely empty unspanned spacer column between symbol and number.
       int rCol = c + 1;
       if (c + 2 < C) {
@@ -784,11 +764,50 @@ void normalizeTableColumns(TableResult& res) {
         if (nextEmpty) rCol = c + 2;
       }
 
+      // A merged header row that spans BOTH column c and rCol (either anchored at (r, c)
+      // with colspan reaching rCol, or covered by a wider super-header anchored to the left)
+      // is expected above split (currency, number) pairs and should not block merging.
+      auto spanCoversBoth = [&](int r) -> bool {
+        if (!hasSpans) return false;
+        const CellSpan sp = getSpan(r, c);
+        const CellSpan rsp = getSpan(r, rCol);
+        if (sp.anchorRow < 0 && sp.colspan > 1) {
+          return (c + sp.colspan > rCol);
+        }
+        if (sp.anchorRow >= 0) {
+          return (rsp.anchorRow == sp.anchorRow && rsp.anchorCol == sp.anchorCol);
+        }
+        return false;
+      };
+
+      bool spanBlocked = false;
+      int nonEmpty = 0, strictCur = 0, sCount = 0;
+      for (int r = 0; r < R; ++r) {
+        const CellSpan sp = getSpan(r, c);
+        if (sp.anchorRow >= 0 || sp.colspan > 1) {
+          if (spanCoversBoth(r)) continue;
+          spanBlocked = true;
+          break;
+        }
+        const std::string t = trimWs(res.grid[(size_t)r][(size_t)c]);
+        if (t.empty()) continue;
+        ++nonEmpty;
+        if (isStrictCurrency(t)) ++strictCur;
+        else if (t == "S") ++sCount;
+        else {
+          spanBlocked = true;
+          break;
+        }
+      }
+      if (spanBlocked || nonEmpty == 0) continue;
+
       if (sCount > 0 && strictCur == 0 && sCount < 2 && !tableHasDollar) continue;
 
       bool targetOk = true;
       int digitHits = 0;
       for (int r = 0; r < R; ++r) {
+        const CellSpan sp = getSpan(r, c);
+        if (sp.anchorRow >= 0 || sp.colspan > 1) continue;
         const std::string t = trimWs(res.grid[(size_t)r][(size_t)c]);
         if (t.empty()) continue;
         const CellSpan rsp = getSpan(r, rCol);
@@ -810,7 +829,31 @@ void normalizeTableColumns(TableResult& res) {
       }
       if (!targetOk || digitHits == 0) continue;
 
+      // Shift any spanning header anchor at (r, c) one column right to (r, c + 1) so
+      // column c becomes completely free to drop in Pass B.
+      if (hasSpans) {
+        for (int r = 0; r < R; ++r) {
+          const CellSpan sp = getSpan(r, c);
+          if (sp.anchorRow < 0 && sp.colspan > 1 && c + sp.colspan > rCol) {
+            const int newCs = sp.colspan - 1;
+            const int rs = std::min(R - r, std::max(1, sp.rowspan));
+            res.grid[(size_t)r][(size_t)(c + 1)] = std::move(res.grid[(size_t)r][(size_t)c]);
+            res.grid[(size_t)r][(size_t)c].clear();
+            res.spans[(size_t)r][(size_t)(c + 1)] = {rs, newCs, -1, -1};
+            for (int dr = 0; dr < rs; ++dr) {
+              res.spans[(size_t)(r + dr)][(size_t)c] = {1, 1, -1, -1};
+              for (int dc = 0; dc < newCs; ++dc) {
+                if (dr == 0 && dc == 0) continue;
+                res.spans[(size_t)(r + dr)][(size_t)(c + 1 + dc)] = {1, 1, r, c + 1};
+              }
+            }
+          }
+        }
+      }
+
       for (int r = 0; r < R; ++r) {
+        const CellSpan sp = getSpan(r, c);
+        if (sp.anchorRow >= 0 || sp.colspan > 1) continue;
         const std::string t = trimWs(res.grid[(size_t)r][(size_t)c]);
         if (t.empty()) continue;
         const std::string sym = (t == "S") ? "$" : t;
@@ -825,9 +868,51 @@ void normalizeTableColumns(TableResult& res) {
     }
   }
 
-  // Pass B: Prune 100%-empty spacer columns.
+  // Pre-Pass B: If outer left column 0 has zero non-empty unspanned cells (>= 3 unspanned
+  // rows) and is only occupied by full/wide single-row banner merges (colspan >= C - 1),
+  // shift those banner anchors to column 1 so Pass B can prune the phantom left margin column.
+  if (hasSpans && R >= 4 && C >= 3) {
+    int unspannedRows = 0, bannerRows = 0;
+    bool leftPhantom = true;
+    for (int r = 0; r < R; ++r) {
+      const CellSpan sp = getSpan(r, 0);
+      if (sp.anchorRow < 0 && sp.colspan >= C - 1 && sp.rowspan == 1) {
+        ++bannerRows;
+      } else if (sp.anchorRow < 0 && sp.colspan == 1) {
+        if (!trimWs(res.grid[(size_t)r][0]).empty()) {
+          leftPhantom = false;
+          break;
+        }
+        ++unspannedRows;
+      } else {
+        leftPhantom = false;
+        break;
+      }
+    }
+    if (leftPhantom && bannerRows >= 1 && bannerRows <= 2 && unspannedRows >= 3) {
+      for (int r = 0; r < R; ++r) {
+        const CellSpan sp = getSpan(r, 0);
+        if (sp.anchorRow < 0 && sp.colspan >= C - 1 && sp.rowspan == 1) {
+          const int newCs = sp.colspan - 1;
+          res.grid[(size_t)r][1] = std::move(res.grid[(size_t)r][0]);
+          res.grid[(size_t)r][0].clear();
+          res.spans[(size_t)r][0] = {1, 1, -1, -1};
+          res.spans[(size_t)r][1] = {1, newCs, -1, -1};
+          for (int dc = 1; dc < newCs; ++dc) {
+            res.spans[(size_t)r][(size_t)(1 + dc)] = {1, 1, r, 1};
+          }
+        }
+      }
+      emptiedByMerge[0] = true;
+      changed = true;
+    }
+  }
+
+  // Pass B: Prune 100%-empty spacer columns and 100%-covered phantom grid columns.
   std::vector<bool> colEmpty((size_t)C, true);
   std::vector<bool> colAnchorWide((size_t)C, false);
+  std::vector<bool> colAllCoveredLeft((size_t)C, hasSpans);
+  std::vector<int> colCoveredLeftCount((size_t)C, 0);
   for (int c = 0; c < C; ++c) {
     for (int r = 0; r < R; ++r) {
       if (!trimWs(res.grid[(size_t)r][(size_t)c]).empty()) {
@@ -836,6 +921,11 @@ void normalizeTableColumns(TableResult& res) {
       const CellSpan sp = getSpan(r, c);
       if (sp.anchorRow < 0 && sp.colspan > 1) {
         colAnchorWide[(size_t)c] = true;
+      }
+      if (hasSpans && sp.anchorRow >= 0 && sp.anchorCol < c) {
+        ++colCoveredLeftCount[(size_t)c];
+      } else {
+        colAllCoveredLeft[(size_t)c] = false;
       }
     }
   }
@@ -851,10 +941,12 @@ void normalizeTableColumns(TableResult& res) {
   for (int c = 0; c < C; ++c) {
     bool canDrop = colEmpty[(size_t)c] && !colAnchorWide[(size_t)c];
     if (canDrop) {
-      if (isWireless || emptiedByMerge[(size_t)c]) {
+      if (isWireless || emptiedByMerge[(size_t)c] || colAllCoveredLeft[(size_t)c]) {
         dropCol[(size_t)c] = true;
       } else if (c > 0 && c + 1 < C && C >= 6 && emptyInterior >= 2 &&
                  emptyInterior * 2 < C) {
+        dropCol[(size_t)c] = true;
+      } else if (c == C - 1 && C >= 4 && R >= 4 && colCoveredLeftCount[(size_t)c] >= 2) {
         dropCol[(size_t)c] = true;
       }
     }
