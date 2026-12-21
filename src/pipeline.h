@@ -1572,7 +1572,12 @@ class OcrPipeline {
     if (bgr.empty() || isExtremeTall(bgr.rows, bgr.cols)) return false;
     const int longSide = std::max(bgr.rows, bgr.cols);
     const int shortSide = std::min(bgr.rows, bgr.cols);
-    if (longSide < 2200 || shortSide < 1200) return false;
+    const bool largeFormat = (longSide >= 2200 && shortSide >= 1200);
+    // Wide dense desktop screenshots (1400..1600px wide) still use detLimit=960, which
+    // crushes small table fonts (<=13px in det space) and drops single digits / colored cells.
+    const bool wideDenseScreen =
+        (detLimit <= 960 && longSide >= 1400 && shortSide >= 300 && bgr.cols > bgr.rows);
+    if (!largeFormat && !wideDenseScreen) return false;
     const double detScale = std::min(1.0, (double)detLimit / (double)longSide);
     if (detScale >= 0.70) return false;
 
@@ -1594,7 +1599,8 @@ class OcrPipeline {
                      heights.end());
     const double medH = (double)heights[heights.size() / 2];
     const double medHDet = medH * detScale;
-    return medHDet <= 12.0;
+    const double maxMedHDet = largeFormat ? 12.0 : 13.0;
+    return medHDet <= maxMedHDet;
   }
 
   // Runs DBNet on an overlapping 2D grid of tiles so dense large-format tables (such as
