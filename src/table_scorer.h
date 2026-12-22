@@ -99,7 +99,8 @@ inline double medianOr(std::vector<double> vals, double fallback) {
 // Uses normalized substring matching disambiguated by expected cell geometry when
 // identical text appears in multiple cells.
 inline std::vector<std::pair<int, int>> alignOcrBoxesToGrid(
-    const TableResult& res, const std::vector<OcrBox>& ocrBoxes, int imgW, int imgH) {
+    const TableResult& res, const std::vector<OcrBox>& ocrBoxes, int imgW, int imgH,
+    bool allowSplitMultiColBox = false) {
   std::vector<std::pair<int, int>> assign(ocrBoxes.size(), {-1, -1});
   const int R = static_cast<int>(res.grid.size());
   if (R <= 0 || res.grid[0].empty()) return assign;
@@ -217,6 +218,61 @@ inline std::vector<std::pair<int, int>> alignOcrBoxesToGrid(
       if (pos != std::string::npos) ac.remaining.erase(pos, t.size());
     }
   }
+
+  // Second pass: recognize fused multi-column OCR boxes (e.g. "5 6 7" or "16 17 18 19")
+  // that were cleanly split across consecutive cells in the same row. Without this,
+  // splitting a fused OCR box across physical column rules is falsely penalized as
+  // unmatched even though 100% of its characters are preserved in reading order.
+  if (allowSplitMultiColBox)
+  for (size_t b : order) {
+    if (assign[b].first >= 0) continue;
+    if (ocrBoxes[b].text.find(' ') == std::string::npos) continue;
+    const std::string t = stripWs(ocrBoxes[b].text);
+    if (t.size() < 2) continue;
+    const double bx = 0.5 * (ocrBoxes[b].rect.x1 + ocrBoxes[b].rect.x2);
+    const double by = 0.5 * (ocrBoxes[b].rect.y1 + ocrBoxes[b].rect.y2);
+
+    int bestR = -1, bestC = -1;
+    double bestDist2 = std::numeric_limits<double>::infinity();
+    for (int r = 0; r < R; ++r) {
+      std::string rowNorm;
+      std::vector<std::pair<size_t, int>> segStartCol;
+      for (int c = 0; c < C; ++c) {
+        if (hasSpans && res.spans[static_cast<size_t>(r)][static_cast<size_t>(c)].anchorRow >= 0)
+          continue;
+        const std::string cn = stripWs(res.grid[static_cast<size_t>(r)][static_cast<size_t>(c)]);
+        if (cn.empty()) continue;
+        segStartCol.push_back({rowNorm.size(), c});
+        rowNorm += cn;
+      }
+      if (segStartCol.size() < 2) continue;
+      const size_t pos = rowNorm.find(t);
+      if (pos == std::string::npos) continue;
+      bool startsAtCell = false;
+      int matchCol = segStartCol.front().second;
+      for (const auto& sc : segStartCol) {
+        if (sc.first == pos) {
+          startsAtCell = true;
+          matchCol = sc.second;
+          break;
+        }
+      }
+      if (!startsAtCell) continue;
+      const double rcy = 0.5 * (rowEdges[static_cast<size_t>(r)] + rowEdges[static_cast<size_t>(r + 1)]);
+      const double ccx = 0.5 * (colEdges[static_cast<size_t>(matchCol)] + colEdges[static_cast<size_t>(matchCol + 1)]);
+      const double dx = ccx - bx;
+      const double dy = rcy - by;
+      const double d2 = dx * dx + dy * dy;
+      if (d2 < bestDist2) {
+        bestDist2 = d2;
+        bestR = r;
+        bestC = matchCol;
+      }
+    }
+    if (bestR >= 0) {
+      assign[b] = {bestR, bestC};
+    }
+  }
   return assign;
 }
 
@@ -224,7 +280,8 @@ inline std::vector<std::pair<int, int>> alignOcrBoxesToGrid(
 
 inline TableEvidenceReport evaluateTableEvidence(
     const TableResult& res, const std::vector<OcrBox>& ocrBoxes,
-    const cv::Mat& hMask, const cv::Mat& vMask, int imgW, int imgH) {
+    const cv::Mat& hMask, const cv::Mat& vMask, int imgW, int imgH,
+    bool allowSplitMultiColBox = false) {
   TableEvidenceReport ev;
   ev.rows = static_cast<int>(res.grid.size());
   ev.cols = (ev.rows > 0) ? static_cast<int>(res.grid[0].size()) : 0;
@@ -286,7 +343,7 @@ inline TableEvidenceReport evaluateTableEvidence(
   const double medH = detail::medianOr(heights, 12.0);
 
   // Align OCR boxes to anchor cells.
-  const auto assign = detail::alignOcrBoxesToGrid(res, ocrBoxes, imgW, imgH);
+  const auto assign = detail::alignOcrBoxesToGrid(res, ocrBoxes, imgW, imgH, allowSplitMultiColBox);
   std::vector<std::vector<std::vector<int>>> cellMembers(
       static_cast<size_t>(R), std::vector<std::vector<int>>(static_cast<size_t>(C)));
   for (size_t b = 0; b < ocrBoxes.size(); ++b) {
@@ -580,6 +637,22 @@ inline bool shouldPreferCvCandidate(const TableEvidenceReport& neuralEv,
       (neuralEv.matchedOcrBoxes == 0 ||
        cvEv.matchedOcrBoxes >= static_cast<int>(neuralEv.matchedOcrBoxes * 0.95));
 
+  const double eNeural = neuralEv.energy();
+  const double eCv = cvEv.energy();
+
+  // Fillable/sparse wired grids (e.g. habit trackers, schedules, blank-entry forms):
+  // genuine blank rows inside the physical grid are expected, whereas neural structure
+  // models collapse columns and scramble spatial order. Allow CV blank rows when neural
+  // has severe structural collapse and CV cuts energy >= 40% while unlocking significantly
+  // more populated cells.
+  const double eCvStruct = eCv - 3.0 * static_cast<double>(cvEv.interiorBlankRows);
+  const bool severeSparseWiredRecovery =
+      (neuralEv.spatialOrderViolations >= 4 || neuralEv.crossRuleCellMerges >= 4) &&
+      eCv < eNeural - 1e-6 &&
+      eCvStruct <= eNeural * 0.65 &&
+      cvEv.spatialOrderViolations < neuralEv.spatialOrderViolations &&
+      cvEv.nonEmptyCells >= neuralEv.nonEmptyCells + 4;
+
   // Hard fidelity guardrails: never drop significant OCR text or invent interior blank rows.
   if (neuralEv.matchedOcrBoxes > 0 &&
       cvEv.matchedOcrBoxes < static_cast<int>(neuralEv.matchedOcrBoxes * 0.95)) {
@@ -590,14 +663,16 @@ inline bool shouldPreferCvCandidate(const TableEvidenceReport& neuralEv,
       cvEv.totalChars < static_cast<int>(refChars * charKeepRatio)) {
     return false;
   }
-  if (cvEv.interiorBlankRows > neuralEv.interiorBlankRows) return false;
+  if (!severeSparseWiredRecovery && cvEv.interiorBlankRows > neuralEv.interiorBlankRows) {
+    return false;
+  }
   if (!isRowReduction && !fixesCrossRuleOverSplit && neuralEv.nonEmptyCells > 0 &&
       cvEv.nonEmptyCells < static_cast<int>(neuralEv.nonEmptyCells * 0.85)) {
     return false;
   }
 
   // Guard against over-splitting wrapped multi-line paragraphs into sparse continuation rows.
-  if (!isRowReduction && gainedRows >= 2) {
+  if (!isRowReduction && !severeSparseWiredRecovery && gainedRows >= 2) {
     if (cvEv.interiorBlankRows > 0) return false;
     if (cvEv.rows < static_cast<int>(ocrRows * 0.85) ||
         cvEv.rows > static_cast<int>(ocrRows * 1.5 + 4)) {
@@ -612,17 +687,14 @@ inline bool shouldPreferCvCandidate(const TableEvidenceReport& neuralEv,
   if (isRowReduction) {
     if (gainedCols < 0) return false;
     if (outerDenseRows > 0 && cvEv.rows < outerDenseRows) return false;
-    return cvEv.energy() <= neuralEv.energy() + 1e-6;
+    return eCv <= eNeural + 1e-6;
   }
-
-  const double eNeural = neuralEv.energy();
-  const double eCv = cvEv.energy();
 
   // Primary rule: strictly lower physical-violation energy.
   if (eCv < eNeural - 1e-6) {
     // When neural has hard structural violations (cross-rule merges or spatial order errors),
     // accept CV as long as it reduces energy and keeps all text (never crushing cells).
-    if (fixesCrossRuleOverSplit) return true;
+    if (fixesCrossRuleOverSplit || severeSparseWiredRecovery) return true;
     if (neuralEv.crossRuleCellMerges > 0 || neuralEv.spatialOrderViolations > 0) {
       const bool severeNeuralCollapse =
           (neuralEv.crossRuleCellMerges >= 2 || neuralEv.spatialOrderViolations >= 2) &&

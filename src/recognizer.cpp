@@ -3322,24 +3322,45 @@ std::vector<TableResult> Recognizer::run(const std::string& imagePath,
               const Box& b = validTables[0].box;
               const double frac =
                   pageArea > 0.0 ? ((b.x2 - b.x1) * (b.y2 - b.y1)) / pageArea : 1.0;
-              if (validTables[0].score >= 0.85 && frac < 0.88) {
+              if (validTables[0].score >= 0.85) {
+                // Layout model already confirmed a single table on the page. Crop when it
+                // occupies < 88% of the page; when it fills the page (>= 88%), keep the
+                // full page untouched and do NOT fall back to morphology splitting (which
+                // can shatter high-DPI A3/dense tables into dozens of fragments).
                 usedLayoutDet = true;
-                const int rx = std::clamp((int)std::floor(b.x1), 0, std::max(0, imgW - 1));
-                const int ry = std::clamp((int)std::floor(b.y1), 0, std::max(0, imgH - 1));
-                const int rx2 = std::clamp((int)std::ceil(b.x2), rx + 1, imgW);
-                const int ry2 = std::clamp((int)std::ceil(b.y2), ry + 1, imgH);
-                scannedBoxes.emplace_back(rx, ry, rx2 - rx, ry2 - ry);
+                if (frac < 0.88) {
+                  const int rx = std::clamp((int)std::floor(b.x1), 0, std::max(0, imgW - 1));
+                  const int ry = std::clamp((int)std::floor(b.y1), 0, std::max(0, imgH - 1));
+                  const int rx2 = std::clamp((int)std::ceil(b.x2), rx + 1, imgW);
+                  const int ry2 = std::clamp((int)std::ceil(b.y2), ry + 1, imgH);
+                  scannedBoxes.emplace_back(rx, ry, rx2 - rx, ry2 - ry);
+                }
               }
             }
           }
           if (!usedLayoutDet && !pageLayout.hasTextLayer && imgW >= 400 && imgH >= 400) {
+            // Normalize high-DPI pages (e.g. 300/600 DPI A3) to <= 1600 px before fixed-kernel
+            // adaptiveThreshold/dilation so thick borders never fragment into dozens of pieces.
+            constexpr int kScanProbeMaxSide = 1600;
+            const int longSide = std::max(imgW, imgH);
+            const double probeScale =
+                longSide > kScanProbeMaxSide ? (double)kScanProbeMaxSide / (double)longSide : 1.0;
+            cv::Mat probeBgr = srcPage;
+            if (probeScale < 1.0) {
+              cv::resize(srcPage, probeBgr,
+                         cv::Size(std::max(1, (int)std::lround(imgW * probeScale)),
+                                  std::max(1, (int)std::lround(imgH * probeScale))),
+                         0, 0, cv::INTER_AREA);
+            }
+            const int pW = probeBgr.cols;
+            const int pH = probeBgr.rows;
             cv::Mat gray, bin;
-            cv::cvtColor(srcPage, gray, cv::COLOR_BGR2GRAY);
+            cv::cvtColor(probeBgr, gray, cv::COLOR_BGR2GRAY);
             cv::adaptiveThreshold(gray, bin, 255, cv::ADAPTIVE_THRESH_MEAN_C,
                                   cv::THRESH_BINARY_INV, 15, 10);
             cv::Mat hMask, vMask, gridMask;
-            const int hk = std::max(28, imgW / 28);
-            const int vk = std::max(24, imgH / 36);
+            const int hk = std::max(28, pW / 28);
+            const int vk = std::max(24, pH / 36);
             cv::morphologyEx(bin, hMask, cv::MORPH_OPEN,
                              cv::getStructuringElement(cv::MORPH_RECT, cv::Size(hk, 1)));
             cv::morphologyEx(bin, vMask, cv::MORPH_OPEN,
@@ -3350,33 +3371,45 @@ std::vector<TableResult> Recognizer::run(const std::string& imagePath,
             cv::Mat labels, stats, centroids;
             const int nComp = cv::connectedComponentsWithStats(gridMask, labels, stats, centroids);
             double unionArea = 0.0;
-            cv::Mat coveredMask = cv::Mat::zeros(imgH, imgW, CV_8UC1);
+            cv::Mat coveredMask = cv::Mat::zeros(pH, pW, CV_8UC1);
+            std::vector<cv::Rect> probeBoxes;
             for (int ci = 1; ci < nComp; ++ci) {
               const int x = stats.at<int>(ci, cv::CC_STAT_LEFT);
               const int y = stats.at<int>(ci, cv::CC_STAT_TOP);
               const int w = stats.at<int>(ci, cv::CC_STAT_WIDTH);
               const int h = stats.at<int>(ci, cv::CC_STAT_HEIGHT);
-              if (w < imgW * 0.20 || h < 48) continue;
+              if (w < pW * 0.20 || h < 48) continue;
               cv::Rect r(x, y, w, h);
               const int hPx = cv::countNonZero(hMask(r));
               const int vPx = cv::countNonZero(vMask(r));
               if (hPx < w * 1.4 || vPx < h * 1.4) continue;
-              scannedBoxes.push_back(r);
+              probeBoxes.push_back(r);
               unionArea += (double)w * (double)h;
               cv::rectangle(coveredMask, r, cv::Scalar(255), cv::FILLED);
             }
-            if (!scannedBoxes.empty()) {
-              std::sort(scannedBoxes.begin(), scannedBoxes.end(), [](const cv::Rect& a, const cv::Rect& b) {
-                if (std::abs(a.y - b.y) > 20) return a.y < b.y;
-                return a.x < b.x;
-              });
+            if (!probeBoxes.empty()) {
+              std::sort(probeBoxes.begin(), probeBoxes.end(),
+                        [](const cv::Rect& a, const cv::Rect& b) {
+                          if (std::abs(a.y - b.y) > 20) return a.y < b.y;
+                          return a.x < b.x;
+                        });
               cv::Mat outsideBin;
               cv::bitwise_and(bin, ~coveredMask, outsideBin);
               const int outsideInk = cv::countNonZero(outsideBin);
               const bool hasProseOutside =
-                  (scannedBoxes.size() > 1) ||
-                  (outsideInk > (int)(unionArea * 0.04) && unionArea < (double)imgW * (double)imgH * 0.72);
-              if (!hasProseOutside) scannedBoxes.clear();
+                  (probeBoxes.size() > 1) ||
+                  (outsideInk > (int)(unionArea * 0.04) && unionArea < (double)pW * (double)pH * 0.72);
+              if (hasProseOutside) {
+                for (const auto& pr : probeBoxes) {
+                  const int rx = std::clamp((int)std::floor(pr.x / probeScale), 0, imgW - 1);
+                  const int ry = std::clamp((int)std::floor(pr.y / probeScale), 0, imgH - 1);
+                  const int rx2 =
+                      std::clamp((int)std::ceil((pr.x + pr.width) / probeScale), rx + 1, imgW);
+                  const int ry2 =
+                      std::clamp((int)std::ceil((pr.y + pr.height) / probeScale), ry + 1, imgH);
+                  scannedBoxes.emplace_back(rx, ry, rx2 - rx, ry2 - ry);
+                }
+              }
             }
           }
         }
@@ -3957,8 +3990,34 @@ std::vector<TableResult> Recognizer::Impl::runImage(
       }
       if (!reuseModels) docOri.reset();
       const int predAngle = std::atoi(oriPred.first.c_str());
-      const int cwFix =
+      int cwFix =
           (predAngle == 90 || predAngle == 180 || predAngle == 270) ? ((360 - predAngle) % 360) : 0;
+      if (cwFix == 180 && oriPred.second >= 0.70 && oriPred.second < 0.96) {
+        // PP-LCNet_x1_0_doc_ori resizes to 224x224 and can falsely predict 180 deg on
+        // high-resolution sparse grids (e.g. A3 checklists/trackers) where glyphs shrink
+        // to sub-pixel noise. Verify 0 vs 180 with actual OCR recognition confidence.
+        if (!ocr)
+          ocr = std::make_unique<OcrPipeline>(dirs.det, dirs.rec, reuseModels, engineOpts.det,
+                                              engineOpts.rec, hwProfile.recWorkers,
+                                              hwProfile.detHighResLimit, applied.refineLowConf);
+        auto detFn = [&](const cv::Mat& img, std::vector<double>* sc) {
+          return ocr->detectOnly(img, sc, cancel, /*keepDetLoaded=*/true);
+        };
+        auto recFn = [&](const std::vector<cv::Mat>& crops) {
+          return ocr->recognizeCrops(crops, cancel);
+        };
+        const cv::Mat probe = orientation::downscaleToLongSide(pageBgr, 1600);
+        orientation::Config verifyCfg{};
+        const double c0 = orientation::recConfidence(probe, 0, detFn, recFn, verifyCfg, cancel);
+        const double c180 = orientation::recConfidence(probe, 180, detFn, recFn, verifyCfg, cancel);
+        if (!reuseModels) ocr->releaseDet();
+        if (c0 >= 0.0 && c180 < c0 + 0.05) {
+          TR_LOG_INFO("orient",
+                      "doc_ori pred=180 score=%.3f rejected by ocr_verify (c0=%.3f c180=%.3f)",
+                      oriPred.second, c0, c180);
+          cwFix = 0;
+        }
+      }
       if (cwFix != 0 && oriPred.second >= 0.70) {
         orientDegrees = cwFix;
         TR_LOG_INFO("orient", "doc_ori pred=%d score=%.3f rotateCW=%d", predAngle, oriPred.second,

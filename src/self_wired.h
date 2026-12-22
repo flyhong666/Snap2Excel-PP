@@ -377,9 +377,21 @@ inline bool shouldDropBlankCellRecResult(const std::string& text, double score) 
 // - single-column partial horizontal rules preserved for stacked merged sub-rows
 // - real-rule-segment horizontal merge check (resistant to text/watermark crossings)
 // - bottom-edge extension when the bottom rule sits on the image edge
-inline std::vector<mineru::Poly4x2> extractCellPolygons(const cv::Mat& bgr, bool colorRules,
+inline std::vector<mineru::Poly4x2> extractCellPolygons(const cv::Mat& bgrIn, bool colorRules,
                                                         GridSensitivity sensitivity) {
-  if (bgr.empty() || bgr.rows < 20 || bgr.cols < 20) return {};
+  if (bgrIn.empty() || bgrIn.rows < 20 || bgrIn.cols < 20) return {};
+  constexpr int kGridWorkTrigger = 4000;
+  constexpr int kGridWorkMaxSide = 1600;
+  const int fullLong = std::max(bgrIn.rows, bgrIn.cols);
+  const double workScale =
+      fullLong > kGridWorkTrigger ? (double)kGridWorkMaxSide / (double)fullLong : 1.0;
+  cv::Mat bgr = bgrIn;
+  if (workScale < 1.0) {
+    cv::resize(bgrIn, bgr,
+               cv::Size(std::max(1, (int)std::lround(bgrIn.cols * workScale)),
+                        std::max(1, (int)std::lround(bgrIn.rows * workScale))),
+               0, 0, cv::INTER_AREA);
+  }
   const int h = bgr.rows, w = bgr.cols;
 
   auto tryTier = [&](wired_detail::MaskTier tier) -> std::vector<mineru::Poly4x2> {
@@ -544,11 +556,16 @@ inline std::vector<mineru::Poly4x2> extractCellPolygons(const cv::Mat& bgr, bool
 
     std::vector<mineru::Poly4x2> polys;
     polys.reserve(valid.size());
+    const double invScale = workScale < 1.0 ? (1.0 / workScale) : 1.0;
     for (const auto& rg : valid) {
-      const double x0 = static_cast<double>(xs[(size_t)rg.c0]);
-      const double y0 = static_cast<double>(ys[(size_t)rg.r0]);
-      const double x1 = static_cast<double>(xs[(size_t)rg.c1 + 1]);
-      const double y1 = static_cast<double>(ys[(size_t)rg.r1 + 1]);
+      const double x0 = std::clamp(static_cast<double>(xs[(size_t)rg.c0]) * invScale, 0.0,
+                                   static_cast<double>(bgrIn.cols - 1));
+      const double y0 = std::clamp(static_cast<double>(ys[(size_t)rg.r0]) * invScale, 0.0,
+                                   static_cast<double>(bgrIn.rows - 1));
+      const double x1 = std::clamp(static_cast<double>(xs[(size_t)rg.c1 + 1]) * invScale, 0.0,
+                                   static_cast<double>(bgrIn.cols - 1));
+      const double y1 = std::clamp(static_cast<double>(ys[(size_t)rg.r1 + 1]) * invScale, 0.0,
+                                   static_cast<double>(bgrIn.rows - 1));
       polys.push_back({{{x0, y0}, {x0, y1}, {x1, y1}, {x1, y0}}});
     }
     return polys;

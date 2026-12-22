@@ -199,10 +199,27 @@ inline void extractGridLineMasksAdaptive(const cv::Mat& bgr, cv::Mat* hMask, cv:
                                          bool colorRules, MaskTier tier,
                                          GridContrastProfile* profileOut = nullptr,
                                          bool suppressDarkHalo = false) {
+  constexpr int kMaskWorkTrigger = 4000;
+  constexpr int kMaskWorkMaxSide = 1600;
+  const int fullLong = std::max(bgr.rows, bgr.cols);
+  if (fullLong > kMaskWorkTrigger) {
+    const double s = (double)kMaskWorkMaxSide / (double)fullLong;
+    cv::Mat smallBgr;
+    cv::resize(bgr, smallBgr,
+               cv::Size(std::max(1, (int)std::lround(bgr.cols * s)),
+                        std::max(1, (int)std::lround(bgr.rows * s))),
+               0, 0, cv::INTER_AREA);
+    cv::Mat smallH, smallV;
+    extractGridLineMasksAdaptive(smallBgr, &smallH, &smallV, colorRules, tier, profileOut,
+                                 suppressDarkHalo);
+    cv::resize(smallH, *hMask, bgr.size(), 0, 0, cv::INTER_NEAREST);
+    cv::resize(smallV, *vMask, bgr.size(), 0, 0, cv::INTER_NEAREST);
+    return;
+  }
+
   const int h = bgr.rows, w = bgr.cols;
   cv::Mat gray;
   cv::cvtColor(bgr, gray, cv::COLOR_BGR2GRAY);
-
   const int hLen = std::clamp(w / 40, 15, 45);
   // Keep vertical opening kernel taller than a single character stroke when the image is
   // tall enough, so vertically aligned CJK strokes never fabricate spurious column rules.
@@ -951,7 +968,10 @@ inline std::vector<std::vector<cv::Point>> splitPolygonsAtGridRules(
     for (int x = 0; x < w; ++x) colProj[(size_t)x] = cv::countNonZero(vMaskOut->col(x));
     std::vector<char> keep((size_t)w, 0);
     for (int x = 0; x < w; ++x) keep[(size_t)x] = colProj[(size_t)x] >= thresh;
-    return clusterProjectionPeaks(colProj, keep, 8);
+    const int peakGap = (longSide > 4000)
+        ? std::max(8, (int)std::lround(8.0 * (double)longSide / 1600.0))
+        : 8;
+    return clusterProjectionPeaks(colProj, keep, peakGap);
   };
 
   cv::Mat vMask;
@@ -1136,7 +1156,8 @@ inline bool buildMergedCellsFromMasks(const cv::Mat& hMask, const cv::Mat& vMask
   };
 
   std::vector<int> atomRegion;
-  for (int pass = 0; pass < 3; ++pass) {
+  const int maxRepairPasses = std::clamp((R + C) / 4, 3, 12);
+  for (int pass = 0; pass < maxRepairPasses; ++pass) {
     computeRegions(&atomRegion);
     int badCount = 0;
     bool repaired = false;
@@ -1488,19 +1509,49 @@ inline bool reconstructWiredTableFromGridLines(
     return false;
 
   const int outerCols = static_cast<int>(neuralRes.grid[0].size());
-  cv::Mat gray;
-  cv::cvtColor(bgr, gray, cv::COLOR_BGR2GRAY);
+
+  // Normalize very high-resolution inputs (e.g. 150/300/600 DPI A3 PDFs) to a working
+  // max side of 2000 px for morphological rule extraction and coordinate clustering so
+  // fixed-pixel kernels (thick-rule cap, adaptive window, flank offsets) remain scale-
+  // invariant. Images <= 2000 px run 1:1 untouched for exact Golden parity; OCR box
+  // mapping and blank-cell re-OCR always run at full resolution.
+  constexpr int kGridWorkMaxSide = 1600;
+  const int fullLong = std::max(bgr.rows, bgr.cols);
+  const double workScale =
+      fullLong > 4000 ? (double)kGridWorkMaxSide / (double)fullLong : 1.0;
+  cv::Mat workBgr = bgr;
+  std::vector<OcrBox> workOcrBoxes;
+  const std::vector<OcrBox>* ocrForWork = &ocrBoxes;
+  if (workScale < 1.0) {
+    cv::resize(bgr, workBgr,
+               cv::Size(std::max(1, (int)std::lround(bgr.cols * workScale)),
+                        std::max(1, (int)std::lround(bgr.rows * workScale))),
+               0, 0, cv::INTER_AREA);
+    workOcrBoxes.reserve(ocrBoxes.size());
+    for (const auto& b : ocrBoxes) {
+      OcrBox sb = b;
+      sb.rect.x1 *= workScale;
+      sb.rect.y1 *= workScale;
+      sb.rect.x2 *= workScale;
+      sb.rect.y2 *= workScale;
+      workOcrBoxes.push_back(std::move(sb));
+    }
+    ocrForWork = &workOcrBoxes;
+  }
+
+  cv::Mat workGray;
+  cv::cvtColor(workBgr, workGray, cv::COLOR_BGR2GRAY);
 
   bool neuralHealthyAtStandard = false;
   auto tryTier = [&](wired_detail::MaskTier tier) -> bool {
     cv::Mat hMask, vMask;
     wired_detail::GridContrastProfile prof;
-    wired_detail::extractGridLineMasksAdaptive(bgr, &hMask, &vMask, colorRules, tier, &prof,
+    wired_detail::extractGridLineMasksAdaptive(workBgr, &hMask, &vMask, colorRules, tier, &prof,
                                                /*suppressDarkHalo=*/true);
     const WiredGridConfig tierCfg = wired_detail::makeAdaptiveConfig(cfg, prof, tier);
 
     const table_scorer::TableEvidenceReport neuralEv = table_scorer::evaluateTableEvidence(
-        neuralRes, ocrBoxes, hMask, vMask, bgr.cols, bgr.rows);
+        neuralRes, *ocrForWork, hMask, vMask, workBgr.cols, workBgr.rows);
     if (neuralEvOut) *neuralEvOut = neuralEv;
 
     // Model-first fast exit: when the neural grid has zero physical defects (no cross-rule
@@ -1512,13 +1563,27 @@ inline bool reconstructWiredTableFromGridLines(
       return false;
     }
 
-    std::vector<int> xs, ys;
-    if (!wired_detail::detectGridCoordinates(hMask, vMask, ocrBoxes, outerCols, &xs, &ys, tierCfg))
+    std::vector<int> workXs, workYs;
+    if (!wired_detail::detectGridCoordinates(hMask, vMask, *ocrForWork, outerCols, &workXs, &workYs,
+                                             tierCfg))
       return false;
 
     std::vector<wired_detail::CellRegion> regions;
-    if (!wired_detail::buildMergedCellsFromMasks(hMask, vMask, gray, xs, ys, tierCfg, &regions, &bgr))
+    if (!wired_detail::buildMergedCellsFromMasks(hMask, vMask, workGray, workXs, workYs, tierCfg,
+                                                 &regions, &workBgr))
       return false;
+
+    std::vector<int> xs = workXs, ys = workYs;
+    if (workScale < 1.0) {
+      for (int& x : xs) {
+        if (x == workBgr.cols - 1) x = bgr.cols - 1;
+        else x = std::clamp((int)std::lround(x / workScale), 0, bgr.cols - 1);
+      }
+      for (int& y : ys) {
+        if (y == workBgr.rows - 1) y = bgr.rows - 1;
+        else y = std::clamp((int)std::lround(y / workScale), 0, bgr.rows - 1);
+      }
+    }
 
     TableResult res;
     int matched = 0;
@@ -1526,7 +1591,7 @@ inline bool reconstructWiredTableFromGridLines(
     if (res.grid.empty()) return false;
 
     const table_scorer::TableEvidenceReport cvEv = table_scorer::evaluateTableEvidence(
-        res, ocrBoxes, hMask, vMask, bgr.cols, bgr.rows);
+        res, *ocrForWork, hMask, vMask, workBgr.cols, workBgr.rows, /*allowSplitMultiColBox=*/true);
     if (cvEvOut) *cvEvOut = cvEv;
 
     if (!table_scorer::shouldPreferCvCandidate(neuralEv, cvEv, ocrRows, allowRowReduction,
