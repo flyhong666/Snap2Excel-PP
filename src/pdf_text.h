@@ -16,12 +16,13 @@ namespace tr {
 
 struct PdfTextTable {
   std::vector<std::vector<std::string>> grid;
-  std::vector<std::vector<CellSpan>> spans;  // empty when no merged cells exist
-  std::vector<double> colPx;                 // proportional column widths (points)
-  std::vector<double> rowPx;                 // proportional row heights (points)
-  int pageStart = 0;                         // 1-based first source page
-  int pageEnd = 0;                           // 1-based last source page
-  bool isBankStatement = false;              // true when reconstructed by bank-statement rules
+  std::vector<std::vector<CellSpan>> spans;    // empty when no merged cells exist
+  std::vector<std::vector<CellAlign>> aligns;  // optional per-cell alignment inferred from geometry
+  std::vector<double> colPx;                   // proportional column widths (points)
+  std::vector<double> rowPx;                   // proportional row heights (points)
+  int pageStart = 0;                           // 1-based first source page
+  int pageEnd = 0;                             // 1-based last source page
+  bool isBankStatement = false;                // true when reconstructed by bank-statement rules
 };
 
 // Normalized [0..1] top-down displayed page rectangle of a detected table region.

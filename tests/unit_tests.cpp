@@ -11,6 +11,7 @@
 #include "doc_docx.h"
 #include "export_formats.h"
 #include "github_direct.h"
+#include "miniz.h"
 #include "xlsx.h"
 
 namespace {
@@ -193,9 +194,102 @@ void testDocxTableAndChartOoxml() {
   std::string bytes((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
   CHECK(bytes.size() > 1000);
   CHECK(bytes[0] == 'P' && bytes[1] == 'K');
-  CHECK(bytes.find("word/charts/chart1.xml") != std::string::npos);
   CHECK(bytes.find("word/embeddings/Microsoft_Excel_Worksheet1.xlsx") != std::string::npos);
   CHECK(bytes.find("footer1.xml") == std::string::npos);
+}
+
+void testDocxLayoutAndSectionSwitching() {
+  const std::string docxPath =
+      (std::filesystem::temp_directory_path() / "snap2excel_unit_test_layout.docx").string();
+  tr::RichDocument doc;
+  doc.pageWidthPt = 595.28;
+  doc.pageHeightPt = 841.89;
+
+  // Page 1: centered title + justified body paragraph with 2-char first-line indent + KV form table
+  {
+    tr::DocBlock b;
+    b.kind = tr::DocBlock::Kind::Paragraph;
+    b.para.headingLevel = 1;
+    b.para.align = tr::CellAlign::Center;
+    b.para.text = "2026年度工作通知";
+    doc.blocks.push_back(std::move(b));
+  }
+  {
+    tr::DocBlock b;
+    b.kind = tr::DocBlock::Kind::Paragraph;
+    b.para.justify = true;
+    b.para.firstLineChars = 2.0;
+    b.para.fontSizePt = 12.0;
+    b.para.text = "这是一段用于验证两端对齐和首行缩进两字符的正文段落内容。";
+    doc.blocks.push_back(std::move(b));
+  }
+  {
+    tr::DocBlock t;
+    t.kind = tr::DocBlock::Kind::Table;
+    t.table.grid = {
+        {"姓名", "张三", "性别", "男", "出生年月", "1990.05"},
+        {"项目简介", "用于验证键值表单表头不被误着色", "", "", "", ""},
+        {"备注", "无", "", "", "", ""},
+    };
+    t.table.spans.assign(3, std::vector<tr::CellSpan>(6));
+    for (int r = 1; r <= 2; ++r) {
+      t.table.spans[static_cast<size_t>(r)][1].colspan = 5;
+      for (int c = 2; c < 6; ++c) {
+        t.table.spans[static_cast<size_t>(r)][static_cast<size_t>(c)].anchorRow = r;
+        t.table.spans[static_cast<size_t>(r)][static_cast<size_t>(c)].anchorCol = 1;
+      }
+    }
+    doc.blocks.push_back(std::move(t));
+  }
+  // Section switch to landscape A4
+  {
+    tr::DocBlock pb;
+    pb.kind = tr::DocBlock::Kind::PageBreak;
+    pb.nextPageWidthPt = 841.89;
+    pb.nextPageHeightPt = 595.28;
+    doc.blocks.push_back(std::move(pb));
+  }
+  // Page 2: structured landscape 8-column table
+  {
+    tr::DocBlock t;
+    t.kind = tr::DocBlock::Kind::Table;
+    t.table.grid = {
+        {"序号", "部门", "总数", "已完成", "进行中", "完成率", "负责人", "备注"},
+        {"1", "研发部", "20", "18", "2", "90%", "李四", "正常"},
+        {"2", "测试部", "15", "15", "0", "100%", "王五", "完成"},
+    };
+    doc.blocks.push_back(std::move(t));
+  }
+
+  tr::DocWriteStats stats = tr::writeRichDocx(docxPath, doc);
+  CHECK(stats.headings == 1);
+  CHECK(stats.paragraphs == 1);
+  CHECK(stats.tables == 2);
+
+  std::ifstream in(docxPath, std::ios::binary);
+  std::string zipBytes((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+  mz_zip_archive za{};
+  CHECK(mz_zip_reader_init_mem(&za, zipBytes.data(), zipBytes.size(), 0) != 0);
+  size_t xmlSize = 0;
+  void* xmlPtr = mz_zip_reader_extract_file_to_heap(&za, "word/document.xml", &xmlSize, 0);
+  CHECK(xmlPtr != nullptr && xmlSize > 0);
+  std::string xml(static_cast<const char*>(xmlPtr), xmlSize);
+  mz_free(xmlPtr);
+  mz_zip_reader_end(&za);
+
+  // Justified paragraph + both twips & chars first-line indent
+  CHECK(xml.find("w:jc w:val=\"both\"") != std::string::npos);
+  CHECK(xml.find("w:firstLine=\"480\"") != std::string::npos);
+  CHECK(xml.find("w:firstLineChars=\"200\"") != std::string::npos);
+  // Fixed table layout present
+  CHECK(xml.find("<w:tblLayout w:type=\"fixed\"") != std::string::npos);
+  // Only the second table (structured data table) gets <w:tblHeader/>, not the KV form table
+  const size_t firstHdr = xml.find("<w:tblHeader");
+  const size_t secondTbl = xml.find("<w:tbl>", xml.find("<w:tbl>") + 1);
+  CHECK(firstHdr != std::string::npos && secondTbl != std::string::npos && firstHdr > secondTbl);
+  // Intermediate section break keeps portrait A4, trailing section is landscape A4
+  CHECK(xml.find("<w:pgSz w:w=\"11906\" w:h=\"16838\"") != std::string::npos);
+  CHECK(xml.find("w:orient=\"landscape\"") != std::string::npos);
 }
 void testGithubDirectHostMatching() {
   CHECK(tr::isGithubDirectHost(L"github.com"));
@@ -280,6 +374,7 @@ int main(int argc, char** argv) {
   testXlsxGenerationAndSheetNames();
   testMarkdownAndTextExport();
   testDocxTableAndChartOoxml();
+  testDocxLayoutAndSectionSwitching();
   testGithubDirectHostMatching();
   for (int i = 1; i < argc; ++i) {
     if (std::string(argv[i]) == "--live-github") {

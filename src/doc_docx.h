@@ -64,8 +64,12 @@ struct DocParagraph {
   double fontSizePt = 10.5;
   bool bold = false;
   CellAlign align = CellAlign::Left;
+  bool justify = false;          // true => Word Justified (w:jc w:val="both") for full-width body
   double leftIndentChars = 0.0;  // > 0 => paragraph left indent in chars
   double firstLineChars = 0.0;   // > 0 => first-line indent; < 0 => hanging indent
+  double spaceBeforePt = -1.0;   // >= 0 overrides default before-paragraph spacing
+  double spaceAfterPt = -1.0;    // >= 0 overrides default after-paragraph spacing
+  double lineSpacingMult = 0.0;  // > 0 overrides default line spacing multiplier
 };
 
 struct DocTable {
@@ -74,6 +78,7 @@ struct DocTable {
   std::vector<std::vector<CellAlign>> aligns;
   std::vector<double> colPx;
   std::vector<double> rowPx;
+  double widthRatio = 1.0;  // table width relative to page printable width (0.45..1.0)
 };
 
 struct DocBlock {
@@ -89,13 +94,20 @@ struct DocBlock {
   DocTable table;
   DocImage image;
   DocChart chart;
+  double nextPageWidthPt = 0.0;   // optional next-page width for PageBreak section switching
+  double nextPageHeightPt = 0.0;  // optional next-page height for PageBreak section switching
 };
 
 struct RichDocument {
   std::string title;
+  double pageWidthPt = 595.28;   // A4 portrait width in points (72 pt/in)
+  double pageHeightPt = 841.89;  // A4 portrait height in points
+  double marginTopIn = 0.85;
+  double marginBottomIn = 0.85;
+  double marginLeftIn = 0.85;
+  double marginRightIn = 0.85;
   std::vector<DocBlock> blocks;
 };
-
 struct DocWriteStats {
   int paragraphs = 0;
   int headings = 0;

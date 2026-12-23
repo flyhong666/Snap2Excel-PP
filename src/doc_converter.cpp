@@ -1218,7 +1218,7 @@ void extractPdfPageTextLines(FPDF_PAGE page, const Affine2D& ptd, std::vector<Te
         const double looseGap = rl[segEnd].loose.x0 - rl[segEnd - 1].loose.x1;
         const double inkGap = rl[segEnd].ink.x0 - rl[segEnd - 1].ink.x1;
         const double fs = std::max(6.0, rl[segEnd - 1].fs);
-        if (looseGap > fs * 1.6 && inkGap > fs * 1.8) break;
+        if (looseGap > std::max(fs * 2.5, 22.0) && inkGap > std::max(fs * 2.7, 24.0)) break;
         ++segEnd;
       }
       TextLine tl;
@@ -1757,28 +1757,204 @@ void appendRunsCoalesced(std::vector<DocRun>& dst, const std::vector<DocRun>& sr
   }
 }
 
-// Emits clustered headings & body paragraphs, grouping lines within the same X-column so
-// multi-column document pages maintain natural column-wise paragraph coherence.
-void buildParagraphBlocks(const std::vector<TextLine>& lines, double pageW,
-                          std::vector<PageBlockItem>& outItems) {
-  if (lines.empty()) return;
+bool endsWithSentencePunct(const std::string& raw) {
+  const std::string s = trimUtf8(raw);
+  if (s.empty()) return false;
+  const char last = s.back();
+  if (last == '.' || last == '!' || last == '?' || last == ';' || last == ':') return true;
+  if (s.size() >= 3) {
+    const std::string tail = s.substr(s.size() - 3);
+    if (tail == "\xE3\x80\x82" ||  // 。
+        tail == "\xEF\xBC\x81" ||  // ！
+        tail == "\xEF\xBC\x9F" ||  // ？
+        tail == "\xEF\xBC\x9B" ||  // ；
+        tail == "\xEF\xBC\x9A" ||  // ：
+        tail == "\xE2\x80\x9D" ||  // ”
+        tail == "\xE3\x80\x8B") {  // 》
+      return true;
+    }
+  }
+  return false;
+}
 
-  std::vector<double> sizes;
-  sizes.reserve(lines.size());
+// Emits clustered headings & body paragraphs, inferring the page's real text column bounds
+// (bodyLeft/bodyRight) so full-width body lines are never misclassified as centered, while
+// genuine centered titles, right-aligned signatures/dates, first-line indents, and natural
+// paragraph breaks are faithfully reconstructed.
+void buildParagraphBlocks(const std::vector<TextLine>& linesIn, double pageW,
+                          std::vector<PageBlockItem>& outItems) {
+  if (linesIn.empty()) return;
+
+  // 0) Stitch same-Y scattered centered title fragments (e.g. spaced Chinese headers "通  知").
+  std::vector<TextLine> lines = linesIn;
+  std::sort(lines.begin(), lines.end(), [](const TextLine& a, const TextLine& b) {
+    if (std::fabs(a.box.cy() - b.box.cy()) > 3.5) return a.box.cy() < b.box.cy();
+    return a.box.x0 < b.box.x0;
+  });
+  {
+    std::vector<TextLine> stitched;
+    stitched.reserve(lines.size());
+    size_t idx = 0;
+    while (idx < lines.size()) {
+      size_t j = idx + 1;
+      const double refCy = lines[idx].box.cy();
+      const double refFs = lines[idx].fontSize;
+      while (j < lines.size() &&
+             std::fabs(lines[j].box.cy() - refCy) <= std::max(3.0, refFs * 0.35) &&
+             std::fabs(lines[j].fontSize - refFs) <= std::max(1.5, refFs * 0.14)) {
+        ++j;
+      }
+      const size_t cnt = j - idx;
+      if (cnt >= 2 && cnt <= 8) {
+        bool allShort = true;
+        double spanX0 = lines[idx].box.x0;
+        double spanX1 = lines[j - 1].box.x1;
+        for (size_t k = idx; k < j; ++k) {
+          if (countCodepoints(lines[k].text) > 4) {
+            allShort = false;
+            break;
+          }
+        }
+        const double spanCx = 0.5 * (spanX0 + spanX1);
+        const bool centeredSpan =
+            (pageW > 1.0 && std::fabs(spanCx - pageW * 0.5) < pageW * 0.08 &&
+             (spanX1 - spanX0) < pageW * 0.65);
+        if (allShort && centeredSpan) {
+          TextLine merged = lines[idx];
+          for (size_t k = idx + 1; k < j; ++k) {
+            merged.text += " ";
+            merged.text += lines[k].text;
+            appendRunsCoalesced(merged.runs, lines[k].runs, /*addSpace=*/true);
+            merged.box = rectUnion(merged.box, lines[k].box);
+          }
+          stitched.push_back(std::move(merged));
+          idx = j;
+          continue;
+        }
+      }
+      for (size_t k = idx; k < j; ++k) stitched.push_back(std::move(lines[k]));
+      idx = j;
+    }
+    lines = std::move(stitched);
+  }
+
+  // 1) Compute character-weighted median body font size so footnotes/headers don't skew bodyFs.
+  std::vector<double> weightedSizes;
+  weightedSizes.reserve(lines.size() * 4);
   int boldLines = 0;
   for (const auto& l : lines) {
-    sizes.push_back(l.fontSize);
+    const size_t weight = std::clamp<size_t>(countCodepoints(l.text), 1, 24);
+    for (size_t w = 0; w < weight; ++w) weightedSizes.push_back(l.fontSize);
     if (l.bold) ++boldLines;
   }
-  std::sort(sizes.begin(), sizes.end());
-  const double bodyFs = sizes[sizes.size() / 2];
+  std::sort(weightedSizes.begin(), weightedSizes.end());
+  const double bodyFs = weightedSizes[weightedSizes.size() / 2];
   const bool mostlyBoldDoc = (boldLines * 4 >= static_cast<int>(lines.size()) * 3);
 
-  std::vector<TextLine> sorted = lines;
+  std::vector<TextLine> sorted = std::move(lines);
   std::sort(sorted.begin(), sorted.end(), [](const TextLine& a, const TextLine& b) {
     if (std::fabs(a.box.y0 - b.box.y0) > 3.0) return a.box.y0 < b.box.y0;
     return a.box.x0 < b.box.x0;
   });
+
+  // 2) Infer the page's real body text box (bodyLeft, bodyRight) and median line gap.
+  std::vector<double> longLefts;
+  std::vector<double> longRights;
+  for (const auto& l : sorted) {
+    if (pageW > 1.0 && l.box.w() >= pageW * 0.42 &&
+        std::fabs(l.fontSize - bodyFs) <= std::max(2.5, bodyFs * 0.25)) {
+      longLefts.push_back(l.box.x0);
+      longRights.push_back(l.box.x1);
+    }
+  }
+  double bodyLeft = pageW * 0.12;
+  double bodyRight = pageW * 0.88;
+  if (longLefts.size() >= 2) {
+    std::sort(longLefts.begin(), longLefts.end());
+    std::sort(longRights.begin(), longRights.end());
+    // 15th percentile left edge skips first-line-indented lines; 85th percentile right edge skips short tails.
+    bodyLeft = longLefts[longLefts.size() * 15 / 100];
+    bodyRight = longRights[std::min(longRights.size() - 1, longRights.size() * 85 / 100)];
+  } else if (longLefts.size() == 1) {
+    bodyLeft = longLefts[0];
+    bodyRight = longRights[0];
+  } else if (sorted.size() >= 2 && pageW > 1.0) {
+    double minX = 1e18, maxX = -1e18;
+    for (const auto& l : sorted) {
+      minX = std::min(minX, l.box.x0);
+      maxX = std::max(maxX, l.box.x1);
+    }
+    if (maxX - minX >= pageW * 0.35) {
+      bodyLeft = minX;
+      bodyRight = maxX;
+    }
+  }
+  const double bodyWidth = std::max(pageW * 0.45, bodyRight - bodyLeft);
+  const double bodyCenter = 0.5 * (bodyLeft + bodyRight);
+
+  std::vector<double> lineGaps;
+  for (size_t k = 1; k < sorted.size(); ++k) {
+    const double g = sorted[k].box.y0 - sorted[k - 1].box.y1;
+    if (g >= -bodyFs * 0.15 && g <= bodyFs * 2.2) {
+      // Only sample gaps between horizontally overlapping lines (same column)
+      if (sorted[k].box.x0 < sorted[k - 1].box.x1 && sorted[k].box.x1 > sorted[k - 1].box.x0) {
+        lineGaps.push_back(std::max(0.0, g));
+      }
+    }
+  }
+  double medianLineGap = bodyFs * 0.55;
+  if (!lineGaps.empty()) {
+    std::sort(lineGaps.begin(), lineGaps.end());
+    medianLineGap = std::clamp(lineGaps[lineGaps.size() / 2], bodyFs * 0.15, bodyFs * 1.45);
+  }
+
+  auto classifyLineAlign = [&](const TextLine& tl) -> CellAlign {
+    if (pageW <= 1.0) return CellAlign::Left;
+    const double lu = std::max(tl.box.h(), tl.fontSize);
+    const double w = tl.box.w();
+    const double marginPad = std::max(lu * 1.4, bodyWidth * 0.07);
+
+    // Truly centered ONLY when noticeably narrower than the body column, indented from BOTH
+    // bodyLeft and bodyRight, and balanced around bodyCenter or page center.
+    const bool narrowerThanBody = (w < bodyWidth * 0.78);
+    const bool insetBothSides =
+        (tl.box.x0 > bodyLeft + marginPad && tl.box.x1 < bodyRight - marginPad);
+    const bool nearCenter =
+        (std::fabs(tl.box.cx() - bodyCenter) < std::max(lu * 1.2, bodyWidth * 0.06)) ||
+        (std::fabs(tl.box.cx() - pageW * 0.5) < std::max(lu * 1.2, pageW * 0.04));
+    const bool looksLikeLongProseSentence =
+        (countCodepoints(tl.text) > 18 && endsWithSentencePunct(tl.text) &&
+         tl.fontSize <= bodyFs * 1.05);
+    if (narrowerThanBody && insetBothSides && nearCenter && !looksLikeLongProseSentence) {
+      return CellAlign::Center;
+    }
+
+    // Right-aligned (e.g. official document issuing agency / date signature block)
+    if (w < bodyWidth * 0.58 &&
+        tl.box.x0 > bodyLeft + bodyWidth * 0.34 &&
+        tl.box.x1 >= bodyRight - std::max(lu * 3.0, bodyWidth * 0.14)) {
+      return CellAlign::Right;
+    }
+
+    return CellAlign::Left;
+  };
+
+  auto detectHeadingLevel = [&](const TextLine& tl, CellAlign align) -> int {
+    const size_t cp = countCodepoints(tl.text);
+    if (tl.fontSize >= bodyFs * 1.36 && cp <= 60) return 1;
+    if (tl.fontSize >= bodyFs * 1.15 && cp <= 60) return 2;
+    if (tl.bold && !mostlyBoldDoc && cp <= 36 && tl.box.w() < bodyWidth * 0.92 &&
+        (tl.fontSize >= bodyFs * 1.02 || startsWithSectionPrefix(tl.text)) &&
+        !endsWithSentencePunct(tl.text)) {
+      return 3;
+    }
+    if (!tl.bold && cp <= 20 && tl.fontSize >= bodyFs * 1.08 &&
+        tl.box.w() < bodyWidth * 0.55 && !isCaptionLine(tl.text) &&
+        !endsWithSentencePunct(tl.text) && align != CellAlign::Right) {
+      return 3;
+    }
+    return 0;
+  };
 
   std::vector<char> used(sorted.size(), 0);
   for (size_t i = 0; i < sorted.size(); ++i) {
@@ -1787,23 +1963,10 @@ void buildParagraphBlocks(const std::vector<TextLine>& lines, double pageW,
     const TextLine& first = sorted[i];
     const double lineUnit = std::max(first.box.h(), first.fontSize);
 
-    int heading = 0;
-    if (first.fontSize >= bodyFs * 1.36) {
-      heading = 1;
-    } else if (first.fontSize >= bodyFs * 1.15) {
-      heading = 2;
-    } else if (first.bold && !mostlyBoldDoc && countCodepoints(first.text) <= 36 &&
-               first.box.w() < pageW * 0.84 &&
-               (first.fontSize >= bodyFs * 1.02 || startsWithSectionPrefix(first.text))) {
-      heading = 3;
-    } else if (!first.bold && countCodepoints(first.text) <= 18 &&
-               first.fontSize >= bodyFs * 1.08 && first.box.w() < pageW * 0.45 &&
-               !isCaptionLine(first.text)) {
-      heading = 3;
-    }
-
-    const bool isCentered =
-        std::fabs(first.box.cx() - pageW * 0.5) < pageW * 0.08 && first.box.w() < pageW * 0.78;
+    const CellAlign firstAlign = classifyLineAlign(first);
+    const bool isCentered = (firstAlign == CellAlign::Center);
+    const bool isRightAligned = (firstAlign == CellAlign::Right);
+    const int heading = detectHeadingLevel(first, firstAlign);
     const bool firstIsCaption = isCaptionLine(first.text) && countCodepoints(first.text) <= 45;
 
     DocBlock blk;
@@ -1811,34 +1974,93 @@ void buildParagraphBlocks(const std::vector<TextLine>& lines, double pageW,
     blk.para.headingLevel = heading;
     blk.para.fontSizePt = std::clamp(first.fontSize, 8.0, 26.0);
     blk.para.bold = first.bold || (heading > 0);
-    blk.para.align = isCentered ? CellAlign::Center : CellAlign::Left;
+    blk.para.align = firstAlign;
     blk.para.text = first.text;
     if (!first.runs.empty()) {
       blk.para.runs = first.runs;
     }
-    if (heading == 0 && !isCentered && startsWithListMarker(first.text)) {
-      blk.para.leftIndentChars = 2.0;
-      blk.para.firstLineChars = -2.0;
+
+    bool firstIndented = false;
+    const double firstIndentPts = first.box.x0 - bodyLeft;
+    if (heading == 0 && !isCentered && !isRightAligned) {
+      if (startsWithListMarker(first.text)) {
+        if (firstIndentPts > lineUnit * 0.8 && firstIndentPts < lineUnit * 4.5) {
+          blk.para.leftIndentChars =
+              std::clamp(std::round((firstIndentPts / std::max(8.0, first.fontSize)) * 2.0) / 2.0,
+                         1.5, 4.0);
+          blk.para.firstLineChars = -2.0;
+        } else {
+          blk.para.leftIndentChars = 2.0;
+          blk.para.firstLineChars = -2.0;
+        }
+      } else if (firstIndentPts >= lineUnit * 1.1 && firstIndentPts <= lineUnit * 3.6) {
+        firstIndented = true;
+        const double chars =
+            std::round((firstIndentPts / std::max(8.0, first.fontSize)) * 2.0) / 2.0;
+        blk.para.firstLineChars = std::clamp(chars, 1.5, 3.0);
+      }
     }
 
     RectD paraBox = first.box;
     double curBottom = first.box.y1;
+    double lastLineRight = first.box.x1;
     double colLeft = first.box.x0;
     double colRight = first.box.x1;
+    int mergedLineCount = 1;
+    int fullWidthLines = (first.box.x1 >= bodyRight - std::max(lineUnit * 2.2, bodyWidth * 0.10)) ? 1 : 0;
+    bool allSubsequentIndented = true;
 
-    if (heading == 0 && !isCentered && !firstIsCaption) {
+    const double maxMergeGap = std::max(lineUnit * 1.35, medianLineGap * 1.55);
+
+    if (heading == 0 && !isCentered && !isRightAligned && !firstIsCaption) {
       for (size_t j = i + 1; j < sorted.size(); ++j) {
         if (used[j]) continue;
         const TextLine& nxt = sorted[j];
         const double gapY = nxt.box.y0 - curBottom;
-        if (gapY > lineUnit * 1.20) break;
+        if (gapY > maxMergeGap) break;
         if (gapY < -lineUnit * 0.45) continue;
+
         // Skip lines belonging to a different side-by-side column (they will form their own paragraph).
         if (nxt.box.x0 > colRight + lineUnit * 1.8 ||
             nxt.box.x1 < colLeft - lineUnit * 1.8) {
           continue;
         }
-        if (std::fabs(nxt.box.x0 - colLeft) > lineUnit * 3.5) break;
+
+        // Stop if the previous line ended noticeably short of the right margin (end of paragraph).
+        const bool prevEndedShort =
+            (lastLineRight < bodyRight - std::max(lineUnit * 2.2, bodyWidth * 0.12));
+        if (prevEndedShort &&
+            (endsWithSentencePunct(blk.para.text) ||
+             lastLineRight < bodyRight - std::max(lineUnit * 4.0, bodyWidth * 0.22))) {
+          break;
+        }
+
+        // Stop if next line starts a new first-line-indented paragraph (when current paragraph
+        // is already anchored near bodyLeft).
+        const double nxtIndentPts = nxt.box.x0 - bodyLeft;
+        const bool nxtLooksFirstIndented =
+            (nxtIndentPts >= lineUnit * 1.1 && nxtIndentPts <= lineUnit * 3.6);
+        if (nxtLooksFirstIndented &&
+            (mergedLineCount >= 2 || !firstIndented ||
+             std::fabs(nxt.box.x0 - first.box.x0) > lineUnit * 0.8)) {
+          // If line 1 was indented and line 2 is ALSO indented at the same x0, it's either a
+          // new 1-line indented paragraph (if line 1 ended short/punct) or an indented block quote.
+          if (mergedLineCount >= 2 || !firstIndented || endsWithSentencePunct(blk.para.text)) {
+            break;
+          }
+        }
+
+        const CellAlign nxtAlign = classifyLineAlign(nxt);
+        if (nxtAlign == CellAlign::Center || nxtAlign == CellAlign::Right) break;
+        if (detectHeadingLevel(nxt, nxtAlign) > 0) break;
+
+        // Allow returning from first-line indent back to bodyLeft, but reject unrelated X shifts.
+        const double refLeft = std::min(colLeft, bodyLeft);
+        if (std::fabs(nxt.box.x0 - refLeft) > lineUnit * 3.6 &&
+            std::fabs(nxt.box.x0 - colLeft) > lineUnit * 2.5) {
+          break;
+        }
+
         if (std::fabs(nxt.fontSize - first.fontSize) > std::max(1.8, first.fontSize * 0.16)) break;
         const bool curTailBold = !blk.para.runs.empty() ? blk.para.runs.back().bold : first.bold;
         const bool nxtHeadBold = !nxt.runs.empty() ? nxt.runs.front().bold : nxt.bold;
@@ -1867,15 +2089,34 @@ void buildParagraphBlocks(const std::vector<TextLine>& lines, double pageW,
         }
         paraBox = rectUnion(paraBox, nxt.box);
         curBottom = std::max(curBottom, nxt.box.y1);
+        lastLineRight = nxt.box.x1;
+        colLeft = std::min(colLeft, nxt.box.x0);
         colRight = std::max(colRight, nxt.box.x1);
+        ++mergedLineCount;
+        if (nxt.box.x1 >= bodyRight - std::max(lineUnit * 2.2, bodyWidth * 0.10)) {
+          ++fullWidthLines;
+        }
+        if (nxtIndentPts < lineUnit * 1.1) allSubsequentIndented = false;
         used[j] = 1;
       }
+    }
+
+    // If every line of a multi-line indented paragraph shares the same left indent, it is a
+    // block-indented paragraph rather than a first-line-indented paragraph.
+    if (firstIndented && mergedLineCount >= 2 && allSubsequentIndented) {
+      blk.para.leftIndentChars = blk.para.firstLineChars;
+      blk.para.firstLineChars = 0.0;
+    }
+
+    // Enable clean Word justification for multi-line full-width body paragraphs.
+    if (heading == 0 && !isCentered && !isRightAligned && mergedLineCount >= 2 &&
+        fullWidthLines >= 1) {
+      blk.para.justify = true;
     }
 
     outItems.push_back({paraBox.y0, paraBox.x0, paraBox, std::move(blk)});
   }
 }
-
 // ---------------------------------------------------------------------------
 // Scanned PDF / Standalone Image Page Analyzer (CV + PP-OCR + Table Rec)
 // ---------------------------------------------------------------------------
@@ -2386,13 +2627,6 @@ DocWriteStats convertDocumentToDocx(const std::string& inputPath, const std::str
       const int basePct = 10 + static_cast<int>((pi * 80) / std::max<size_t>(1, pages.size()));
       report(basePct, L"正在解析第 " + std::to_wstring(page1) + L" / " +
                           std::to_wstring(totalPages) + L" 页（文字、表格与图表）...");
-
-      if (pi > 0) {
-        DocBlock pb;
-        pb.kind = DocBlock::Kind::PageBreak;
-        doc.blocks.push_back(std::move(pb));
-      }
-
       const bool cleanupThisPage =
           dirs.cleanup.isActive() &&
           (dirs.cleanup.applyToAllPdfPages || dirs.cleanup.targetPdfPage < 0 ||
@@ -2404,8 +2638,10 @@ DocWriteStats convertDocumentToDocx(const std::string& inputPath, const std::str
       std::vector<VectorBar> vectorBars;
       std::vector<AxisRuleSeg> axisLines;
       std::vector<PdfPageExtractedTable> extractedTables;
-      double pageW = 595.0;
-      double pageH = 842.0;
+      double pageW = 595.28;
+      double pageH = 841.89;
+      double pageWPt = 595.28;
+      double pageHPt = 841.89;
 
       if (rawDoc && effOpt.pdf.textLayer && !cleanupThisPage) {
         std::lock_guard<std::mutex> lock(pdfiumMutex());
@@ -2413,8 +2649,9 @@ DocWriteStats convertDocumentToDocx(const std::string& inputPath, const std::str
         if (page) {
           pageW = std::max(1.0, static_cast<double>(FPDF_GetPageWidthF(page)));
           pageH = std::max(1.0, static_cast<double>(FPDF_GetPageHeightF(page)));
+          pageWPt = pageW;
+          pageHPt = pageH;
           const Affine2D ptd = buildPageToDisplay(page, pageW, pageH);
-
           if (cachedPageTexts[pi].loaded) {
             pdfLines = std::move(cachedPageTexts[pi].lines);
           } else {
@@ -2452,11 +2689,13 @@ DocWriteStats convertDocumentToDocx(const std::string& inputPath, const std::str
           blk.kind = DocBlock::Kind::Table;
           blk.table.grid = std::move(hit.table.grid);
           blk.table.spans = std::move(hit.table.spans);
+          blk.table.aligns = std::move(hit.table.aligns);
           blk.table.colPx = std::move(hit.table.colPx);
           blk.table.rowPx = std::move(hit.table.rowPx);
+          const double tblFrac = trc.w() / std::max(1.0, pageW);
+          blk.table.widthRatio = (tblFrac >= 0.72) ? 1.0 : std::clamp(tblFrac / 0.76, 0.65, 1.0);
           pageItems.push_back({trc.y0, trc.x0, trc, std::move(blk)});
         }
-
         // 2) Cluster vector graphic regions outside table areas (kept separate from pure embedded images
         //    so embedded photos/diagrams are NEVER padded into surrounding headings or captions).
         std::vector<RectD> vectorClusters;
@@ -2733,7 +2972,21 @@ DocWriteStats convertDocumentToDocx(const std::string& inputPath, const std::str
           processRasterPage(pageBgr, effOpt, detModel.get(), recModel.get(), docOriModel.get(),
                             layoutModel.get(), tableRec.get(), cancel, pageItems);
           pageW = static_cast<double>(pageBgr.cols);
+          pageH = static_cast<double>(pageBgr.rows);
+          pageWPt = (pageW * 72.0) / static_cast<double>(effRenderDpi);
+          pageHPt = (pageH * 72.0) / static_cast<double>(effRenderDpi);
         }
+      }
+
+      if (pi == 0) {
+        doc.pageWidthPt = pageWPt;
+        doc.pageHeightPt = pageHPt;
+      } else {
+        DocBlock pb;
+        pb.kind = DocBlock::Kind::PageBreak;
+        pb.nextPageWidthPt = pageWPt;
+        pb.nextPageHeightPt = pageHPt;
+        doc.blocks.push_back(std::move(pb));
       }
 
       sortPageItemsReadingOrder(pageItems, pageW);
@@ -2749,6 +3002,10 @@ DocWriteStats convertDocumentToDocx(const std::string& inputPath, const std::str
     }
     if (dirs.cleanup.isActive()) {
       bgr = applyImageCleanup(bgr, dirs.cleanup, /*applyCrop=*/true);
+    }
+    if (bgr.cols > bgr.rows * 1.15) {
+      doc.pageWidthPt = 841.89;
+      doc.pageHeightPt = 595.28;
     }
     report(30, L"正在分析版面（文字、表格与图表）...");
     ensureRasterModels();

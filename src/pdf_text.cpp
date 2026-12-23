@@ -522,15 +522,57 @@ void collectObjectSegments(FPDF_PAGEOBJECT obj, const Affine2D& parentCtm, const
   auto addSegment = [&](double x1, double y1, double x2, double y2) {
     const double dx = std::fabs(x2 - x1);
     const double dy = std::fabs(y2 - y1);
-    if (dy <= 1.5 && dx >= 8.0) {
+    if (dy <= 1.8 && dx >= 8.0) {
       hSegs->push_back({0.5 * (y1 + y2), std::min(x1, x2), std::max(x1, x2)});
-    } else if (dx <= 1.5 && dy >= 8.0) {
+    } else if (dx <= 1.8 && dy >= 8.0) {
       vSegs->push_back({0.5 * (x1 + x2), std::min(y1, y2), std::max(y1, y2)});
     }
   };
 
-  double minX = 1e18, maxX = -1e18, minY = 1e18, maxY = -1e18;
-  bool havePt = false;
+  // Query fill color once so multi-subpath filled-rectangle border paths (commonly emitted by
+  // Microsoft Word, WPS, Chrome, and LibreOffice PDF exporters) can extract every thin border
+  // bar per subpath instead of collapsing the whole path into one page-sized bounding box.
+  bool usableFill = false;
+  bool nonWhiteFill = false;
+  if (fillMode != 0) {
+    unsigned int fr = 255, fg = 255, fb = 255, fa = 0;
+    if (FPDFPageObj_GetFillColor(obj, &fr, &fg, &fb, &fa) && fa > 30) {
+      usableFill = true;
+      nonWhiteFill = !(fr > 246 && fg > 246 && fb > 246);
+    } else {
+      usableFill = true;
+      nonWhiteFill = true;
+    }
+  }
+
+  double subMinX = 1e18, subMaxX = -1e18, subMinY = 1e18, subMaxY = -1e18;
+  int subPts = 0;
+  auto flushFilledSubpath = [&]() {
+    if (!usableFill || !nonWhiteFill || subPts < 2) {
+      subMinX = 1e18;
+      subMaxX = -1e18;
+      subMinY = 1e18;
+      subMaxY = -1e18;
+      subPts = 0;
+      return;
+    }
+    const double bw = subMaxX - subMinX;
+    const double bh = subMaxY - subMinY;
+    if (bh <= 4.0 && bw >= 8.0) {
+      hSegs->push_back({0.5 * (subMinY + subMaxY), subMinX, subMaxX});
+    } else if (bw <= 4.0 && bh >= 8.0) {
+      vSegs->push_back({0.5 * (subMinX + subMaxX), subMinY, subMaxY});
+    } else if (bandHSegs && bw >= 80.0 && bh >= 10.0 && bh <= 48.0) {
+      bandHSegs->push_back({subMinY, subMinX, subMaxX});
+      bandHSegs->push_back({subMaxY, subMinX, subMaxX});
+    }
+    subMinX = 1e18;
+    subMaxX = -1e18;
+    subMinY = 1e18;
+    subMaxY = -1e18;
+    subPts = 0;
+  };
+
   double curX = 0, curY = 0, startX = 0, startY = 0;
   bool haveCur = false;
 
@@ -543,14 +585,10 @@ void collectObjectSegments(FPDF_PAGEOBJECT obj, const Affine2D& parentCtm, const
     ctm.apply(static_cast<double>(fx), static_cast<double>(fy), &tx, &ty);
     double px = 0, py = 0;
     ptd.apply(tx, ty, &px, &py);
-    minX = std::min(minX, px);
-    maxX = std::max(maxX, px);
-    minY = std::min(minY, py);
-    maxY = std::max(maxY, py);
-    havePt = true;
 
     const int segType = FPDFPathSegment_GetType(seg);
     if (segType == FPDF_SEGMENT_MOVETO) {
+      if (subPts > 0) flushFilledSubpath();
       curX = startX = px;
       curY = startY = py;
       haveCur = true;
@@ -564,29 +602,21 @@ void collectObjectSegments(FPDF_PAGEOBJECT obj, const Affine2D& parentCtm, const
       curY = py;
       haveCur = true;
     }
+
+    subMinX = std::min(subMinX, px);
+    subMaxX = std::max(subMaxX, px);
+    subMinY = std::min(subMinY, py);
+    subMaxY = std::max(subMaxY, py);
+    ++subPts;
+
     if (FPDFPathSegment_GetClose(seg) && haveCur) {
       if (stroke) addSegment(curX, curY, startX, startY);
       curX = startX;
       curY = startY;
+      flushFilledSubpath();
     }
   }
-
-  if (fillMode != 0 && havePt) {
-    const double bw = maxX - minX;
-    const double bh = maxY - minY;
-    if (bh <= 3.5 && bw >= 10.0) {
-      hSegs->push_back({0.5 * (minY + maxY), minX, maxX});
-    } else if (bw <= 3.5 && bh >= 10.0) {
-      vSegs->push_back({0.5 * (minX + maxX), minY, maxY});
-    } else if (bandHSegs && bw >= 80.0 && bh >= 10.0 && bh <= 48.0) {
-      unsigned int fr = 255, fg = 255, fb = 255, fa = 0;
-      if (FPDFPageObj_GetFillColor(obj, &fr, &fg, &fb, &fa) && fa > 30 &&
-          !(fr > 246 && fg > 246 && fb > 246)) {
-        bandHSegs->push_back({minY, minX, maxX});
-        bandHSegs->push_back({maxY, minX, maxX});
-      }
-    }
-  }
+  if (subPts > 0) flushFilledSubpath();
 }
 
 std::vector<double> clusterAxisCoords(const std::vector<VecSeg>& segs, double tol,
@@ -729,8 +759,43 @@ bool extractVectorGridComponent(const std::vector<VecSeg>& hSegs, const std::vec
   const double spanH = maxY - minY;
   if (spanW < 60.0 || spanH < 24.0) return false;
 
-  const std::vector<double> xs = clusterAxisCoords(vSegs, 2.5, std::max(16.0, spanH * 0.18));
-  const std::vector<double> ys = clusterAxisCoords(hSegs, 2.5, std::max(24.0, spanW * 0.18));
+  std::vector<double> xs =
+      clusterAxisCoords(vSegs, 2.8, std::max(10.0, std::min(18.0, spanH * 0.03)));
+  std::vector<double> ys =
+      clusterAxisCoords(hSegs, 2.8, std::max(14.0, std::min(24.0, spanW * 0.04)));
+
+  // Collapse double-line borders or sub-6pt ghost bands that contain no glyph centers.
+  auto collapseTinyBands = [&](std::vector<double>& coords, bool isX) {
+    if (coords.size() < 3) return;
+    std::vector<double> merged;
+    merged.reserve(coords.size());
+    merged.push_back(coords[0]);
+    for (size_t i = 1; i < coords.size(); ++i) {
+      const double a = merged.back();
+      const double b = coords[i];
+      if (b - a < 5.5) {
+        bool hasGlyphInside = false;
+        for (const auto& g : glyphs) {
+          const double gx = 0.5 * (g.lx0 + g.lx1);
+          const double gy = g.yc;
+          if (gx < minX - 2.0 || gx > maxX + 2.0 || gy < minY - 2.0 || gy > maxY + 2.0) continue;
+          const double v = isX ? gx : gy;
+          if (v > a && v < b) {
+            hasGlyphInside = true;
+            break;
+          }
+        }
+        if (!hasGlyphInside) {
+          merged.back() = 0.5 * (a + b);
+          continue;
+        }
+      }
+      merged.push_back(b);
+    }
+    coords = std::move(merged);
+  };
+  collapseTinyBands(xs, true);
+  collapseTinyBands(ys, false);
   if (xs.size() < 3 || ys.size() < 3) return false;
 
   const int R = static_cast<int>(ys.size()) - 1;
@@ -757,13 +822,13 @@ bool extractVectorGridComponent(const std::vector<VecSeg>& hSegs, const std::vec
       if (c + 1 < C) {
         const double cov = segmentCoverageAt(vSegs, xs[static_cast<size_t>(c + 1)],
                                              ys[static_cast<size_t>(r)],
-                                             ys[static_cast<size_t>(r + 1)], 2.5);
+                                             ys[static_cast<size_t>(r + 1)], 2.8);
         if (cov < 0.45) unite(r * C + c, r * C + (c + 1));
       }
       if (r + 1 < R) {
         const double cov = segmentCoverageAt(hSegs, ys[static_cast<size_t>(r + 1)],
                                              xs[static_cast<size_t>(c)],
-                                             xs[static_cast<size_t>(c + 1)], 2.5);
+                                             xs[static_cast<size_t>(c + 1)], 2.8);
         if (cov < 0.45) unite(r * C + c, (r + 1) * C + c);
       }
     }
@@ -772,10 +837,10 @@ bool extractVectorGridComponent(const std::vector<VecSeg>& hSegs, const std::vec
   struct Region {
     int r0 = 1000000000, c0 = 1000000000, r1 = -1, c1 = -1, count = 0;
   };
-  std::vector<Region> regs(static_cast<size_t>(R * C));
+  std::vector<Region> rawRegs(static_cast<size_t>(R * C));
   for (int r = 0; r < R; ++r) {
     for (int c = 0; c < C; ++c) {
-      Region& rg = regs[static_cast<size_t>(find(r * C + c))];
+      Region& rg = rawRegs[static_cast<size_t>(find(r * C + c))];
       rg.r0 = std::min(rg.r0, r);
       rg.c0 = std::min(rg.c0, c);
       rg.r1 = std::max(rg.r1, r);
@@ -784,17 +849,48 @@ bool extractVectorGridComponent(const std::vector<VecSeg>& hSegs, const std::vec
     }
   }
 
-  bool rectOk = true;
+  // Validate each merged component independently: valid rectangular merges are preserved
+  // intact, while any rare non-rectangular (L/T-shaped) component is decomposed row-by-row
+  // into valid horizontal spans so one local border imperfection never destroys all merges.
+  struct FinalRect {
+    int r0 = 0, c0 = 0, r1 = 0, c1 = 0;
+  };
+  std::vector<FinalRect> finalRects;
+  std::vector<int> cellToRect(static_cast<size_t>(R * C), -1);
   for (int i = 0; i < R * C; ++i) {
-    const Region& rg = regs[static_cast<size_t>(i)];
+    const Region& rg = rawRegs[static_cast<size_t>(i)];
     if (rg.count == 0) continue;
-    if ((rg.r1 - rg.r0 + 1) * (rg.c1 - rg.c0 + 1) != rg.count) {
-      rectOk = false;
-      break;
+    const bool isRect = ((rg.r1 - rg.r0 + 1) * (rg.c1 - rg.c0 + 1) == rg.count);
+    if (isRect) {
+      const int idx = static_cast<int>(finalRects.size());
+      finalRects.push_back({rg.r0, rg.c0, rg.r1, rg.c1});
+      for (int rr = rg.r0; rr <= rg.r1; ++rr) {
+        for (int cc = rg.c0; cc <= rg.c1; ++cc) {
+          cellToRect[static_cast<size_t>(rr * C + cc)] = idx;
+        }
+      }
+    } else {
+      for (int rr = rg.r0; rr <= rg.r1; ++rr) {
+        int cc = rg.c0;
+        while (cc <= rg.c1) {
+          if (find(rr * C + cc) != i) {
+            ++cc;
+            continue;
+          }
+          int cEnd = cc;
+          while (cEnd + 1 <= rg.c1 && find(rr * C + (cEnd + 1)) == i) ++cEnd;
+          const int idx = static_cast<int>(finalRects.size());
+          finalRects.push_back({rr, cc, rr, cEnd});
+          for (int k = cc; k <= cEnd; ++k) {
+            cellToRect[static_cast<size_t>(rr * C + k)] = idx;
+          }
+          cc = cEnd + 1;
+        }
+      }
     }
   }
 
-  std::vector<std::vector<const Glyph*>> buckets(static_cast<size_t>(R * C));
+  std::vector<std::vector<const Glyph*>> buckets(finalRects.size());
   int assignedGlyphs = 0;
   for (const auto& g : glyphs) {
     const double cx = 0.5 * (g.lx0 + g.lx1);
@@ -807,51 +903,68 @@ bool extractVectorGridComponent(const std::vector<VecSeg>& hSegs, const std::vec
     int r = static_cast<int>(std::upper_bound(ys.begin(), ys.end(), cy) - ys.begin()) - 1;
     c = std::clamp(c, 0, C - 1);
     r = std::clamp(r, 0, R - 1);
-    const int owner = rectOk ? find(r * C + c) : (r * C + c);
-    buckets[static_cast<size_t>(owner)].push_back(&g);
-    ++assignedGlyphs;
+    const int owner = cellToRect[static_cast<size_t>(r * C + c)];
+    if (owner >= 0 && static_cast<size_t>(owner) < buckets.size()) {
+      buckets[static_cast<size_t>(owner)].push_back(&g);
+      ++assignedGlyphs;
+    }
   }
   if (assignedGlyphs < 4) return false;
 
   PdfTextTable tbl;
   tbl.grid.assign(static_cast<size_t>(R), std::vector<std::string>(static_cast<size_t>(C)));
   tbl.spans.assign(static_cast<size_t>(R), std::vector<CellSpan>(static_cast<size_t>(C)));
+  tbl.aligns.assign(static_cast<size_t>(R),
+                    std::vector<CellAlign>(static_cast<size_t>(C), CellAlign::Default));
   bool hasAnyMerge = false;
   int nonEmptyCells = 0;
   int nonEmptyRows = 0;
   std::vector<char> rowHas(static_cast<size_t>(R), 0);
 
-  if (rectOk) {
-    for (int i = 0; i < R * C; ++i) {
-      const Region& rg = regs[static_cast<size_t>(i)];
-      if (rg.count == 0) continue;
-      const std::string txt = assembleCellGlyphs(buckets[static_cast<size_t>(i)]);
-      tbl.grid[static_cast<size_t>(rg.r0)][static_cast<size_t>(rg.c0)] = txt;
-      if (!txt.empty()) {
-        ++nonEmptyCells;
-        rowHas[static_cast<size_t>(rg.r0)] = 1;
+  for (size_t fi = 0; fi < finalRects.size(); ++fi) {
+    const FinalRect& fr = finalRects[fi];
+    const auto& cellGlyphs = buckets[fi];
+    const std::string txt = assembleCellGlyphs(cellGlyphs);
+    tbl.grid[static_cast<size_t>(fr.r0)][static_cast<size_t>(fr.c0)] = txt;
+    if (!txt.empty()) {
+      ++nonEmptyCells;
+      rowHas[static_cast<size_t>(fr.r0)] = 1;
+
+      // Infer per-cell horizontal alignment from glyph ink bounds relative to cell borders.
+      const double cellX0 = xs[static_cast<size_t>(fr.c0)];
+      const double cellX1 = xs[static_cast<size_t>(fr.c1 + 1)];
+      const double cellW = std::max(1.0, cellX1 - cellX0);
+      double minGx = 1e18, maxGx = -1e18;
+      for (const Glyph* g : cellGlyphs) {
+        if (g->s == " " || g->s == "\t") continue;
+        minGx = std::min(minGx, g->x0);
+        maxGx = std::max(maxGx, g->x1);
       }
-      CellSpan& anchor = tbl.spans[static_cast<size_t>(rg.r0)][static_cast<size_t>(rg.c0)];
-      anchor.rowspan = rg.r1 - rg.r0 + 1;
-      anchor.colspan = rg.c1 - rg.c0 + 1;
-      if (anchor.rowspan > 1 || anchor.colspan > 1) hasAnyMerge = true;
-      for (int rr = rg.r0; rr <= rg.r1; ++rr) {
-        for (int cc = rg.c0; cc <= rg.c1; ++cc) {
-          if (rr == rg.r0 && cc == rg.c0) continue;
-          tbl.spans[static_cast<size_t>(rr)][static_cast<size_t>(cc)].anchorRow = rg.r0;
-          tbl.spans[static_cast<size_t>(rr)][static_cast<size_t>(cc)].anchorCol = rg.c0;
+      if (maxGx > minGx) {
+        const double textW = maxGx - minGx;
+        const double padL = std::max(0.0, minGx - cellX0);
+        const double padR = std::max(0.0, cellX1 - maxGx);
+        CellAlign inferred = CellAlign::Left;
+        if (textW < cellW * 0.78) {
+          if (std::fabs(padL - padR) <= std::max(4.5, cellW * 0.14) && padL >= 2.5) {
+            inferred = CellAlign::Center;
+          } else if (padR <= std::max(7.0, cellW * 0.16) &&
+                     padL > padR + std::max(6.0, cellW * 0.14)) {
+            inferred = CellAlign::Right;
+          }
         }
+        tbl.aligns[static_cast<size_t>(fr.r0)][static_cast<size_t>(fr.c0)] = inferred;
       }
     }
-  } else {
-    for (int r = 0; r < R; ++r) {
-      for (int c = 0; c < C; ++c) {
-        const std::string txt = assembleCellGlyphs(buckets[static_cast<size_t>(r * C + c)]);
-        tbl.grid[static_cast<size_t>(r)][static_cast<size_t>(c)] = txt;
-        if (!txt.empty()) {
-          ++nonEmptyCells;
-          rowHas[static_cast<size_t>(r)] = 1;
-        }
+    CellSpan& anchor = tbl.spans[static_cast<size_t>(fr.r0)][static_cast<size_t>(fr.c0)];
+    anchor.rowspan = fr.r1 - fr.r0 + 1;
+    anchor.colspan = fr.c1 - fr.c0 + 1;
+    if (anchor.rowspan > 1 || anchor.colspan > 1) hasAnyMerge = true;
+    for (int rr = fr.r0; rr <= fr.r1; ++rr) {
+      for (int cc = fr.c0; cc <= fr.c1; ++cc) {
+        if (rr == fr.r0 && cc == fr.c0) continue;
+        tbl.spans[static_cast<size_t>(rr)][static_cast<size_t>(cc)].anchorRow = fr.r0;
+        tbl.spans[static_cast<size_t>(rr)][static_cast<size_t>(cc)].anchorCol = fr.c0;
       }
     }
   }

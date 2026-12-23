@@ -40,7 +40,79 @@ std::string sanitizeHexColor(const std::string& hex, size_t fallbackIdx) {
   return (out.size() == 6) ? out : defaultSeriesHex(fallbackIdx);
 }
 
-std::string buildDocxTableXml(const DocTable& tbl) {
+size_t countUtf8CharsDoc(const std::string& s) {
+  size_t n = 0;
+  for (unsigned char c : s) {
+    if ((c & 0xC0) != 0x80 && c > ' ') ++n;
+  }
+  return n;
+}
+
+bool looksLikeDataValueCell(const std::string& s) {
+  int digits = 0;
+  int nonNum = 0;
+  for (unsigned char c : s) {
+    if (c <= ' ') continue;
+    if (c >= '0' && c <= '9') {
+      ++digits;
+    } else if (c == '.' || c == '-' || c == '/' || c == ':' || c == '%' || c == ',' || c == '+') {
+      // numeric/date punctuation
+    } else {
+      ++nonNum;
+    }
+  }
+  return digits >= 2 && nonNum == 0;
+}
+
+bool looksLikeStructuredHeaderRow(const DocTable& tbl, size_t maxCols) {
+  if (tbl.grid.size() < 3 || maxCols < 2) return false;
+  const auto& r0 = tbl.grid[0];
+  size_t nonEmpty = 0;
+  size_t shortCells = 0;
+  size_t colonEnding = 0;
+  size_t dataValCells = 0;
+  for (size_t c = 0; c < r0.size(); ++c) {
+    const std::string& s = r0[c];
+    if (s.empty()) continue;
+    ++nonEmpty;
+    const size_t cp = countUtf8CharsDoc(s);
+    if (cp <= 14) ++shortCells;
+    if (s.back() == ':' || (s.size() >= 3 && s.compare(s.size() - 3, 3, "\xEF\xBC\x9A") == 0)) {
+      ++colonEnding;
+    }
+    if (looksLikeDataValueCell(s)) ++dataValCells;
+  }
+  if (nonEmpty < 2) return false;
+  // Key-value forms (e.g. "姓名 | 张三 | 性别 | 男 | 出生年月 | 1990.05") often have
+  // colon-ending labels, empty value cells, or filled numeric/date values on row 0.
+  if (colonEnding >= 1 || dataValCells >= 1) return false;
+  // If row 0 is a single full-width merged title banner, it's a banner, not a repeating column header.
+  if (!tbl.spans.empty() && !tbl.spans[0].empty() &&
+      tbl.spans[0][0].colspan >= static_cast<int>(maxCols)) {
+    return false;
+  }
+  // If row 0 has alternating empty cells typical of blank fill-in forms (Label | [blank] | Label | [blank])
+  if (maxCols >= 4 && nonEmpty * 2 <= maxCols) return false;
+  // If most body rows below row 0 have wide horizontal merges (>= maxCols - 1) while row 0
+  // is unmerged across 4+ columns, this is an asymmetric fill-in form rather than a columnar table.
+  if (maxCols >= 4 && tbl.spans.size() == tbl.grid.size()) {
+    int r0MaxSpan = 1;
+    for (const auto& sp : tbl.spans[0]) r0MaxSpan = std::max(r0MaxSpan, sp.colspan);
+    if (r0MaxSpan == 1) {
+      size_t wideMergedBodyRows = 0;
+      const size_t bodyRows = tbl.spans.size() - 1;
+      for (size_t r = 1; r < tbl.spans.size(); ++r) {
+        int rMax = 1;
+        for (const auto& sp : tbl.spans[r]) rMax = std::max(rMax, sp.colspan);
+        if (rMax >= static_cast<int>(maxCols) - 1) ++wideMergedBodyRows;
+      }
+      if (wideMergedBodyRows * 2 >= bodyRows) return false;
+    }
+  }
+  return (shortCells * 4 >= nonEmpty * 3);
+}
+
+std::string buildDocxTableXml(const DocTable& tbl, int printableTwips) {
   if (tbl.grid.empty()) return "";
   size_t maxCols = 0;
   for (const auto& r : tbl.grid) maxCols = std::max(maxCols, r.size());
@@ -55,26 +127,30 @@ std::string buildDocxTableXml(const DocTable& tbl) {
     return tbl.aligns[r][c];
   };
 
-  // Compute proportional column widths in twips (total printable width = 9000 twips ~ 6.25 in)
-  const int totalTwips = 9000;
-  const int minColTwips = std::min(360, std::max(120, totalTwips / std::max<int>(1, (int)maxCols)));
-  std::vector<int> colTwips(maxCols, std::max(minColTwips, totalTwips / (int)maxCols));
+  // Compute proportional column widths in twips against the active section's printable width
+  const double widthScale = std::clamp(tbl.widthRatio, 0.55, 1.0);
+  const int totalTwips = std::max(4320, static_cast<int>(std::llround(printableTwips * widthScale)));
+  const int minColTwips =
+      std::min(360, std::max(140, totalTwips / std::max<int>(1, static_cast<int>(maxCols))));
+  std::vector<int> colTwips(maxCols, std::max(minColTwips, totalTwips / static_cast<int>(maxCols)));
   if (tbl.colPx.size() == maxCols) {
     double sumPx = 0.0;
     for (double v : tbl.colPx) sumPx += std::max(1.0, v);
     if (sumPx > 1.0) {
       int assigned = 0;
-      const int minPropTwips = std::min(420, std::max(140, totalTwips / std::max<int>(1, (int)maxCols)));
+      const int minPropTwips =
+          std::min(420, std::max(160, totalTwips / std::max<int>(1, static_cast<int>(maxCols))));
       for (size_t c = 0; c < maxCols; ++c) {
-        int w = std::max(minPropTwips,
-                         (int)std::round((std::max(1.0, tbl.colPx[c]) / sumPx) * totalTwips));
+        int w = std::max(
+            minPropTwips,
+            static_cast<int>(std::round((std::max(1.0, tbl.colPx[c]) / sumPx) * totalTwips)));
         colTwips[c] = w;
         assigned += w;
       }
       if (assigned > 0 && assigned != totalTwips) {
-        double scale = (double)totalTwips / (double)assigned;
+        const double scale = static_cast<double>(totalTwips) / static_cast<double>(assigned);
         for (size_t c = 0; c < maxCols; ++c) {
-          colTwips[c] = std::max(minColTwips, (int)std::round(colTwips[c] * scale));
+          colTwips[c] = std::max(minColTwips, static_cast<int>(std::round(colTwips[c] * scale)));
         }
       }
     }
@@ -83,21 +159,27 @@ std::string buildDocxTableXml(const DocTable& tbl) {
   for (int w : colTwips) sumColTwips += w;
   if (sumColTwips <= 0) sumColTwips = totalTwips;
 
+  const bool styleHeaderRow = looksLikeStructuredHeaderRow(tbl, maxCols);
+  // Adapt cell font size to column density so wide attachment tables avoid excessive vertical wrapping.
+  const int cellFontHalfPt = (maxCols >= 11) ? 16 : ((maxCols >= 8) ? 18 : 19);
+  const std::string cellSzStr = std::to_string(cellFontHalfPt);
+
   std::string xml;
   xml += "<w:tbl><w:tblPr>"
          "<w:tblW w:w=\"" + std::to_string(sumColTwips) + "\" w:type=\"dxa\"/>"
          "<w:jc w:val=\"center\"/>"
+         "<w:tblLayout w:type=\"fixed\"/>"
          "<w:tblBorders>"
-         "<w:top w:val=\"single\" w:sz=\"4\" w:space=\"0\" w:color=\"BFBFBF\"/>"
-         "<w:left w:val=\"single\" w:sz=\"4\" w:space=\"0\" w:color=\"BFBFBF\"/>"
-         "<w:bottom w:val=\"single\" w:sz=\"4\" w:space=\"0\" w:color=\"BFBFBF\"/>"
-         "<w:right w:val=\"single\" w:sz=\"4\" w:space=\"0\" w:color=\"BFBFBF\"/>"
-         "<w:insideH w:val=\"single\" w:sz=\"4\" w:space=\"0\" w:color=\"BFBFBF\"/>"
-         "<w:insideV w:val=\"single\" w:sz=\"4\" w:space=\"0\" w:color=\"BFBFBF\"/>"
+         "<w:top w:val=\"single\" w:sz=\"4\" w:space=\"0\" w:color=\"8C8C8C\"/>"
+         "<w:left w:val=\"single\" w:sz=\"4\" w:space=\"0\" w:color=\"8C8C8C\"/>"
+         "<w:bottom w:val=\"single\" w:sz=\"4\" w:space=\"0\" w:color=\"8C8C8C\"/>"
+         "<w:right w:val=\"single\" w:sz=\"4\" w:space=\"0\" w:color=\"8C8C8C\"/>"
+         "<w:insideH w:val=\"single\" w:sz=\"4\" w:space=\"0\" w:color=\"8C8C8C\"/>"
+         "<w:insideV w:val=\"single\" w:sz=\"4\" w:space=\"0\" w:color=\"8C8C8C\"/>"
          "</w:tblBorders>"
          "<w:tblCellMar>"
-         "<w:top w:w=\"60\" w:type=\"dxa\"/><w:bottom w:w=\"60\" w:type=\"dxa\"/>"
-         "<w:left w:w=\"100\" w:type=\"dxa\"/><w:right w:w=\"100\" w:type=\"dxa\"/>"
+         "<w:top w:w=\"55\" w:type=\"dxa\"/><w:bottom w:w=\"55\" w:type=\"dxa\"/>"
+         "<w:left w:w=\"85\" w:type=\"dxa\"/><w:right w:w=\"85\" w:type=\"dxa\"/>"
          "</w:tblCellMar>"
          "</w:tblPr><w:tblGrid>";
   for (size_t c = 0; c < maxCols; ++c) {
@@ -106,8 +188,18 @@ std::string buildDocxTableXml(const DocTable& tbl) {
   xml += "</w:tblGrid>";
 
   for (size_t r = 0; r < tbl.grid.size(); ++r) {
+    size_t rowBytes = 0;
+    for (const auto& cellText : tbl.grid[r]) rowBytes += cellText.size();
+    const bool isHeader = (r == 0 && styleHeaderRow);
+    const bool cantSplit = (rowBytes <= 600);
+
     xml += "<w:tr>";
-    if (r == 0) xml += "<w:trPr><w:tblHeader/></w:trPr>";
+    if (isHeader || cantSplit) {
+      xml += "<w:trPr>";
+      if (isHeader) xml += "<w:tblHeader/>";
+      if (cantSplit) xml += "<w:cantSplit/>";
+      xml += "</w:trPr>";
+    }
     size_t c = 0;
     while (c < maxCols) {
       const CellSpan sp = spanAt(r, c);
@@ -143,21 +235,22 @@ std::string buildDocxTableXml(const DocTable& tbl) {
       xml += "<w:tc><w:tcPr><w:tcW w:w=\"" + std::to_string(wSum) + "\" w:type=\"dxa\"/>";
       if (cs > 1) xml += "<w:gridSpan w:val=\"" + std::to_string(cs) + "\"/>";
       if (rs > 1) xml += "<w:vMerge w:val=\"restart\"/>";
-      if (r == 0) xml += "<w:shd w:val=\"clear\" w:color=\"auto\" w:fill=\"EDF2F7\"/>";
-      xml += "<w:vAlign w:val=\"center\"/></w:tcPr><w:p><w:pPr><w:spacing w:before=\"0\" w:after=\"0\"/>";
-      if (align == CellAlign::Center || (align == CellAlign::Default && (cs > 1 || rs > 1 || r == 0))) {
+      if (isHeader) xml += "<w:shd w:val=\"clear\" w:color=\"auto\" w:fill=\"F2F4F8\"/>";
+      xml += "<w:vAlign w:val=\"center\"/></w:tcPr><w:p><w:pPr><w:spacing w:before=\"0\" w:after=\"0\" w:line=\"260\" w:lineRule=\"auto\"/>";
+      if (align == CellAlign::Center ||
+          (align == CellAlign::Default && (isHeader || cs > 1 || rs > 1))) {
         xml += "<w:jc w:val=\"center\"/>";
       } else if (align == CellAlign::Right) {
         xml += "<w:jc w:val=\"right\"/>";
-      } else if (align == CellAlign::Left) {
+      } else {
         xml += "<w:jc w:val=\"left\"/>";
       }
       xml += "</w:pPr>";
       if (!val.empty()) {
         xml += "<w:r><w:rPr>";
-        if (r == 0) xml += "<w:b/>";
+        if (isHeader) xml += "<w:b/>";
         xml += "<w:rFonts w:ascii=\"Calibri\" w:hAnsi=\"Calibri\" w:eastAsia=\"Microsoft YaHei\"/>"
-               "<w:sz w:val=\"19\"/><w:szCs w:val=\"19\"/></w:rPr>";
+               "<w:sz w:val=\"" + cellSzStr + "\"/><w:szCs w:val=\"" + cellSzStr + "\"/></w:rPr>";
         size_t pos = 0;
         while (pos <= val.size()) {
           size_t nl = val.find('\n', pos);
@@ -175,7 +268,7 @@ std::string buildDocxTableXml(const DocTable& tbl) {
     }
     xml += "</w:tr>";
   }
-  xml += "</w:tbl><w:p><w:pPr><w:spacing w:before=\"0\" w:after=\"120\"/></w:pPr></w:p>";
+  xml += "</w:tbl><w:p><w:pPr><w:spacing w:before=\"0\" w:after=\"100\"/></w:pPr></w:p>";
   return xml;
 }
 
@@ -395,13 +488,42 @@ DocWriteStats writeRichDocx(const std::string& outPath, const RichDocument& doc)
   DocWriteStats stats;
   docx::Document md;
 
-  // Configure A4 page with clean 1-inch margins
-  docx::Section sec = md.FirstSection();
-  if (sec) {
-    sec.SetPageSize(docx::Inch2Twip(8.27), docx::Inch2Twip(11.69));
-    sec.SetPageMargin(docx::Inch2Twip(0.9), docx::Inch2Twip(0.9),
-                      docx::Inch2Twip(0.95), docx::Inch2Twip(0.95));
-  }
+  const double mTopIn = std::clamp(doc.marginTopIn, 0.45, 1.35);
+  const double mBotIn = std::clamp(doc.marginBottomIn, 0.45, 1.35);
+  const double mLeftIn = std::clamp(doc.marginLeftIn, 0.45, 1.35);
+  const double mRightIn = std::clamp(doc.marginRightIn, 0.45, 1.35);
+  const int marTopTwip = docx::Inch2Twip(mTopIn);
+  const int marBotTwip = docx::Inch2Twip(mBotIn);
+  const int marLeftTwip = docx::Inch2Twip(mLeftIn);
+  const int marRightTwip = docx::Inch2Twip(mRightIn);
+
+  auto clampPagePt = [](double pt, double fallback) {
+    return (pt >= 200.0 && pt <= 2400.0) ? pt : fallback;
+  };
+  double curPageWPt = clampPagePt(doc.pageWidthPt, 595.28);
+  double curPageHPt = clampPagePt(doc.pageHeightPt, 841.89);
+
+  auto calcPrintableTwips = [&](double pwPt) -> int {
+    const int pwTwips = static_cast<int>(std::llround(pwPt * 20.0));
+    return std::max(4320, pwTwips - marLeftTwip - marRightTwip);
+  };
+  auto buildSectPrXml = [&](double pwPt, double phPt) -> std::string {
+    const int pwTwips = static_cast<int>(std::llround(pwPt * 20.0));
+    const int phTwips = static_cast<int>(std::llround(phPt * 20.0));
+    const bool landscape = (pwTwips > phTwips);
+    std::string s = "<w:p><w:pPr><w:sectPr><w:pgSz w:w=\"" + std::to_string(pwTwips) +
+                    "\" w:h=\"" + std::to_string(phTwips) + "\"";
+    if (landscape) s += " w:orient=\"landscape\"";
+    s += "/><w:pgMar w:top=\"" + std::to_string(marTopTwip) +
+         "\" w:right=\"" + std::to_string(marRightTwip) +
+         "\" w:bottom=\"" + std::to_string(marBotTwip) +
+         "\" w:left=\"" + std::to_string(marLeftTwip) +
+         "\" w:header=\"720\" w:footer=\"720\" w:gutter=\"0\"/>"
+         "</w:sectPr></w:pPr></w:p>";
+    return s;
+  };
+
+  int curPrintableTwips = calcPrintableTwips(curPageWPt);
 
   std::vector<ooxml::ZipEntry> extraEntries;
   std::string extraDocRels;
@@ -426,8 +548,9 @@ DocWriteStats writeRichDocx(const std::string& outPath, const RichDocument& doc)
                     "Target=\"" + target + "\"/>";
     hasPng = true;
 
-    const double clampedW = std::clamp(widthIn, 1.0, 6.3);
-    const double clampedH = std::clamp(heightIn, 0.6, 8.5);
+    const double maxImgW = std::max(3.5, static_cast<double>(curPrintableTwips) / 1440.0);
+    const double clampedW = std::clamp(widthIn, 1.0, maxImgW);
+    const double clampedH = std::clamp(heightIn, 0.6, 8.8);
     const int64_t cx = (int64_t)std::llround(clampedW * kEmuPerInch);
     const int64_t cy = (int64_t)std::llround(clampedH * kEmuPerInch);
     if (!md.AppendRawBodyXml(buildInlineImageParagraphXml(
@@ -462,25 +585,43 @@ DocWriteStats writeRichDocx(const std::string& outPath, const RichDocument& doc)
         if (blk.para.headingLevel == 1) {
           sz = std::max(sz, 16.0);
           bold = true;
-          p.SetBeforeSpacing(200);
-          p.SetAfterSpacing(100);
+          p.SetBeforeSpacing(blk.para.spaceBeforePt >= 0.0
+                                 ? static_cast<int>(std::llround(blk.para.spaceBeforePt * 20.0))
+                                 : 200);
+          p.SetAfterSpacing(blk.para.spaceAfterPt >= 0.0
+                                ? static_cast<int>(std::llround(blk.para.spaceAfterPt * 20.0))
+                                : 120);
           ++stats.headings;
         } else if (blk.para.headingLevel == 2) {
           sz = std::max(sz, 13.5);
           bold = true;
-          p.SetBeforeSpacing(160);
-          p.SetAfterSpacing(80);
+          p.SetBeforeSpacing(blk.para.spaceBeforePt >= 0.0
+                                 ? static_cast<int>(std::llround(blk.para.spaceBeforePt * 20.0))
+                                 : 160);
+          p.SetAfterSpacing(blk.para.spaceAfterPt >= 0.0
+                                ? static_cast<int>(std::llround(blk.para.spaceAfterPt * 20.0))
+                                : 80);
           ++stats.headings;
         } else if (blk.para.headingLevel == 3) {
           sz = std::max(sz, 11.5);
           bold = true;
-          p.SetBeforeSpacing(120);
-          p.SetAfterSpacing(60);
+          p.SetBeforeSpacing(blk.para.spaceBeforePt >= 0.0
+                                 ? static_cast<int>(std::llround(blk.para.spaceBeforePt * 20.0))
+                                 : 120);
+          p.SetAfterSpacing(blk.para.spaceAfterPt >= 0.0
+                                ? static_cast<int>(std::llround(blk.para.spaceAfterPt * 20.0))
+                                : 60);
           ++stats.headings;
         } else {
           if (sz <= 0.0) sz = 10.5;
-          p.SetAfterSpacing(80);
-          p.SetLineSpacingLines(1.15);
+          if (blk.para.spaceBeforePt >= 0.0) {
+            p.SetBeforeSpacing(static_cast<int>(std::llround(blk.para.spaceBeforePt * 20.0)));
+          }
+          p.SetAfterSpacing(blk.para.spaceAfterPt >= 0.0
+                                ? static_cast<int>(std::llround(blk.para.spaceAfterPt * 20.0))
+                                : 70);
+          const double mult = (blk.para.lineSpacingMult > 0.5) ? blk.para.lineSpacingMult : 1.25;
+          p.SetLineSpacingLines(mult);
           ++stats.paragraphs;
         }
 
@@ -488,17 +629,24 @@ DocWriteStats writeRichDocx(const std::string& outPath, const RichDocument& doc)
           p.SetAlignment(docx::Paragraph::Alignment::Centered);
         } else if (blk.para.align == CellAlign::Right) {
           p.SetAlignment(docx::Paragraph::Alignment::Right);
+        } else if (blk.para.justify && blk.para.headingLevel == 0) {
+          p.SetAlignment(docx::Paragraph::Alignment::Justified);
         } else {
           p.SetAlignment(docx::Paragraph::Alignment::Left);
         }
 
+        const double charTwips = std::clamp(sz, 8.0, 22.0) * 20.0;
         if (blk.para.leftIndentChars > 0.05) {
+          p.SetLeftIndent(static_cast<int>(std::llround(blk.para.leftIndentChars * charTwips)));
           p.SetLeftIndentChars(blk.para.leftIndentChars);
         }
         if (blk.para.firstLineChars > 0.05) {
+          p.SetFirstLine(static_cast<int>(std::llround(blk.para.firstLineChars * charTwips)));
           p.SetFirstLineChars(blk.para.firstLineChars);
         } else if (blk.para.firstLineChars < -0.05) {
-          p.SetHangingChars(-blk.para.firstLineChars);
+          const double hangChars = -blk.para.firstLineChars;
+          p.SetHanging(static_cast<int>(std::llround(hangChars * charTwips)));
+          p.SetHangingChars(hangChars);
         }
 
         auto emitStyledText = [&](const std::string& rawText, double runSz, bool runBold,
@@ -544,7 +692,7 @@ DocWriteStats writeRichDocx(const std::string& outPath, const RichDocument& doc)
       }
 
       case DocBlock::Kind::Table: {
-        std::string tblXml = buildDocxTableXml(blk.table);
+        std::string tblXml = buildDocxTableXml(blk.table, curPrintableTwips);
         if (!tblXml.empty()) {
           if (!md.AppendRawBodyXml(tblXml)) {
             throw std::runtime_error("写入 Word 表格 XML 节点失败");
@@ -592,8 +740,9 @@ DocWriteStats writeRichDocx(const std::string& outPath, const RichDocument& doc)
                                "\" ContentType=\"application/vnd.openxmlformats-officedocument.drawingml.chart+xml\"/>";
           hasXlsx = true;
 
-          const double clampedW = std::clamp(ch.widthIn, 2.5, 6.2);
-          const double clampedH = std::clamp(ch.heightIn, 2.0, 5.0);
+          const double maxChartW = std::max(3.5, static_cast<double>(curPrintableTwips) / 1440.0);
+          const double clampedW = std::clamp(ch.widthIn, 2.5, maxChartW);
+          const double clampedH = std::clamp(ch.heightIn, 2.0, 5.2);
           const int64_t cx = (int64_t)std::llround(clampedW * kEmuPerInch);
           const int64_t cy = (int64_t)std::llround(clampedH * kEmuPerInch);
           if (!md.AppendRawBodyXml(buildInlineChartParagraphXml(
@@ -608,14 +757,44 @@ DocWriteStats writeRichDocx(const std::string& outPath, const RichDocument& doc)
       }
 
       case DocBlock::Kind::PageBreak: {
-        docx::Paragraph bp = md.AppendParagraph();
-        bp.AppendPageBreak();
+        const double nextW = (blk.nextPageWidthPt >= 200.0 && blk.nextPageWidthPt <= 2400.0)
+                                 ? blk.nextPageWidthPt
+                                 : curPageWPt;
+        const double nextH = (blk.nextPageHeightPt >= 200.0 && blk.nextPageHeightPt <= 2400.0)
+                                 ? blk.nextPageHeightPt
+                                 : curPageHPt;
+        const bool sizeChanged =
+            (std::fabs(nextW - curPageWPt) > 36.0 || std::fabs(nextH - curPageHPt) > 36.0);
+        if (sizeChanged) {
+          if (!md.AppendRawBodyXml(buildSectPrXml(curPageWPt, curPageHPt))) {
+            throw std::runtime_error("写入 Word 分节符 XML 节点失败");
+          }
+          curPageWPt = nextW;
+          curPageHPt = nextH;
+          curPrintableTwips = calcPrintableTwips(curPageWPt);
+        } else {
+          docx::Paragraph bp = md.AppendParagraph();
+          bp.AppendPageBreak();
+        }
         ++stats.pages;
         break;
       }
     }
   }
 
+  // Finalize the trailing document section with the active page size, orientation, and margins.
+  docx::Section sec = md.LastSection();
+  if (sec) {
+    const int pwTwips = static_cast<int>(std::llround(curPageWPt * 20.0));
+    const int phTwips = static_cast<int>(std::llround(curPageHPt * 20.0));
+    if (pwTwips > phTwips) {
+      sec.SetPageSize(phTwips, pwTwips);
+      sec.SetPageOrient(docx::Section::Orientation::Landscape);
+    } else {
+      sec.SetPageSize(pwTwips, phTwips);
+    }
+    sec.SetPageMargin(marTopTwip, marBotTwip, marLeftTwip, marRightTwip);
+  }
   // Assemble the complete OOXML .docx package from minidocx's serialized DOM + media/chart parts
   const std::string rootRels =
       "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n"
