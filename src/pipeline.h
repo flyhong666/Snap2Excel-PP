@@ -14,6 +14,7 @@
 #include <string>
 #include <vector>
 
+#include "dl_models.h"
 #include "models.h"
 #include "profile.h"
 
@@ -176,12 +177,17 @@ class CellDetModel {
 };
 
 // ---------------------------------------------------------------------------
-// Document layout detection (PP-DocLayout_plus-L, RT-DETR-L 800x800)
+// Document layout detection (PP-DocLayoutV4 / V2 / PP-DocLayout_plus-L)
+// Supports both 6-col axis-aligned DETR outputs and 10-col rotated-quad +
+// pointer-network reading-order outputs (PP-DocLayoutV4).
 // ---------------------------------------------------------------------------
 struct LayoutRegion {
   std::string label;
   double score = 0.0;
   Box box;
+  std::array<cv::Point2f, 4> quad{};
+  bool hasQuad = false;
+  int readingOrder = -1;  // >= 0 when predicted by neural pointer-network reading order
 };
 
 class LayoutDetModel {
@@ -214,16 +220,26 @@ class LayoutDetModel {
         labels_.push_back(item.substr(s, e - s + 1));
       }
     }
-    if (y->has("PreProcess") && y->at("PreProcess").has("transform_ops")) {
-      for (const auto& op : y->at("PreProcess").at("transform_ops").seq) {
-        if (op->has("Resize") && op->at("Resize").has("target_size")) {
-          const auto& ts = op->at("Resize").at("target_size").seq;
-          if (!ts.empty()) {
-            const int sz = (int)ts[0]->num();
-            if (sz >= 320 && sz <= 1600) targetSize_ = sz;
-          }
+    // PaddleX DETR inference.yml uses either `PreProcess.transform_ops` or `Preprocess` list.
+    auto checkResizeOp = [&](const YamlNode& op) {
+      if (op.has("Resize") && op.at("Resize").has("target_size")) {
+        const auto& ts = op.at("Resize").at("target_size").seq;
+        if (!ts.empty()) {
+          const int sz = (int)ts[0]->num();
+          if (sz >= 320 && sz <= 1600) targetSize_ = sz;
+        }
+      } else if (op.has("type") && op.at("type").str() == "Resize" && op.has("target_size")) {
+        const auto& ts = op.at("target_size").seq;
+        if (!ts.empty()) {
+          const int sz = (int)ts[0]->num();
+          if (sz >= 320 && sz <= 1600) targetSize_ = sz;
         }
       }
+    };
+    if (y->has("PreProcess") && y->at("PreProcess").has("transform_ops")) {
+      for (const auto& op : y->at("PreProcess").at("transform_ops").seq) checkResizeOp(*op);
+    } else if (y->has("Preprocess")) {
+      for (const auto& op : y->at("Preprocess").seq) checkResizeOp(*op);
     }
   }
 
@@ -262,21 +278,113 @@ class LayoutDetModel {
     scaleFactor.shape = {1, 2};
     scaleFactor.data = {(float)target / (float)h, (float)target / (float)w};
 
-    auto outs = eng_.run({{"im_shape", imShape}, {"image", img}, {"scale_factor", scaleFactor}});
+    std::map<std::string, Tensor> feed;
+    for (const auto& inName : eng_.inputNames()) {
+      if (inName == "im_shape") feed[inName] = imShape;
+      else if (inName == "image") feed[inName] = img;
+      else if (inName == "scale_factor") feed[inName] = scaleFactor;
+    }
+    if (feed.empty()) {
+      feed = {{"im_shape", imShape}, {"image", img}, {"scale_factor", scaleFactor}};
+    }
+
+    auto outs = eng_.run(feed);
+    if (outs.empty()) return {};
     const Tensor& boxes = outs[0];
-    std::vector<LayoutRegion> result;
     const int n = boxes.shape.empty() ? 0 : (int)boxes.shape[0];
+    const int stride = (boxes.shape.size() >= 2 && boxes.shape[1] >= 6) ? (int)boxes.shape[1] : 6;
+    if (n <= 0 || (int)boxes.data.size() < n * stride) return {};
+
+    // PP-DocLayoutV4 D^2RO (Dual-Relation Reading Order):
+    //   OUT[2]: (1, Q) int64 query-slot mapping q_i = OUT[2][i]
+    //   OUT[3]: (1, Q, Q) float32 antisymmetric global precedence logits relative_order_logits[q_i, q_j]
+    //           where > 0 means detection i is globally read BEFORE detection j.
+    const bool hasD2ro =
+        outs.size() >= 4 && outs[2].dtype == 1 && !outs[2].raw.empty() &&
+        outs[3].dtype == 0 && outs[3].shape.size() == 3 &&
+        outs[3].shape[1] > 0 && outs[3].shape[1] == outs[3].shape[2] &&
+        outs[3].data.size() >= static_cast<size_t>(outs[3].shape[1]) * static_cast<size_t>(outs[3].shape[2]);
+    const int64_t* queryMap = hasD2ro ? reinterpret_cast<const int64_t*>(outs[2].raw.data()) : nullptr;
+    const size_t queryMapLen = hasD2ro ? (outs[2].raw.size() / sizeof(int64_t)) : 0;
+    const int d2roQ = hasD2ro ? outs[3].shape[1] : 0;
+    const float* relLogits = hasD2ro ? outs[3].data.data() : nullptr;
+
+    std::vector<LayoutRegion> result;
+    std::vector<int> keptQueryIdx;
     for (int i = 0; i < n; ++i) {
-      const int cls = (int)std::lround(boxes.data[(size_t)i * 6 + 0]);
-      const double score = (double)boxes.data[(size_t)i * 6 + 1];
+      const float* row = boxes.data.data() + (size_t)i * (size_t)stride;
+      const int cls = (int)std::lround(row[0]);
+      const double score = (double)row[1];
       if (!(score >= threshold) || cls < 0) continue;
-      double x1 = std::max(0.0, (double)boxes.data[(size_t)i * 6 + 2]);
-      double y1 = std::max(0.0, (double)boxes.data[(size_t)i * 6 + 3]);
-      double x2 = std::min((double)w, (double)boxes.data[(size_t)i * 6 + 4]);
-      double y2 = std::min((double)h, (double)boxes.data[(size_t)i * 6 + 5]);
-      if (x2 <= x1 || y2 <= y1) continue;
-      std::string lbl = (cls < (int)labels_.size()) ? labels_[(size_t)cls] : std::to_string(cls);
-      result.push_back({std::move(lbl), score, {x1, y1, x2, y2}});
+
+      LayoutRegion reg;
+      reg.label = (cls < (int)labels_.size()) ? labels_[(size_t)cls] : std::to_string(cls);
+      reg.score = score;
+      if (stride >= 10) {
+        // PP-DocLayoutV4: [cls, score, x1, y1, x2, y2, x3, y3, x4, y4]
+        double minX = (double)w, minY = (double)h, maxX = 0.0, maxY = 0.0;
+        for (int p = 0; p < 4; ++p) {
+          const float px = std::clamp(row[2 + 2 * p], 0.0f, (float)w);
+          const float py = std::clamp(row[3 + 2 * p], 0.0f, (float)h);
+          reg.quad[(size_t)p] = cv::Point2f(px, py);
+          minX = std::min(minX, (double)px);
+          minY = std::min(minY, (double)py);
+          maxX = std::max(maxX, (double)px);
+          maxY = std::max(maxY, (double)py);
+        }
+        reg.box = {minX, minY, maxX, maxY};
+        reg.hasQuad = true;
+      } else {
+        const double x1 = std::max(0.0, (double)row[2]);
+        const double y1 = std::max(0.0, (double)row[3]);
+        const double x2 = std::min((double)w, (double)row[4]);
+        const double y2 = std::min((double)h, (double)row[5]);
+        reg.box = {x1, y1, x2, y2};
+        if (stride == 7) {
+          reg.readingOrder = (int)std::lround(row[6]);
+        }
+      }
+      if (reg.box.x2 <= reg.box.x1 || reg.box.y2 <= reg.box.y1) continue;
+      result.push_back(std::move(reg));
+      int qi = -1;
+      if (hasD2ro && static_cast<size_t>(i) < queryMapLen) {
+        const int64_t q = queryMap[i];
+        if (q >= 0 && q < d2roQ) qi = static_cast<int>(q);
+      }
+      keptQueryIdx.push_back(qi);
+    }
+
+    if (hasD2ro && result.size() >= 2) {
+      const size_t M = result.size();
+      std::vector<int> wins(M, 0);
+      std::vector<double> margin(M, 0.0);
+      std::vector<size_t> order(M);
+      for (size_t a = 0; a < M; ++a) {
+        order[a] = a;
+        const int qa = keptQueryIdx[a];
+        if (qa < 0) continue;
+        const float* rRow = relLogits + static_cast<size_t>(qa) * static_cast<size_t>(d2roQ);
+        for (size_t b = 0; b < M; ++b) {
+          if (a == b) continue;
+          const int qb = keptQueryIdx[b];
+          if (qb < 0) continue;
+          const float v = rRow[qb];
+          if (v > 0.0f) ++wins[a];
+          margin[a] += std::tanh(static_cast<double>(v) * 0.25);
+        }
+      }
+      std::stable_sort(order.begin(), order.end(), [&](size_t a, size_t b) {
+        if (wins[a] != wins[b]) return wins[a] > wins[b];
+        if (std::fabs(margin[a] - margin[b]) > 1e-6) return margin[a] > margin[b];
+        return result[a].box.y1 < result[b].box.y1;
+      });
+      for (size_t rank = 0; rank < M; ++rank) {
+        if (keptQueryIdx[order[rank]] >= 0) {
+          result[order[rank]].readingOrder = static_cast<int>(rank);
+        }
+      }
+    } else if (hasD2ro && result.size() == 1 && keptQueryIdx[0] >= 0) {
+      result[0].readingOrder = 0;
     }
     return result;
   }
@@ -321,8 +429,12 @@ class LayoutDetModel {
       if (!dup) kept.push_back(cand);
     }
 
-    // Sort in reading order: rows grouped by vertical overlap, then left-to-right.
+    // Sort in reading order: prefer neural readingOrder (PP-DocLayoutV4/V2) when present,
+    // falling back to row-grouped geometric top-to-bottom / left-to-right order.
     std::sort(kept.begin(), kept.end(), [](const LayoutRegion& a, const LayoutRegion& b) {
+      if (a.readingOrder >= 0 && b.readingOrder >= 0 && a.readingOrder != b.readingOrder) {
+        return a.readingOrder < b.readingOrder;
+      }
       const double yOverlap = std::min(a.box.y2, b.box.y2) - std::max(a.box.y1, b.box.y1);
       const double minH = std::min(a.box.y2 - a.box.y1, b.box.y2 - b.box.y1);
       if (minH > 0.0 && yOverlap > 0.4 * minH) return a.box.x1 < b.box.x1;
@@ -415,6 +527,7 @@ class OcrPipeline {
       det_.reset();
       rec_.reset();
       highAccRec_.reset();
+      textlineOri_.reset();
     }
   }
   void releaseDet() { det_.reset(); }
@@ -422,6 +535,12 @@ class OcrPipeline {
     if (highAccRecDir_ != dir) {
       highAccRecDir_ = dir;
       highAccRec_.reset();
+    }
+  }
+  void setTextlineOriDir(const std::string& dir) {
+    if (textlineOriDir_ != dir) {
+      textlineOriDir_ = dir;
+      textlineOri_.reset();
     }
   }
 
@@ -626,6 +745,35 @@ class OcrPipeline {
       std::vector<cv::Mat> orderedCrops;
       orderedCrops.reserve((size_t)total);
       for (const auto& it : order) orderedCrops.push_back(crops[it.idx]);
+
+      // Neural text-line orientation classification (PP-LCNet_x1_0_textline_ori):
+      // detects upside-down (180 deg) text lines and flips them upright before CTC recognition.
+      if (!textlineOriDir_.empty() && !orderedCrops.empty()) {
+        const std::wstring oriOnnx = widenUtf8(textlineOriDir_) + L"\\model.onnx";
+        if (GetFileAttributesW(oriOnnx.c_str()) != INVALID_FILE_ATTRIBUTES) {
+          try {
+            if (!textlineOri_) {
+              StageTimer oriLt("load_textline_ori");
+              EngineOptions oriOpt = detOpt_;
+              oriOpt.staticInputShape.clear();
+              textlineOri_ = std::make_unique<TextlineOriModel>(textlineOriDir_, oriOpt);
+            }
+            StageTimer oriRt("run_textline_ori");
+            auto oriPreds = textlineOri_->classifyBatch(orderedCrops);
+            for (size_t k = 0; k < oriPreds.size() && k < orderedCrops.size(); ++k) {
+              if (oriPreds[k].first == 180 && oriPreds[k].second >= 0.90) {
+                cv::Mat flipped;
+                cv::rotate(orderedCrops[k], flipped, cv::ROTATE_180);
+                orderedCrops[k] = std::move(flipped);
+              }
+            }
+            if (!reuseModels_) textlineOri_.reset();
+          } catch (...) {
+            textlineOri_.reset();
+          }
+        }
+      }
+
       std::vector<RecModel::Result> ordered = rec_->recognizeMany(
           orderedCrops, cancel, [&](int done, int all) {
             if (onRecProgress) onRecProgress(done, all);
@@ -780,7 +928,24 @@ class OcrPipeline {
           candCrops.push_back(std::move(padded));
         }
         if (!candCrops.empty()) {
-          std::vector<RecModel::Result> refined = rec_->recognizeManyEnhanced(candCrops, cancel);
+          // Prefer RealESRGAN neural super-resolution for low-confidence text crops when
+          // installed; fall back to CV bicubic+unsharp enhancement otherwise.
+          std::vector<RecModel::Result> refined;
+          if (hasNeuralSuperResModel()) {
+            std::vector<cv::Mat> srCrops;
+            srCrops.reserve(candCrops.size());
+            for (const auto& c : candCrops) {
+              cv::Mat sr;
+              if (c.rows <= 96 && c.cols <= 640 && tryNeuralSuperRes(c, 2.0, sr)) {
+                srCrops.push_back(std::move(sr));
+              } else {
+                srCrops.push_back(c);
+              }
+            }
+            refined = rec_->recognizeMany(srCrops, cancel);
+          } else {
+            refined = rec_->recognizeManyEnhanced(candCrops, cancel);
+          }
           if (refined.size() == candIdx.size()) {
             for (size_t k = 0; k < candIdx.size(); ++k) {
               const int idx = candIdx[k];
@@ -1890,6 +2055,8 @@ class OcrPipeline {
   std::unique_ptr<RecModel> rec_;
   std::string highAccRecDir_;
   std::unique_ptr<RecModel> highAccRec_;
+  std::string textlineOriDir_;
+  std::unique_ptr<TextlineOriModel> textlineOri_;
 };
 
 // ---------------------------------------------------------------------------

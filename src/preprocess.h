@@ -15,6 +15,7 @@
 #include <string>
 #include <vector>
 
+#include "dl_models.h"
 #include "recognizer.h"
 
 namespace tr {
@@ -297,10 +298,60 @@ inline cv::Mat maybeRemoveWatermark(const cv::Mat& bgr, PreprocessInfo* info,
   }
 
   cv::Mat out = bgr.clone();
+  bool removedAny = false;
+
+  // Neural watermark / logo detection (WatermarkDet_YOLO11) + LaMa Fourier inpainting:
+  // targets compact opaque logos and stamp-like graphics while protecting live dark text.
+  if (!wavesOnly && hasNeuralInpaintModel()) {
+    std::vector<WatermarkBox> wmBoxes;
+    if (tryNeuralDetectWatermarks(out, wmBoxes, userExplicit ? 0.45 : 0.58) && !wmBoxes.empty()) {
+      const cv::Mat textGuard = editor_detail::buildTextAndGridGuard(out, gray);
+      const cv::Mat localBg = editor_detail::estimateLocalPaperBg(out);
+      cv::Mat neuralMask = cv::Mat::zeros(h, w, CV_8U);
+      const double imgArea = static_cast<double>(w) * static_cast<double>(h);
+      for (const auto& wb : wmBoxes) {
+        const cv::Rect rc = wb.rect & cv::Rect(0, 0, w, h);
+        const double areaFrac = imgArea > 0.0 ? (static_cast<double>(rc.area()) / imgArea) : 1.0;
+        if (rc.width < 16 || rc.height < 16 || areaFrac > 0.30) continue;
+        // Build mask of non-bg, non-text pixels inside the detected watermark box.
+        int maskedPx = 0;
+        for (int y = rc.y; y < rc.y + rc.height; ++y) {
+          const uchar* p = out.ptr<uchar>(y);
+          const uchar* bp = localBg.ptr<uchar>(y);
+          const uchar* gp = textGuard.ptr<uchar>(y);
+          uchar* mp = neuralMask.ptr<uchar>(y);
+          for (int x = rc.x; x < rc.x + rc.width; ++x) {
+            if (gp[x] > 0) continue;
+            const int diff = std::abs((int)p[3 * x] - (int)bp[3 * x]) +
+                             std::abs((int)p[3 * x + 1] - (int)bp[3 * x + 1]) +
+                             std::abs((int)p[3 * x + 2] - (int)bp[3 * x + 2]);
+            if (diff >= 24) {
+              mp[x] = 255;
+              ++maskedPx;
+            }
+          }
+        }
+        // Reject boxes that are almost empty of watermark pixels.
+        if (maskedPx < 48) neuralMask(rc).setTo(0);
+      }
+      if (cv::countNonZero(neuralMask) >= 64) {
+        cv::Mat inpainted;
+        if (tryNeuralInpaint(out, neuralMask, inpainted) && !inpainted.empty()) {
+          out = std::move(inpainted);
+          cv::cvtColor(out, gray, cv::COLOR_BGR2GRAY);
+          removedAny = true;
+        }
+      }
+    }
+  }
+
   const cv::Mat guard = editor_detail::buildTextAndGridGuard(out, gray);
   if (editor_detail::detectAndRemoveNonPeriodicWatermark(out, gray, guard, cv::Mat(),
                                                          /*probeOnly=*/false, wavesOnly,
                                                          userExplicit)) {
+    removedAny = true;
+  }
+  if (removedAny) {
     if (info) info->watermarkRemoved = true;
     return out;
   }
@@ -458,6 +509,17 @@ inline bool probePerspectiveQuad(const cv::Mat& bgr, std::array<cv::Point2f, 4>*
 }
 
 inline cv::Mat maybeDewarpPerspective(const cv::Mat& bgr, PreprocessInfo* info) {
+  // Deep-learning-first document geometric & curved unwarping (UVDoc): handles both
+  // 4-point perspective tilt and curved/folded paper photos without requiring a closed
+  // rectangular page border. Falls back to CV homography when UVDoc is absent.
+  if (hasNeuralUnwarpModel()) {
+    cv::Mat unwarped;
+    if (tryNeuralUnwarp(bgr, unwarped) && !unwarped.empty()) {
+      if (info) info->perspectiveDewarped = true;
+      return unwarped;
+    }
+  }
+
   std::array<cv::Point2f, 4> src;
   if (!probePerspectiveQuad(bgr, &src)) return bgr;
 
@@ -1783,6 +1845,20 @@ inline cv::Mat maybeSharpenBlurry(const cv::Mat& bgr, PreprocessInfo* info) {
   cv::cvtColor(bgr, gray, cv::COLOR_BGR2GRAY);
   const double ratio = probeEdgeSharpnessRatio(gray);
   if (ratio >= 0.78) return bgr;
+
+  // Deep-learning-first neural super-resolution & deblurring (RealESRGAN_x4v3): restores
+  // crisp stroke edges on small/low-res blurry captures without unsharp-mask ringing halos.
+  // High-res full pages (> ~600x600) skip full-page 4x tiling here and rely on selective
+  // per-crop RealESRGAN refinement inside OcrPipeline instead.
+  if (hasNeuralSuperResModel() && std::max(w, h) <= 800 &&
+      static_cast<int64_t>(w) * static_cast<int64_t>(h) <= 360000) {
+    const double targetScale = (std::max(w, h) < 500) ? 2.0 : 1.5;
+    cv::Mat srOut;
+    if (tryNeuralSuperRes(bgr, targetScale, srOut) && !srOut.empty()) {
+      if (info) info->blurSharpened = true;
+      return srOut;
+    }
+  }
 
   cv::Mat blur, out;
   cv::GaussianBlur(bgr, blur, cv::Size(0, 0), 1.15);

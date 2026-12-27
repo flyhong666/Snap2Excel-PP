@@ -27,13 +27,16 @@
 #include <fpdfview.h>
 #pragma warning(pop)
 
+#include "dl_models.h"
 #include "image_decode.h"
 #include "image_editor.h"
+#include "mineru_vlm.h"
 #include "models.h"
 #include "pdf_merge.h"
 #include "pdf_render.h"
 #include "pdf_text.h"
 #include "pipeline.h"
+#include "preprocess.h"
 #include "win_path.h"
 
 namespace tr {
@@ -248,6 +251,7 @@ struct PageBlockItem {
   double sortX = 0.0;
   RectD box;
   DocBlock block;
+  int readingOrder = -1;
 };
 
 bool encodeMatToPng(const cv::Mat& bgr, std::vector<uint8_t>& out) {
@@ -1524,6 +1528,20 @@ void sortPageItemsReadingOrder(std::vector<PageBlockItem>& items, double pageW) 
     if (std::fabs(a.sortY - b.sortY) > 6.0) return a.sortY < b.sortY;
     return a.sortX < b.sortX;
   };
+  // Prefer PP-DocLayoutV4 neural pointer-network reading order when available on most blocks.
+  size_t orderedCnt = 0;
+  for (const auto& it : items) {
+    if (it.readingOrder >= 0) ++orderedCnt;
+  }
+  if (orderedCnt >= items.size() * 2 / 3 && orderedCnt >= 2) {
+    std::stable_sort(items.begin(), items.end(), [&](const PageBlockItem& a, const PageBlockItem& b) {
+      if (a.readingOrder >= 0 && b.readingOrder >= 0 && a.readingOrder != b.readingOrder) {
+        return a.readingOrder < b.readingOrder;
+      }
+      return cmpYX(a, b);
+    });
+    return;
+  }
   std::sort(items.begin(), items.end(), cmpYX);
   if (pageW <= 1.0) return;
 
@@ -2118,12 +2136,15 @@ void buildParagraphBlocks(const std::vector<TextLine>& linesIn, double pageW,
   }
 }
 // ---------------------------------------------------------------------------
-// Scanned PDF / Standalone Image Page Analyzer (CV + PP-OCR + Table Rec)
+// Scanned PDF / Standalone Image Page Analyzer (Full DL: DocOri + UVDoc +
+// PP-DocLayoutV4 + PP-FormulaNet + TextlineOri + PP-OCR + Table Rec + VLM Chart)
 // ---------------------------------------------------------------------------
 
 void processRasterPage(const cv::Mat& pageBgrIn, const DocConvertOptions& opt,
                        DetModel* detModel, RecModel* recModel, ClsModel* docOriModel,
-                       LayoutDetModel* layoutModel, Recognizer* tableRec,
+                       LayoutDetModel* layoutModel, TextlineOriModel* textlineOriModel,
+                       FormulaRecModel* formulaModel, mineru::VlmEngine* vlmChartEngine,
+                       Recognizer* tableRec, bool preferDeepLearning,
                        const std::atomic<bool>* cancel, std::vector<PageBlockItem>& outItems) {
   if (pageBgrIn.empty()) return;
 
@@ -2151,64 +2172,114 @@ void processRasterPage(const cv::Mat& pageBgrIn, const DocConvertOptions& opt,
     }
   }
 
+  // 0b) Optional neural document geometric unwarping (UVDoc) when clear perspective
+  //     skew/curvature is detected on photographed pages.
+  if (preferDeepLearning && hasNeuralUnwarpModel()) {
+    std::array<cv::Point2f, 4> quad;
+    if (preprocess_detail::probePerspectiveQuad(pageBgr, &quad)) {
+      cv::Mat unwarped;
+      if (tryNeuralUnwarp(pageBgr, unwarped) && !unwarped.empty()) {
+        pageBgr = std::move(unwarped);
+      }
+    }
+  }
+
   const int W = pageBgr.cols;
   const int H = pageBgr.rows;
 
-  // 1) Detect table & graphic regions: prefer PP-DocLayout_plus-L (handles wired, wireless,
-  //    three-line, dotted-grid tables, charts, and figures), falling back to OpenCV morphology.
-  std::vector<RectD> tableRects;
-  std::vector<RectD> layoutGraphicRects;
+  // 1) Full 25-class layout & reading-order detection (PP-DocLayoutV4 / PP-DocLayout_plus-L).
+  struct OrderedRect {
+    RectD rect;
+    double score = 0.0;
+    int readingOrder = -1;
+    std::string label;
+  };
+  std::vector<OrderedRect> tableRegions;
+  std::vector<OrderedRect> formulaRegions;
+  std::vector<OrderedRect> layoutGraphicRegions;
+  std::vector<OrderedRect> semanticTextRegions;
+  std::vector<RectD> excludedRegions;  // headers, footers, page numbers, seals
   bool usedLayoutModel = false;
   if (layoutModel) {
     try {
       auto regions = layoutModel->detect(pageBgr, 0.35);
       usedLayoutModel = true;
-      std::vector<std::pair<double, RectD>> candTables;
-      std::vector<std::pair<double, RectD>> candGraphics;
+      std::vector<OrderedRect> candTables, candFormulas, candGraphics, candTexts;
       for (const auto& reg : regions) {
         RectD r = {std::clamp(reg.box.x1, 0.0, static_cast<double>(W)),
                    std::clamp(reg.box.y1, 0.0, static_cast<double>(H)),
                    std::clamp(reg.box.x2, 0.0, static_cast<double>(W)),
                    std::clamp(reg.box.y2, 0.0, static_cast<double>(H))};
-        if (r.w() < 24.0 || r.h() < 20.0) continue;
-        if (reg.label == "table" && reg.score >= 0.45) {
-          candTables.push_back({reg.score, r});
+        if (r.w() < 16.0 || r.h() < 12.0) continue;
+        OrderedRect oreg{r, reg.score, reg.readingOrder, reg.label};
+        if (reg.label == "table" && reg.score >= 0.45 && r.w() >= 24.0 && r.h() >= 20.0) {
+          candTables.push_back(std::move(oreg));
+        } else if ((reg.label == "display_formula" || reg.label == "inline_formula") &&
+                   reg.score >= 0.40) {
+          candFormulas.push_back(std::move(oreg));
         } else if ((reg.label == "chart" || reg.label == "image") && reg.score >= 0.45) {
           if (!(r.w() > W * 0.95 && r.h() > H * 0.92)) {
-            candGraphics.push_back({reg.score, r});
+            candGraphics.push_back(std::move(oreg));
           }
+        } else if ((reg.label == "header" || reg.label == "footer" ||
+                    reg.label == "header_image" || reg.label == "footer_image" ||
+                    reg.label == "number" || reg.label == "seal" ||
+                    reg.label == "formula_number") &&
+                   reg.score >= 0.45) {
+          excludedRegions.push_back(r);
+        } else if ((reg.label == "doc_title" || reg.label == "paragraph_title" ||
+                    reg.label == "figure_title" || reg.label == "text" ||
+                    reg.label == "abstract" || reg.label == "content" ||
+                    reg.label == "reference_content" || reg.label == "footnote" ||
+                    reg.label == "aside_text" || reg.label == "vertical_text") &&
+                   reg.score >= 0.40) {
+          candTexts.push_back(std::move(oreg));
         }
       }
-      auto nmsPush = [](std::vector<std::pair<double, RectD>>& cands, std::vector<RectD>& dst) {
+      auto nmsPush = [](std::vector<OrderedRect>& cands, std::vector<OrderedRect>& dst) {
         std::sort(cands.begin(), cands.end(),
-                  [](const auto& a, const auto& b) { return a.first > b.first; });
-        for (const auto& kv : cands) {
-          const RectD& r = kv.second;
+                  [](const OrderedRect& a, const OrderedRect& b) { return a.score > b.score; });
+        for (auto& kv : cands) {
           bool dup = false;
           for (const auto& ex : dst) {
-            if (rectOverlapRatio(r, ex) > 0.55 || rectOverlapRatio(ex, r) > 0.55) {
+            if (rectOverlapRatio(kv.rect, ex.rect) > 0.55 ||
+                rectOverlapRatio(ex.rect, kv.rect) > 0.55) {
               dup = true;
               break;
             }
           }
-          if (!dup) dst.push_back(r);
+          if (!dup) dst.push_back(std::move(kv));
         }
       };
-      nmsPush(candTables, tableRects);
-      nmsPush(candGraphics, layoutGraphicRects);
-      std::sort(tableRects.begin(), tableRects.end(), [](const RectD& a, const RectD& b) {
-        if (std::fabs(a.y0 - b.y0) > 16.0) return a.y0 < b.y0;
-        return a.x0 < b.x0;
-      });
+      nmsPush(candTables, tableRegions);
+      nmsPush(candFormulas, formulaRegions);
+      nmsPush(candGraphics, layoutGraphicRegions);
+      nmsPush(candTexts, semanticTextRegions);
+      auto sortOrdered = [](std::vector<OrderedRect>& v) {
+        std::sort(v.begin(), v.end(), [](const OrderedRect& a, const OrderedRect& b) {
+          if (a.readingOrder >= 0 && b.readingOrder >= 0 && a.readingOrder != b.readingOrder) {
+            return a.readingOrder < b.readingOrder;
+          }
+          if (std::fabs(a.rect.y0 - b.rect.y0) > 16.0) return a.rect.y0 < b.rect.y0;
+          return a.rect.x0 < b.rect.x0;
+        });
+      };
+      sortOrdered(tableRegions);
+      sortOrdered(formulaRegions);
+      sortOrdered(layoutGraphicRegions);
+      sortOrdered(semanticTextRegions);
     } catch (...) {
       usedLayoutModel = false;
-      tableRects.clear();
-      layoutGraphicRects.clear();
+      tableRegions.clear();
+      formulaRegions.clear();
+      layoutGraphicRegions.clear();
+      semanticTextRegions.clear();
+      excludedRegions.clear();
     }
   }
 
   // Morphological fallback when layout model is unavailable or detected no tables
-  if (tableRects.empty()) {
+  if (tableRegions.empty()) {
     cv::Mat gray, bin;
     cv::cvtColor(pageBgr, gray, cv::COLOR_BGR2GRAY);
     cv::adaptiveThreshold(~gray, bin, 255, cv::ADAPTIVE_THRESH_MEAN_C, cv::THRESH_BINARY, 15, -6);
@@ -2235,20 +2306,23 @@ void processRasterPage(const cv::Mat& pageBgrIn, const DocConvertOptions& opt,
       if (rc.width < W * 0.25 || rc.height < 60) continue;
       const int jointCount = cv::countNonZero(joints(rc));
       if (jointCount < 6) continue;
-      tableRects.push_back({static_cast<double>(rc.x), static_cast<double>(rc.y),
-                            static_cast<double>(rc.x + rc.width),
-                            static_cast<double>(rc.y + rc.height)});
+      tableRegions.push_back({{static_cast<double>(rc.x), static_cast<double>(rc.y),
+                               static_cast<double>(rc.x + rc.width),
+                               static_cast<double>(rc.y + rc.height)},
+                              1.0, -1, "table"});
     }
-    std::sort(tableRects.begin(), tableRects.end(), [](const RectD& a, const RectD& b) {
-      if (std::fabs(a.y0 - b.y0) > 16.0) return a.y0 < b.y0;
-      return a.x0 < b.x0;
-    });
+    std::sort(tableRegions.begin(), tableRegions.end(),
+              [](const OrderedRect& a, const OrderedRect& b) {
+                if (std::fabs(a.rect.y0 - b.rect.y0) > 16.0) return a.rect.y0 < b.rect.y0;
+                return a.rect.x0 < b.rect.x0;
+              });
   }
 
   // Run reusable Recognizer directly in memory via runMat (zero temporary disk files or reloads).
   std::vector<RectD> confirmedTableRects;
-  if (!tableRects.empty() && tableRec) {
-    for (const RectD& trc : tableRects) {
+  if (!tableRegions.empty() && tableRec) {
+    for (const OrderedRect& oreg : tableRegions) {
+      const RectD& trc = oreg.rect;
       if (cancel && cancel->load()) throw Cancelled();
       const int padX = 10;
       const int padY = 10;
@@ -2272,7 +2346,8 @@ void processRasterPage(const cv::Mat& pageBgrIn, const DocConvertOptions& opt,
           blk.table.aligns = std::move(t.aligns);
           blk.table.colPx = std::move(t.colPx);
           blk.table.rowPx = std::move(t.rowPx);
-          outItems.push_back({paddedRect.y0, paddedRect.x0, paddedRect, std::move(blk)});
+          outItems.push_back({paddedRect.y0, paddedRect.x0, paddedRect, std::move(blk),
+                              oreg.readingOrder});
           anyAdded = true;
         }
         if (anyAdded) confirmedTableRects.push_back(paddedRect);
@@ -2284,20 +2359,64 @@ void processRasterPage(const cv::Mat& pageBgrIn, const DocConvertOptions& opt,
     }
   }
 
+  // 1b) Neural Formula Recognition (PP-FormulaNet_plus-M -> native Word OMML equations)
+  std::vector<RectD> consumedFormulaRects;
+  for (const OrderedRect& freg : formulaRegions) {
+    if (cancel && cancel->load()) throw Cancelled();
+    const RectD& fr = freg.rect;
+    bool inTable = false;
+    for (const auto& trc : confirmedTableRects) {
+      if (rectOverlapRatio(fr, trc) > 0.35) {
+        inTable = true;
+        break;
+      }
+    }
+    if (inTable) continue;
+    const int pad = 4;
+    const int x0 = std::clamp(static_cast<int>(std::floor(fr.x0)) - pad, 0, W - 1);
+    const int y0 = std::clamp(static_cast<int>(std::floor(fr.y0)) - pad, 0, H - 1);
+    const int x1 = std::clamp(static_cast<int>(std::ceil(fr.x1)) + pad, x0 + 1, W);
+    const int y1 = std::clamp(static_cast<int>(std::ceil(fr.y1)) + pad, y0 + 1, H);
+    if (x1 - x0 < 12 || y1 - y0 < 10) continue;
+    cv::Mat crop = pageBgr(cv::Rect(x0, y0, x1 - x0, y1 - y0)).clone();
+
+    std::string latex;
+    if (formulaModel) {
+      try {
+        latex = formulaModel->recognize(crop);
+      } catch (...) {
+        latex.clear();
+      }
+    }
+    const double widthIn = std::clamp((fr.w() / static_cast<double>(W)) * 6.0, 0.8, 5.8);
+    const double heightIn =
+        std::clamp(widthIn * (static_cast<double>(crop.rows) / std::max(1.0, static_cast<double>(crop.cols))),
+                   0.3, 2.5);
+    DocBlock blk;
+    blk.kind = DocBlock::Kind::Formula;
+    blk.formula.latex = std::move(latex);
+    blk.formula.display = (freg.label != "inline_formula");
+    blk.formula.widthIn = widthIn;
+    blk.formula.heightIn = heightIn;
+    encodeMatToPng(crop, blk.formula.fallbackPng);
+    outItems.push_back({fr.y0, fr.x0, fr, std::move(blk), freg.readingOrder});
+    consumedFormulaRects.push_back(fr);
+  }
+
   // 2) Graphic / chart regions outside confirmed tables:
-  //    Use PP-DocLayout_plus-L chart/image boxes when available (avoids turning colored headers
+  //    Use PP-DocLayoutV4 chart/image boxes when available (avoids turning colored headers
   //    or red seals into images); fall back to HSV saturation grouping only without layout model.
-  std::vector<RectD> graphicRects;
+  std::vector<OrderedRect> graphicRegions;
   if (usedLayoutModel) {
-    for (const auto& gr : layoutGraphicRects) {
+    for (const auto& oreg : layoutGraphicRegions) {
       bool inTable = false;
       for (const auto& trc : confirmedTableRects) {
-        if (rectOverlapRatio(gr, trc) > 0.30 || rectOverlapRatio(trc, gr) > 0.30) {
+        if (rectOverlapRatio(oreg.rect, trc) > 0.30 || rectOverlapRatio(trc, oreg.rect) > 0.30) {
           inTable = true;
           break;
         }
       }
-      if (!inTable) graphicRects.push_back(gr);
+      if (!inTable) graphicRegions.push_back(oreg);
     }
   } else {
     cv::Mat hsv, satMask;
@@ -2317,22 +2436,23 @@ void processRasterPage(const cv::Mat& pageBgrIn, const DocConvertOptions& opt,
     cv::dilate(satMask, grouped, kDil);
     std::vector<std::vector<cv::Point>> contours;
     cv::findContours(grouped, contours, cv::RETR_EXTERNAL, cv::CHAIN_APPROX_SIMPLE);
+    std::vector<RectD> rawG;
     for (const auto& cnt : contours) {
       const cv::Rect rc = cv::boundingRect(cnt);
       if (rc.width < std::max(90, W / 7) || rc.height < std::max(70, H / 12)) continue;
       if (rc.width > W * 0.96 && rc.height > H * 0.92) continue;
       const int padX = std::max(24, static_cast<int>(rc.width * 0.14));
       const int padY = std::max(24, static_cast<int>(rc.height * 0.18));
-      RectD gr = {static_cast<double>(std::max(0, rc.x - padX)),
-                  static_cast<double>(std::max(0, rc.y - padY)),
-                  static_cast<double>(std::min(W, rc.x + rc.width + padX)),
-                  static_cast<double>(std::min(H, rc.y + rc.height + padY))};
-      graphicRects.push_back(gr);
+      rawG.push_back({static_cast<double>(std::max(0, rc.x - padX)),
+                      static_cast<double>(std::max(0, rc.y - padY)),
+                      static_cast<double>(std::min(W, rc.x + rc.width + padX)),
+                      static_cast<double>(std::min(H, rc.y + rc.height + padY))});
     }
-    clusterGraphicRectsAvoidTables(graphicRects, 20.0, confirmedTableRects);
+    clusterGraphicRectsAvoidTables(rawG, 20.0, confirmedTableRects);
+    for (const auto& gr : rawG) graphicRegions.push_back({gr, 1.0, -1, "chart"});
   }
 
-  // 3) Run local OCR on the page to recover body text and chart axis labels
+  // 3) Run local OCR (with neural textline orientation) to recover body text & chart labels
   std::vector<TextLine> ocrLines;
   if (detModel && recModel) {
     std::vector<double> detScores;
@@ -2348,19 +2468,39 @@ void processRasterPage(const cv::Mat& pageBgrIn, const DocConvertOptions& opt,
       const RectD rb = {static_cast<double>(rc.x), static_cast<double>(rc.y),
                         static_cast<double>(rc.x + rc.width),
                         static_cast<double>(rc.y + rc.height)};
-      bool inTable = false;
+      bool skip = false;
       for (const auto& trc : confirmedTableRects) {
-        if (rectOverlapRatio(rb, trc) > 0.35) {
-          inTable = true;
-          break;
+        if (rectOverlapRatio(rb, trc) > 0.35) { skip = true; break; }
+      }
+      if (!skip) {
+        for (const auto& fr : consumedFormulaRects) {
+          if (rectOverlapRatio(rb, fr) > 0.45) { skip = true; break; }
         }
       }
-      if (inTable) continue;
+      if (!skip) {
+        for (const auto& ex : excludedRegions) {
+          if (rectOverlapRatio(rb, ex) > 0.50) { skip = true; break; }
+        }
+      }
+      if (skip) continue;
       crops.push_back(pageBgr(rc).clone());
       boxes.push_back(rb);
     }
     if (!crops.empty()) {
-      auto recs = recModel->recognizeMany(crops, nullptr);
+      if (textlineOriModel) {
+        try {
+          auto oriPreds = textlineOriModel->classifyBatch(crops);
+          for (size_t k = 0; k < oriPreds.size() && k < crops.size(); ++k) {
+            if (oriPreds[k].first == 180 && oriPreds[k].second >= 0.90) {
+              cv::Mat flipped;
+              cv::rotate(crops[k], flipped, cv::ROTATE_180);
+              crops[k] = std::move(flipped);
+            }
+          }
+        } catch (...) {
+        }
+      }
+      auto recs = recModel->recognizeMany(crops, cancel);
       const double effDpi = (opt.renderDpi >= 72 && opt.renderDpi <= 600) ? opt.renderDpi : 200.0;
       for (size_t i = 0; i < recs.size() && i < boxes.size(); ++i) {
         std::string txt = trimUtf8(recs[i].text);
@@ -2374,8 +2514,9 @@ void processRasterPage(const cv::Mat& pageBgrIn, const DocConvertOptions& opt,
     }
   }
 
-  // 4) Process graphic / chart regions
-  for (const auto& gr : graphicRects) {
+  // 4) Process graphic / chart regions (CV chart extraction + MinerU2.5-Pro VLM neural chart fallback)
+  for (const OrderedRect& oreg : graphicRegions) {
+    const RectD& gr = oreg.rect;
     const int x0 = std::clamp(static_cast<int>(std::floor(gr.x0)), 0, W - 1);
     const int y0 = std::clamp(static_cast<int>(std::floor(gr.y0)), 0, H - 1);
     const int x1 = std::clamp(static_cast<int>(std::ceil(gr.x1)), x0 + 1, W);
@@ -2391,13 +2532,21 @@ void processRasterPage(const cv::Mat& pageBgrIn, const DocConvertOptions& opt,
       if (rectOverlapRatio(tl.box, gr) > 0.45) regionLabels.push_back(tl);
     }
 
-    if (opt.tryEditableCharts) {
+    if (opt.tryEditableCharts && (oreg.label == "chart" || !usedLayoutModel)) {
       DocChart ch = tryExtractEditableChart(gr, regionLabels, {}, crop, widthIn, heightIn, false);
+      if (ch.confidence < 0.55 && vlmChartEngine && oreg.label == "chart") {
+        DocChart vlmCh;
+        vlmCh.widthIn = widthIn;
+        vlmCh.heightIn = heightIn;
+        if (vlmChartEngine->extractChart(crop, vlmCh, cancel) && vlmCh.confidence >= 0.55) {
+          ch = std::move(vlmCh);
+        }
+      }
       if (ch.confidence >= 0.55) {
         DocBlock blk;
         blk.kind = DocBlock::Kind::Chart;
         blk.chart = std::move(ch);
-        outItems.push_back({gr.y0, gr.x0, gr, std::move(blk)});
+        outItems.push_back({gr.y0, gr.x0, gr, std::move(blk), oreg.readingOrder});
         continue;
       }
     }
@@ -2408,23 +2557,80 @@ void processRasterPage(const cv::Mat& pageBgrIn, const DocConvertOptions& opt,
     blk.image.pixelH = crop.rows;
     blk.image.widthIn = widthIn;
     blk.image.heightIn = heightIn;
-    outItems.push_back({gr.y0, gr.x0, gr, std::move(blk)});
+    outItems.push_back({gr.y0, gr.x0, gr, std::move(blk), oreg.readingOrder});
   }
 
-  // 5) Remaining OCR lines outside tables & graphics become headings / paragraphs
+  // 5) Remaining OCR lines outside tables, formulas & graphics:
+  //    Group semantically by PP-DocLayoutV4 text/title/caption regions (preserving neural
+  //    reading order) and fall back to buildParagraphBlocks for any uncovered lines.
   std::vector<TextLine> bodyLines;
   for (const auto& tl : ocrLines) {
     if (isStandalonePageNumberLine(tl, static_cast<double>(W), static_cast<double>(H))) continue;
     bool covered = false;
-    for (const auto& gr : graphicRects) {
-      if (rectOverlapRatio(tl.box, gr) > 0.45) {
+    for (const auto& oreg : graphicRegions) {
+      if (rectOverlapRatio(tl.box, oreg.rect) > 0.45) {
         covered = true;
         break;
       }
     }
     if (!covered) bodyLines.push_back(tl);
   }
-  buildParagraphBlocks(bodyLines, static_cast<double>(W), outItems);
+
+  if (usedLayoutModel && !semanticTextRegions.empty() && !bodyLines.empty()) {
+    std::vector<char> lineUsed(bodyLines.size(), 0);
+    for (const OrderedRect& treg : semanticTextRegions) {
+      std::vector<TextLine> regLines;
+      for (size_t i = 0; i < bodyLines.size(); ++i) {
+        if (lineUsed[i]) continue;
+        if (rectOverlapRatio(bodyLines[i].box, treg.rect) > 0.45) {
+          regLines.push_back(bodyLines[i]);
+          lineUsed[i] = 1;
+        }
+      }
+      if (regLines.empty()) continue;
+      std::sort(regLines.begin(), regLines.end(), [](const TextLine& a, const TextLine& b) {
+        if (std::fabs(a.box.y0 - b.box.y0) > 6.0) return a.box.y0 < b.box.y0;
+        return a.box.x0 < b.box.x0;
+      });
+      std::string joined;
+      double sumFont = 0.0;
+      for (size_t i = 0; i < regLines.size(); ++i) {
+        if (i > 0) joined += (treg.label == "doc_title" || treg.label == "paragraph_title") ? " " : "";
+        joined += regLines[i].text;
+        sumFont += regLines[i].fontSize;
+      }
+      DocBlock blk;
+      blk.kind = DocBlock::Kind::Paragraph;
+      blk.para.text = std::move(joined);
+      blk.para.fontSizePt = std::clamp(sumFont / static_cast<double>(regLines.size()), 9.0, 22.0);
+      if (treg.label == "doc_title") {
+        blk.para.headingLevel = 1;
+        blk.para.bold = true;
+        blk.para.align = CellAlign::Center;
+      } else if (treg.label == "paragraph_title") {
+        blk.para.headingLevel = 2;
+        blk.para.bold = true;
+      } else if (treg.label == "figure_title") {
+        blk.para.align = CellAlign::Center;
+        blk.para.fontSizePt = 9.5;
+      } else if (treg.label == "footnote") {
+        blk.para.fontSizePt = 8.5;
+      } else {
+        blk.para.justify = true;
+      }
+      outItems.push_back({treg.rect.y0, treg.rect.x0, treg.rect, std::move(blk),
+                          treg.readingOrder});
+    }
+    std::vector<TextLine> leftover;
+    for (size_t i = 0; i < bodyLines.size(); ++i) {
+      if (!lineUsed[i]) leftover.push_back(bodyLines[i]);
+    }
+    if (!leftover.empty()) {
+      buildParagraphBlocks(leftover, static_cast<double>(W), outItems);
+    }
+  } else {
+    buildParagraphBlocks(bodyLines, static_cast<double>(W), outItems);
+  }
 }
 
 }  // namespace
@@ -2450,12 +2656,32 @@ DocWriteStats convertDocumentToDocx(const std::string& inputPath, const std::str
   std::unique_ptr<RecModel> recModel;
   std::unique_ptr<ClsModel> docOriModel;
   std::unique_ptr<LayoutDetModel> layoutModel;
+  std::unique_ptr<TextlineOriModel> textlineOriModel;
+  std::unique_ptr<FormulaRecModel> formulaModel;
+  std::unique_ptr<mineru::VlmEngine> vlmChartEngine;
   std::unique_ptr<Recognizer> tableRec;
   bool rasterModelsInit = false;
+  auto resolveOptSub = [&](const std::string& explicitDir, const char* defSub) -> std::string {
+    if (!explicitDir.empty()) return explicitDir;
+    if (!dirs.preferDeepLearning || dirs.modelsRoot.empty()) return {};
+    std::string p = dirs.modelsRoot;
+    if (!p.empty() && p.back() != '/' && p.back() != '\\') p.push_back('/');
+    p += defSub;
+    const DWORD attr = GetFileAttributesW((widenUtf8(p) + L"\\model.onnx").c_str());
+    return (attr != INVALID_FILE_ATTRIBUTES && (attr & FILE_ATTRIBUTE_DIRECTORY) == 0) ? p : std::string{};
+  };
   auto ensureRasterModels = [&]() {
     if (rasterModelsInit) return;
     checkCancel();
     rasterModelsInit = true;
+    if (dirs.preferDeepLearning) {
+      NeuralModelPaths np;
+      np.uvdoc = resolveOptSub(dirs.uvdoc, "UVDoc");
+      np.superRes = resolveOptSub(dirs.superRes, "RealESRGAN_x4v3");
+      np.watermarkDet = resolveOptSub(dirs.watermarkDet, "WatermarkDet_YOLO11");
+      np.lama = resolveOptSub(dirs.lama, "LaMa");
+      setNeuralServicePaths(np);
+    }
     auto ensureReqModel = [&](const std::string& modelDir) {
       if (modelDir.empty() || !provision) return;
       std::string perr;
@@ -2496,13 +2722,47 @@ DocWriteStats convertDocumentToDocx(const std::string& inputPath, const std::str
         TR_LOG_WARN("docx", "optional docOri model load failed (unknown exception)");
       }
     }
-    if (!dirs.layoutDet.empty() && ensureOptModel(dirs.layoutDet)) {
+    // Prefer PP-DocLayoutV4 (25 classes + pointer-network reading order) when installed.
+    std::string effLayoutDir = resolveOptSub("", "PP-DocLayoutV4");
+    if (effLayoutDir.empty()) effLayoutDir = dirs.layoutDet;
+    if (!effLayoutDir.empty() && ensureOptModel(effLayoutDir)) {
       try {
-        layoutModel = std::make_unique<LayoutDetModel>(dirs.layoutDet, eopt);
+        layoutModel = std::make_unique<LayoutDetModel>(effLayoutDir, eopt);
       } catch (const std::exception& e) {
         TR_LOG_WARN("docx", "optional layoutDet model load failed: %s", e.what());
       } catch (...) {
         TR_LOG_WARN("docx", "optional layoutDet model load failed (unknown exception)");
+      }
+    }
+    const std::string effTextlineOri = resolveOptSub(dirs.textlineOri, "PP-LCNet_x1_0_textline_ori");
+    if (!effTextlineOri.empty() && ensureOptModel(effTextlineOri)) {
+      try {
+        textlineOriModel = std::make_unique<TextlineOriModel>(effTextlineOri, eopt);
+      } catch (const std::exception& e) {
+        TR_LOG_WARN("docx", "optional textlineOri model load failed: %s", e.what());
+      } catch (...) {
+      }
+    }
+    const std::string effFormulaDir = resolveOptSub(dirs.formulaRec, "PP-FormulaNet_plus-M");
+    if (!effFormulaDir.empty() && ensureOptModel(effFormulaDir)) {
+      try {
+        formulaModel = std::make_unique<FormulaRecModel>(effFormulaDir, eopt);
+      } catch (const std::exception& e) {
+        TR_LOG_WARN("docx", "optional formulaRec model load failed: %s", e.what());
+      } catch (...) {
+      }
+    }
+    if (effOpt.tryEditableCharts && dirs.preferDeepLearning && !dirs.modelsRoot.empty()) {
+      VlmOptions vlmOpts = dirs.vlm;
+      std::string vlmErr;
+      if (mineru::resolveVlmModelFiles(dirs.modelsRoot, vlmOpts, vlmErr) &&
+          mineru::checkVlmRuntime(dirs.modelsRoot, vlmOpts, vlmErr)) {
+        try {
+          const int cpuThreads = std::max(1, detectHardwareProfile().perfCores);
+          vlmChartEngine = std::make_unique<mineru::VlmEngine>(vlmOpts, dirs.modelsRoot, cpuThreads);
+        } catch (...) {
+          vlmChartEngine.reset();
+        }
       }
     }
     if (!dirs.det.empty() || dirs.useTencentOcr || dirs.useCloudOcr ||
@@ -2970,7 +3230,9 @@ DocWriteStats convertDocumentToDocx(const std::string& inputPath, const std::str
           }
           ensureRasterModels();
           processRasterPage(pageBgr, effOpt, detModel.get(), recModel.get(), docOriModel.get(),
-                            layoutModel.get(), tableRec.get(), cancel, pageItems);
+                            layoutModel.get(), textlineOriModel.get(), formulaModel.get(),
+                            vlmChartEngine.get(), tableRec.get(), dirs.preferDeepLearning,
+                            cancel, pageItems);
           pageW = static_cast<double>(pageBgr.cols);
           pageH = static_cast<double>(pageBgr.rows);
           pageWPt = (pageW * 72.0) / static_cast<double>(effRenderDpi);
@@ -3011,7 +3273,9 @@ DocWriteStats convertDocumentToDocx(const std::string& inputPath, const std::str
     ensureRasterModels();
     std::vector<PageBlockItem> pageItems;
     processRasterPage(bgr, effOpt, detModel.get(), recModel.get(), docOriModel.get(),
-                      layoutModel.get(), tableRec.get(), cancel, pageItems);
+                      layoutModel.get(), textlineOriModel.get(), formulaModel.get(),
+                      vlmChartEngine.get(), tableRec.get(), dirs.preferDeepLearning,
+                      cancel, pageItems);
     sortPageItemsReadingOrder(pageItems, static_cast<double>(bgr.cols));
     for (auto& item : pageItems) doc.blocks.push_back(std::move(item.block));
   }

@@ -738,14 +738,22 @@ class Engine {
   explicit Engine(const std::string& modelDir, EngineOptions opt = EngineOptions{})
       : opt_(opt) {
     const std::wstring dir = widenUtf8(modelDir);
-    onnxPath_ = dir + L"\\model.onnx";
+    const bool directOnnx =
+        dir.size() >= 5 && _wcsicmp(dir.c_str() + dir.size() - 5, L".onnx") == 0;
+    onnxPath_ = directOnnx ? dir : (dir + L"\\model.onnx");
     if (GetFileAttributesW(onnxPath_.c_str()) == INVALID_FILE_ATTRIBUTES) {
       throw std::runtime_error(
-          "未找到 ONNX 模型文件：" + modelDir + "\\model.onnx"
+          "未找到 ONNX 模型文件：" + (directOnnx ? modelDir : (modelDir + "\\model.onnx")) +
           "（请先运行 tools/export_onnx.py 导出模型，或重新下载新版模型）");
     }
 
     const int numThreads = opt.threads > 0 ? opt.threads : detectPhysicalCores();
+    const bool isSpecialOrtOnly =
+        onnxPath_.find(L"LaMa") != std::wstring::npos ||
+        onnxPath_.find(L"FormulaNet") != std::wstring::npos ||
+        onnxPath_.find(L"DocLayoutV") != std::wstring::npos ||
+        onnxPath_.find(L"RealESRGAN") != std::wstring::npos ||
+        onnxPath_.find(L"textline_ori") != std::wstring::npos;
 
     auto buildOpenVinoIntelGpu = [&]() {
       // Intel iGPU / Arc via OpenVINO GPU plugin + disk kernel cache (avoids DirectML's
@@ -756,15 +764,21 @@ class Engine {
       //   - PP-OCR det (dynamic HxW): OpenVINO CPU FP32 (faster & runs parallel with GPU cell)
       //   - PP-OCR rec (dynamic width): ORT CPU multi-worker (avoids per-width GPU kernel
       //     recompilation stalls and preserves exact Golden character parity)
-      //   - SLANet / SLANeXt (Loop-17) / table_cls (1.8ms): ORT CPU
+      //   - SLANet / SLANeXt (Loop-17) / table_cls (1.8ms) / LaMa / FormulaNet / DocLayoutV4: ORT CPU
       const bool isSlaNet = onnxPath_.find(L"SLANet") != std::wstring::npos ||
                             onnxPath_.find(L"SLANeXt") != std::wstring::npos;
-      const bool isCls = onnxPath_.find(L"table_cls") != std::wstring::npos;
+      const bool isCls = onnxPath_.find(L"table_cls") != std::wstring::npos ||
+                         onnxPath_.find(L"textline_ori") != std::wstring::npos;
       const bool isCell = onnxPath_.find(L"cell_det") != std::wstring::npos;
       const bool isDet = !isCell && (onnxPath_.find(L"_det\\") != std::wstring::npos ||
                                      onnxPath_.find(L"_det/") != std::wstring::npos);
       const bool isRec = onnxPath_.find(L"_rec\\") != std::wstring::npos ||
                          onnxPath_.find(L"_rec/") != std::wstring::npos;
+      if (isSpecialOrtOnly) {
+        session_ = buildOrtSession(numThreads, false, false);
+        usingGpu_ = false;
+        return;
+      }
       if (!opt.staticInputShape.empty()) {
         if (tryBuildOpenVino(numThreads, true, "f16")) {
           usingGpu_ = true;
@@ -805,11 +819,12 @@ class Engine {
       // while 4750U / multi-core CPUs handle rec/cell/structure in true heterogeneous CPU+GPU mode.
       const bool isSlaNet = onnxPath_.find(L"SLANet") != std::wstring::npos ||
                             onnxPath_.find(L"SLANeXt") != std::wstring::npos;
-      const bool isCls = onnxPath_.find(L"table_cls") != std::wstring::npos;
+      const bool isCls = onnxPath_.find(L"table_cls") != std::wstring::npos ||
+                         onnxPath_.find(L"textline_ori") != std::wstring::npos;
       const bool isCell = onnxPath_.find(L"cell_det") != std::wstring::npos;
       const bool isRec = onnxPath_.find(L"_rec\\") != std::wstring::npos ||
                          onnxPath_.find(L"_rec/") != std::wstring::npos;
-      if (isSlaNet || isCls || isRec || isCell) {
+      if (isSlaNet || isCls || isRec || isCell || isSpecialOrtOnly) {
         if (isCell && opt.enableOnednn && tryBuildOpenVino(numThreads, false, "f32")) {
           usingGpu_ = false;
           usingDml_ = false;
@@ -885,7 +900,7 @@ class Engine {
     }
 
     if (!session_ && !ov_) {
-      if (opt.enableOnednn && tryBuildOpenVino(numThreads, false, "f32")) {
+      if (!isSpecialOrtOnly && opt.enableOnednn && tryBuildOpenVino(numThreads, false, "f32")) {
         usingGpu_ = false;
         return;
       }
@@ -930,9 +945,21 @@ class Engine {
       inNames.push_back(kv.first.c_str());
       inShapes.emplace_back(kv.second.shape.begin(), kv.second.shape.end());
       const auto& shp = inShapes.back();
-      inVals.push_back(Ort::Value::CreateTensor<float>(
-          memInfo, const_cast<float*>(kv.second.data.data()), kv.second.data.size(), shp.data(),
-          shp.size()));
+      if (kv.second.dtype == 1) {
+        const size_t n = kv.second.raw.size() / sizeof(int64_t);
+        inVals.push_back(Ort::Value::CreateTensor<int64_t>(
+            memInfo, reinterpret_cast<int64_t*>(const_cast<char*>(kv.second.raw.data())), n,
+            shp.data(), shp.size()));
+      } else if (kv.second.dtype == 2) {
+        const size_t n = kv.second.raw.size() / sizeof(int32_t);
+        inVals.push_back(Ort::Value::CreateTensor<int32_t>(
+            memInfo, reinterpret_cast<int32_t*>(const_cast<char*>(kv.second.raw.data())), n,
+            shp.data(), shp.size()));
+      } else {
+        inVals.push_back(Ort::Value::CreateTensor<float>(
+            memInfo, const_cast<float*>(kv.second.data.data()), kv.second.data.size(), shp.data(),
+            shp.size()));
+      }
     }
 
     std::vector<const char*> outNames;
@@ -1075,6 +1102,8 @@ class Engine {
   bool usingGpu() const { return usingGpu_; }
   bool usingDml() const { return usingDml_; }
   bool usingOpenVino() const { return ov_ != nullptr; }
+  const std::vector<std::string>& inputNames() const { return inputNames_; }
+  const std::vector<std::string>& outputNames() const { return outputNames_; }
 
  private:
   std::shared_ptr<Ort::Session> buildOrtSession(int numThreads, bool tryCuda, bool tryDml) const {

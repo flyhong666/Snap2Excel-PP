@@ -482,6 +482,401 @@ std::string buildChartXml(const DocChart& ch) {
   return xml;
 }
 
+// ---------------------------------------------------------------------------
+// Recursive-descent LaTeX -> Word Office Math Markup Language (OMML) converter
+// Produces native editable Word equations (<m:oMathPara><m:oMath>...</m:oMath></m:oMathPara>).
+// ---------------------------------------------------------------------------
+std::string ommlRun(const std::string& text, bool plainText = false) {
+  if (text.empty()) return {};
+  std::string xml = "<m:r>";
+  if (plainText) xml += "<m:rPr><m:nor/></m:rPr>";
+  xml += "<w:rPr><w:rFonts w:ascii=\"Cambria Math\" w:hAnsi=\"Cambria Math\"/></w:rPr>"
+         "<m:t xml:space=\"preserve\">" + ooxml::xmlEscape(text) + "</m:t></m:r>";
+  return xml;
+}
+
+std::string mapLatexSymbol(const std::string& cmd) {
+  static const std::pair<const char*, const char*> kSyms[] = {
+      {"alpha", "\xCE\xB1"}, {"beta", "\xCE\xB2"}, {"gamma", "\xCE\xB3"},
+      {"delta", "\xCE\xB4"}, {"epsilon", "\xCE\xB5"}, {"varepsilon", "\xCE\xB5"},
+      {"zeta", "\xCE\xB6"}, {"eta", "\xCE\xB7"}, {"theta", "\xCE\xB8"},
+      {"vartheta", "\xCF\x91"}, {"iota", "\xCE\xB9"}, {"kappa", "\xCE\xBA"},
+      {"lambda", "\xCE\xBB"}, {"mu", "\xCE\xBC"}, {"nu", "\xCE\xBD"},
+      {"xi", "\xCE\xBE"}, {"pi", "\xCF\x80"}, {"varpi", "\xCF\x96"},
+      {"rho", "\xCF\x81"}, {"varrho", "\xCF\xB1"}, {"sigma", "\xCF\x83"},
+      {"varsigma", "\xCF\x82"}, {"tau", "\xCF\x84"}, {"upsilon", "\xCF\x85"},
+      {"phi", "\xCF\x86"}, {"varphi", "\xCF\x86"}, {"chi", "\xCF\x87"},
+      {"psi", "\xCF\x88"}, {"omega", "\xCF\x89"},
+      {"Gamma", "\xCE\x93"}, {"Delta", "\xCE\x94"}, {"Theta", "\xCE\x98"},
+      {"Lambda", "\xCE\x9B"}, {"Xi", "\xCE\x9E"}, {"Pi", "\xCE\xA0"},
+      {"Sigma", "\xCE\xA3"}, {"Upsilon", "\xCE\xA5"}, {"Phi", "\xCE\xA6"},
+      {"Psi", "\xCE\xA8"}, {"Omega", "\xCE\xA9"},
+      {"pm", "\xC2\xB1"}, {"mp", "\xE2\x88\x93"}, {"times", "\xC3\x97"},
+      {"div", "\xC3\xB7"}, {"cdot", "\xC2\xB7"}, {"ast", "\xE2\x88\x97"},
+      {"star", "\xE2\x8B\x86"}, {"circ", "\xE2\x88\x98"}, {"bullet", "\xE2\x80\xA2"},
+      {"oplus", "\xE2\x8A\x95"}, {"otimes", "\xE2\x8A\x97"},
+      {"leq", "\xE2\x89\xA4"}, {"le", "\xE2\x89\xA4"}, {"geq", "\xE2\x89\xA5"},
+      {"ge", "\xE2\x89\xA5"}, {"neq", "\xE2\x89\xA0"}, {"ne", "\xE2\x89\xA0"},
+      {"approx", "\xE2\x89\x88"}, {"equiv", "\xE2\x89\xA1"}, {"sim", "\xE2\x88\xBC"},
+      {"simeq", "\xE2\x89\x83"}, {"cong", "\xE2\x89\x85"}, {"propto", "\xE2\x88\x9D"},
+      {"ll", "\xE2\x89\xAA"}, {"gg", "\xE2\x89\xAB"},
+      {"infty", "\xE2\x88\x9E"}, {"partial", "\xE2\x88\x82"}, {"nabla", "\xE2\x88\x87"},
+      {"forall", "\xE2\x88\x80"}, {"exists", "\xE2\x88\x83"}, {"neg", "\xC2\xAC"},
+      {"in", "\xE2\x88\x88"}, {"notin", "\xE2\x88\x89"}, {"ni", "\xE2\x88\x8B"},
+      {"subset", "\xE2\x8A\x82"}, {"subseteq", "\xE2\x8A\x86"},
+      {"supset", "\xE2\x8A\x83"}, {"supseteq", "\xE2\x8A\x87"},
+      {"cup", "\xE2\x88\xAA"}, {"cap", "\xE2\x88\xA9"}, {"emptyset", "\xE2\x88\x85"},
+      {"varnothing", "\xE2\x88\x85"},
+      {"to", "\xE2\x86\x92"}, {"rightarrow", "\xE2\x86\x92"},
+      {"leftarrow", "\xE2\x86\x90"}, {"leftrightarrow", "\xE2\x86\x94"},
+      {"Rightarrow", "\xE2\x87\x92"}, {"Leftarrow", "\xE2\x87\x90"},
+      {"Leftrightarrow", "\xE2\x87\x94"}, {"mapsto", "\xE2\x86\xA6"},
+      {"ldots", "\xE2\x80\xA6"}, {"cdots", "\xE2\x8B\xAF"}, {"dots", "\xE2\x80\xA6"},
+      {"vdots", "\xE2\x8B\xAE"}, {"ddots", "\xE2\x8B\xB1"},
+      {"angle", "\xE2\x88\xA0"}, {"perp", "\xE2\x8A\xA5"}, {"parallel", "\xE2\x88\xA5"},
+      {"therefore", "\xE2\x88\xB4"}, {"because", "\xE2\x88\xB5"},
+      {"prime", "\xE2\x80\xB2"}, {"degree", "\xC2\xB0"},
+      {"{", "{"}, {"}", "}"}, {"%", "%"}, {"&", "&"}, {"_", "_"}, {",", " "},
+      {";", " "}, {":", " "}, {" ", " "}, {"quad", "  "}, {"qquad", "    "},
+  };
+  for (const auto& kv : kSyms) {
+    if (cmd == kv.first) return kv.second;
+  }
+  return {};
+}
+
+class LatexToOmmlParser {
+ public:
+  explicit LatexToOmmlParser(const std::string& src) : s_(src) {}
+
+  std::string parseSequence(int depth = 0, const std::string& stopCmd = "") {
+    if (depth > 24) return {};
+    std::string out;
+    while (pos_ < s_.size()) {
+      skipWs();
+      if (pos_ >= s_.size()) break;
+      if (s_[pos_] == '}' || s_[pos_] == ']') break;
+      if (!stopCmd.empty() && s_[pos_] == '\\') {
+        const size_t saved = pos_;
+        const std::string cmd = readCommand();
+        if (cmd == stopCmd) return out;
+        pos_ = saved;
+      }
+      if (s_[pos_] == '&') break;
+      if (pos_ + 1 < s_.size() && s_[pos_] == '\\' && s_[pos_ + 1] == '\\') break;
+
+      std::string atom = parseAtom(depth + 1);
+      if (atom.empty()) continue;
+
+      std::string subXml, supXml;
+      for (int k = 0; k < 2; ++k) {
+        skipWs();
+        if (pos_ < s_.size() && s_[pos_] == '_' && subXml.empty()) {
+          ++pos_;
+          subXml = parseArgOrAtom(depth + 1);
+        } else if (pos_ < s_.size() && s_[pos_] == '^' && supXml.empty()) {
+          ++pos_;
+          supXml = parseArgOrAtom(depth + 1);
+        } else {
+          break;
+        }
+      }
+      if (!subXml.empty() && !supXml.empty()) {
+        out += "<m:sSubSup><m:e>" + atom + "</m:e><m:sub>" + subXml + "</m:sub><m:sup>" +
+               supXml + "</m:sup></m:sSubSup>";
+      } else if (!supXml.empty()) {
+        out += "<m:sSup><m:e>" + atom + "</m:e><m:sup>" + supXml + "</m:sup></m:sSup>";
+      } else if (!subXml.empty()) {
+        out += "<m:sSub><m:e>" + atom + "</m:e><m:sub>" + subXml + "</m:sub></m:sSub>";
+      } else {
+        out += atom;
+      }
+    }
+    return out;
+  }
+
+ private:
+  void skipWs() {
+    while (pos_ < s_.size() && static_cast<unsigned char>(s_[pos_]) <= ' ') ++pos_;
+  }
+
+  std::string readCommand() {
+    if (pos_ >= s_.size() || s_[pos_] != '\\') return {};
+    ++pos_;
+    if (pos_ >= s_.size()) return {};
+    if (!std::isalpha(static_cast<unsigned char>(s_[pos_]))) {
+      return std::string(1, s_[pos_++]);
+    }
+    const size_t start = pos_;
+    while (pos_ < s_.size() && std::isalpha(static_cast<unsigned char>(s_[pos_]))) ++pos_;
+    return s_.substr(start, pos_ - start);
+  }
+
+  std::string readBracedRaw() {
+    skipWs();
+    if (pos_ >= s_.size() || s_[pos_] != '{') return {};
+    ++pos_;
+    int depth = 1;
+    const size_t start = pos_;
+    while (pos_ < s_.size() && depth > 0) {
+      if (s_[pos_] == '\\' && pos_ + 1 < s_.size()) {
+        pos_ += 2;
+        continue;
+      }
+      if (s_[pos_] == '{') ++depth;
+      else if (s_[pos_] == '}') --depth;
+      ++pos_;
+    }
+    const size_t end = (depth == 0 && pos_ > start) ? (pos_ - 1) : pos_;
+    return s_.substr(start, end - start);
+  }
+
+  std::string parseArgOrAtom(int depth) {
+    skipWs();
+    if (pos_ >= s_.size()) return {};
+    if (s_[pos_] == '{') {
+      ++pos_;
+      std::string inner = parseSequence(depth + 1);
+      if (pos_ < s_.size() && s_[pos_] == '}') ++pos_;
+      return inner;
+    }
+    return parseAtom(depth + 1);
+  }
+
+  std::string parseAtom(int depth) {
+    skipWs();
+    if (pos_ >= s_.size() || depth > 24) return {};
+    const char ch = s_[pos_];
+    if (ch == '{') {
+      ++pos_;
+      std::string inner = parseSequence(depth + 1);
+      if (pos_ < s_.size() && s_[pos_] == '}') ++pos_;
+      return inner;
+    }
+    if (ch == '\\') {
+      const std::string cmd = readCommand();
+      if (cmd == "frac" || cmd == "dfrac" || cmd == "tfrac") {
+        const std::string num = parseArgOrAtom(depth + 1);
+        const std::string den = parseArgOrAtom(depth + 1);
+        return "<m:f><m:num>" + num + "</m:num><m:den>" + den + "</m:den></m:f>";
+      }
+      if (cmd == "sqrt") {
+        skipWs();
+        std::string degXml;
+        if (pos_ < s_.size() && s_[pos_] == '[') {
+          ++pos_;
+          degXml = parseSequence(depth + 1);
+          if (pos_ < s_.size() && s_[pos_] == ']') ++pos_;
+        }
+        const std::string body = parseArgOrAtom(depth + 1);
+        if (degXml.empty()) {
+          return "<m:rad><m:radPr><m:degHide m:val=\"1\"/></m:radPr><m:deg/><m:e>" + body +
+                 "</m:e></m:rad>";
+        }
+        return "<m:rad><m:deg>" + degXml + "</m:deg><m:e>" + body + "</m:e></m:rad>";
+      }
+      if (cmd == "sum" || cmd == "prod" || cmd == "int" || cmd == "iint" || cmd == "oint" ||
+          cmd == "bigcup" || cmd == "bigcap") {
+        std::string sym = "\xE2\x88\x91";
+        if (cmd == "prod") sym = "\xE2\x88\x8F";
+        else if (cmd == "int") sym = "\xE2\x88\xAB";
+        else if (cmd == "iint") sym = "\xE2\x88\xAC";
+        else if (cmd == "oint") sym = "\xE2\x88\xAE";
+        else if (cmd == "bigcup") sym = "\xE2\x8B\x83";
+        else if (cmd == "bigcap") sym = "\xE2\x8B\x82";
+        std::string subXml, supXml;
+        for (int k = 0; k < 2; ++k) {
+          skipWs();
+          if (pos_ < s_.size() && s_[pos_] == '_' && subXml.empty()) {
+            ++pos_;
+            subXml = parseArgOrAtom(depth + 1);
+          } else if (pos_ < s_.size() && s_[pos_] == '^' && supXml.empty()) {
+            ++pos_;
+            supXml = parseArgOrAtom(depth + 1);
+          } else {
+            break;
+          }
+        }
+        return "<m:nary><m:naryPr><m:chr m:val=\"" + ooxml::xmlEscape(sym) + "\"/>" +
+               (subXml.empty() ? "<m:subHide m:val=\"1\"/>" : "") +
+               (supXml.empty() ? "<m:supHide m:val=\"1\"/>" : "") +
+               "</m:naryPr><m:sub>" + subXml + "</m:sub><m:sup>" + supXml +
+               "</m:sup><m:e/></m:nary>";
+      }
+      if (cmd == "left") {
+        skipWs();
+        std::string openDelim = "(";
+        if (pos_ < s_.size()) {
+          if (s_[pos_] == '\\') openDelim = readCommand();
+          else openDelim = std::string(1, s_[pos_++]);
+        }
+        if (openDelim == ".") openDelim.clear();
+        const std::string inner = parseSequence(depth + 1, "right");
+        skipWs();
+        std::string closeDelim = ")";
+        if (pos_ < s_.size()) {
+          if (s_[pos_] == '\\') closeDelim = readCommand();
+          else closeDelim = std::string(1, s_[pos_++]);
+        }
+        if (closeDelim == ".") closeDelim.clear();
+        return "<m:d><m:dPr><m:begChr m:val=\"" + ooxml::xmlEscape(openDelim) +
+               "\"/><m:endChr m:val=\"" + ooxml::xmlEscape(closeDelim) +
+               "\"/></m:dPr><m:e>" + inner + "</m:e></m:d>";
+      }
+      if (cmd == "right" || cmd == "limits" || cmd == "nolimits" || cmd == "displaystyle" ||
+          cmd == "textstyle" || cmd == "scriptstyle" || cmd == "big" || cmd == "Big" ||
+          cmd == "bigg" || cmd == "Bigg" || cmd == "!" || cmd == "hspace" || cmd == "vspace") {
+        if (cmd == "hspace" || cmd == "vspace") (void)readBracedRaw();
+        return {};
+      }
+      if (cmd == "text" || cmd == "mathrm" || cmd == "textrm" || cmd == "operatorname") {
+        const std::string raw = readBracedRaw();
+        return ommlRun(raw, true);
+      }
+      if (cmd == "mathbf" || cmd == "boldsymbol" || cmd == "mathbb" || cmd == "mathcal" ||
+          cmd == "mathit" || cmd == "mathsf") {
+        return parseArgOrAtom(depth + 1);
+      }
+      if (cmd == "hat" || cmd == "bar" || cmd == "vec" || cmd == "tilde" || cmd == "dot" ||
+          cmd == "overline") {
+        const std::string body = parseArgOrAtom(depth + 1);
+        if (cmd == "bar" || cmd == "overline") {
+          return "<m:bar><m:barPr><m:pos m:val=\"top\"/></m:barPr><m:e>" + body + "</m:e></m:bar>";
+        }
+        std::string acc = "\xCC\x82";
+        if (cmd == "vec") acc = "\xE2\x83\x97";
+        else if (cmd == "tilde") acc = "\xCC\x83";
+        else if (cmd == "dot") acc = "\xCC\x87";
+        return "<m:acc><m:accPr><m:chr m:val=\"" + acc + "\"/></m:accPr><m:e>" + body +
+               "</m:e></m:acc>";
+      }
+      if (cmd == "begin") {
+        const std::string env = readBracedRaw();
+        if (env == "array") (void)readBracedRaw();
+        std::vector<std::vector<std::string>> rows;
+        std::vector<std::string> curRow;
+        while (pos_ < s_.size()) {
+          curRow.push_back(parseSequence(depth + 1, "end"));
+          skipWs();
+          if (pos_ < s_.size() && s_[pos_] == '&') {
+            ++pos_;
+            continue;
+          }
+          if (pos_ + 1 < s_.size() && s_[pos_] == '\\' && s_[pos_ + 1] == '\\') {
+            pos_ += 2;
+            rows.push_back(std::move(curRow));
+            curRow.clear();
+            continue;
+          }
+          (void)readBracedRaw();
+          if (!curRow.empty()) rows.push_back(std::move(curRow));
+          break;
+        }
+        if (rows.empty()) return {};
+        size_t maxCols = 1;
+        for (const auto& r : rows) maxCols = std::max(maxCols, r.size());
+        std::string mXml = "<m:m><m:mPr><m:mcs><m:mc><m:mcPr><m:count m:val=\"" +
+                           std::to_string(maxCols) +
+                           "\"/><m:mcJc m:val=\"center\"/></m:mcPr></m:mc></m:mcs></m:mPr>";
+        for (const auto& r : rows) {
+          mXml += "<m:mr>";
+          for (size_t c = 0; c < maxCols; ++c) {
+            mXml += "<m:e>" + (c < r.size() ? r[c] : std::string()) + "</m:e>";
+          }
+          mXml += "</m:mr>";
+        }
+        mXml += "</m:m>";
+        if (env == "pmatrix") {
+          return "<m:d><m:dPr><m:begChr m:val=\"(\"/><m:endChr m:val=\")\"/></m:dPr><m:e>" +
+                 mXml + "</m:e></m:d>";
+        }
+        if (env == "bmatrix") {
+          return "<m:d><m:dPr><m:begChr m:val=\"[\"/><m:endChr m:val=\"]\"/></m:dPr><m:e>" +
+                 mXml + "</m:e></m:d>";
+        }
+        if (env == "cases") {
+          return "<m:d><m:dPr><m:begChr m:val=\"{\"/><m:endChr m:val=\"\"/></m:dPr><m:e>" +
+                 mXml + "</m:e></m:d>";
+        }
+        return mXml;
+      }
+      const std::string sym = mapLatexSymbol(cmd);
+      if (!sym.empty()) return ommlRun(sym);
+      return ommlRun(cmd, true);
+    }
+
+    if (std::isdigit(static_cast<unsigned char>(ch))) {
+      const size_t start = pos_;
+      while (pos_ < s_.size() &&
+             (std::isdigit(static_cast<unsigned char>(s_[pos_])) || s_[pos_] == '.')) {
+        ++pos_;
+      }
+      return ommlRun(s_.substr(start, pos_ - start));
+    }
+    const size_t start = pos_;
+    const unsigned char b0 = static_cast<unsigned char>(s_[pos_]);
+    if (b0 < 0x80) ++pos_;
+    else if ((b0 & 0xE0) == 0xC0 && pos_ + 1 < s_.size()) pos_ += 2;
+    else if ((b0 & 0xF0) == 0xE0 && pos_ + 2 < s_.size()) pos_ += 3;
+    else if ((b0 & 0xF8) == 0xF0 && pos_ + 3 < s_.size()) pos_ += 4;
+    else ++pos_;
+    return ommlRun(s_.substr(start, pos_ - start));
+  }
+
+  const std::string& s_;
+  size_t pos_ = 0;
+};
+
+std::string stripOuterFormulaDelimiters(std::string s) {
+  auto trim = [](std::string& x) {
+    size_t a = 0, b = x.size();
+    while (a < b && static_cast<unsigned char>(x[a]) <= ' ') ++a;
+    while (b > a && static_cast<unsigned char>(x[b - 1]) <= ' ') --b;
+    x = x.substr(a, b - a);
+  };
+  trim(s);
+  if (s.size() >= 4 && s.compare(0, 2, "$$") == 0 && s.compare(s.size() - 2, 2, "$$") == 0) {
+    s = s.substr(2, s.size() - 4);
+    trim(s);
+  } else if (s.size() >= 4 && s.compare(0, 2, "\\[") == 0 &&
+             s.compare(s.size() - 2, 2, "\\]") == 0) {
+    s = s.substr(2, s.size() - 4);
+    trim(s);
+  } else if (s.size() >= 2 && s.front() == '$' && s.back() == '$') {
+    s = s.substr(1, s.size() - 2);
+    trim(s);
+  } else if (s.size() >= 2 && s.front() == '[' && s.back() == ']') {
+    s = s.substr(1, s.size() - 2);
+    trim(s);
+  }
+  return s;
+}
+
+std::string buildOmmlFormulaParagraphXml(const std::string& rawLatex, bool display) {
+  const std::string cleaned = stripOuterFormulaDelimiters(ooxml::sanitizeXmlText(rawLatex));
+  if (cleaned.empty()) return {};
+  LatexToOmmlParser parser(cleaned);
+  std::string body = parser.parseSequence();
+  if (body.empty()) body = ommlRun(cleaned, true);
+
+  std::string xml = "<w:p><w:pPr>";
+  if (display) {
+    xml += "<w:jc w:val=\"center\"/><w:spacing w:before=\"100\" w:after=\"100\"/>";
+  } else {
+    xml += "<w:spacing w:before=\"40\" w:after=\"40\"/>";
+  }
+  xml += "</w:pPr>";
+  if (display) {
+    xml += "<m:oMathPara xmlns:m=\"http://schemas.openxmlformats.org/officeDocument/2006/math\">"
+           "<m:oMath>" + body + "</m:oMath></m:oMathPara>";
+  } else {
+    xml += "<m:oMath xmlns:m=\"http://schemas.openxmlformats.org/officeDocument/2006/math\">" +
+           body + "</m:oMath>";
+  }
+  xml += "</w:p>";
+  return xml;
+}
+
 }  // namespace
 
 DocWriteStats writeRichDocx(const std::string& outPath, const RichDocument& doc) {
@@ -752,6 +1147,20 @@ DocWriteStats writeRichDocx(const std::string& outPath, const RichDocument& doc)
           ++stats.editableCharts;
         } else if (!ch.fallbackPng.empty()) {
           appendImageBytes(ch.fallbackPng, ch.widthIn, ch.heightIn, ch.title);
+        }
+        break;
+      }
+
+      case DocBlock::Kind::Formula: {
+        const std::string ommlXml =
+            buildOmmlFormulaParagraphXml(blk.formula.latex, blk.formula.display);
+        if (!ommlXml.empty()) {
+          if (!md.AppendRawBodyXml(ommlXml)) {
+            throw std::runtime_error("写入 Word 数学公式 OMML 节点失败");
+          }
+          ++stats.formulas;
+        } else if (!blk.formula.fallbackPng.empty()) {
+          appendImageBytes(blk.formula.fallbackPng, blk.formula.widthIn, blk.formula.heightIn, "");
         }
         break;
       }

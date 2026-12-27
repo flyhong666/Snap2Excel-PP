@@ -69,8 +69,16 @@ struct Args {
   bool docMode = false;         // complex PDF/image -> rich Word (.docx)
   bool editableCharts = true;   // attempt chart data -> native editable Word chart in --doc mode
   bool useDocOri = true;        // use PP-LCNet_x1_0_doc_ori when present
-  bool useLayout = true;        // use PP-DocLayout_plus-L when present
+  bool useLayout = true;        // use PP-DocLayoutV4 / PP-DocLayout_plus-L when present
   bool useSlaNext = true;       // use SLANeXt_wired / SLANeXt_wireless when present
+  bool preferDeepLearning = true;  // full DL-first suite (UVDoc, textline_ori, WiredLineUNet, SuperRes, LaMa, FormulaNet)
+  bool useUvdoc = true;
+  bool useTextlineOri = true;
+  bool useWiredLineSeg = true;
+  bool useSuperRes = true;
+  bool useWatermarkDet = true;
+  bool useLama = true;
+  bool useFormulaRec = true;
   bool showHelp = false;
   bool showVersion = false;
   std::string unknownFlag;      // first unrecognized option starting with '-'
@@ -119,6 +127,14 @@ Args parseArgs(int argc, char** argv) {
     else if (s == "--no-layout") a.useLayout = false;
     else if (s == "--no-slanext") a.useSlaNext = false;
     else if (s == "--wireless-slanext") a.useSlaNext = true;
+    else if (s == "--no-dl" || s == "--legacy-cv") a.preferDeepLearning = false;
+    else if (s == "--no-uvdoc") a.useUvdoc = false;
+    else if (s == "--no-textline-ori") a.useTextlineOri = false;
+    else if (s == "--no-wired-unet") a.useWiredLineSeg = false;
+    else if (s == "--no-superres") a.useSuperRes = false;
+    else if (s == "--no-watermark-det") a.useWatermarkDet = false;
+    else if (s == "--no-lama") a.useLama = false;
+    else if (s == "--no-formula") a.useFormulaRec = false;
     else if (s == "--algorithm" && i + 1 < argc) a.algorithm = argv[++i];
     else if (s == "--rec-tier" && i + 1 < argc) a.recTier = argv[++i];
     else if (s == "--high-acc-rec" && i + 1 < argc) a.highAccRec = tr::fromActiveCodePage(argv[++i]);
@@ -478,19 +494,59 @@ int main(int argc, char** argv) {
     dirs.tableCls = joinPath(args.models, "PP-LCNet_x1_0_table_cls");
     dirs.wiredCell = joinPath(args.models, "RT-DETR-L_wired_table_cell_det");
     dirs.wirelessCell = joinPath(args.models, "RT-DETR-L_wireless_table_cell_det");
+    dirs.preferDeepLearning = args.preferDeepLearning;
+    auto hasOnnxOnly = [&](const std::string& dir) {
+      const DWORD attr = GetFileAttributesW(tr::widenUtf8(joinPath(dir, "model.onnx")).c_str());
+      return attr != INVALID_FILE_ATTRIBUTES && (attr & FILE_ATTRIBUTE_DIRECTORY) == 0;
+    };
     if (args.useDocOri) {
       const std::string p = joinPath(args.models, "PP-LCNet_x1_0_doc_ori");
       if (args.autoDownload || hasModelReady(p)) dirs.docOri = p;
     }
     if (args.useLayout) {
-      const std::string p = joinPath(args.models, "PP-DocLayout_plus-L");
-      if (args.autoDownload || hasModelReady(p)) dirs.layoutDet = p;
+      const std::string pv4 = joinPath(args.models, "PP-DocLayoutV4");
+      const std::string pplus = joinPath(args.models, "PP-DocLayout_plus-L");
+      if (hasModelReady(pv4) || (args.autoDownload && !hasModelReady(pplus))) {
+        dirs.layoutDet = pv4;
+      } else if (args.autoDownload || hasModelReady(pplus)) {
+        dirs.layoutDet = pplus;
+      }
     }
     if (args.useSlaNext) {
       const std::string pw = joinPath(args.models, "SLANeXt_wired");
       const std::string pwl = joinPath(args.models, "SLANeXt_wireless");
       if (args.autoDownload || hasModelReady(pw)) dirs.wiredStructure = pw;
       if (args.autoDownload || hasModelReady(pwl)) dirs.wirelessStructure = pwl;
+    }
+    if (args.preferDeepLearning) {
+      if (args.useUvdoc) {
+        const std::string p = joinPath(args.models, "UVDoc");
+        if (hasModelReady(p)) dirs.uvdoc = p;
+      }
+      if (args.useTextlineOri) {
+        const std::string p = joinPath(args.models, "PP-LCNet_x1_0_textline_ori");
+        if (args.autoDownload || hasModelReady(p)) dirs.textlineOri = p;
+      }
+      if (args.useWiredLineSeg) {
+        const std::string p = joinPath(args.models, "WiredLineUNet");
+        if (args.autoDownload || hasOnnxOnly(p)) dirs.wiredLineSeg = p;
+      }
+      if (args.useSuperRes) {
+        const std::string p = joinPath(args.models, "RealESRGAN_x4v3");
+        if (hasOnnxOnly(p)) dirs.superRes = p;
+      }
+      if (args.useWatermarkDet) {
+        const std::string p = joinPath(args.models, "WatermarkDet_YOLO11");
+        if (hasOnnxOnly(p)) dirs.watermarkDet = p;
+      }
+      if (args.useLama) {
+        const std::string p = joinPath(args.models, "LaMa");
+        if (hasOnnxOnly(p)) dirs.lama = p;
+      }
+      if (args.useFormulaRec) {
+        const std::string p = joinPath(args.models, "PP-FormulaNet_plus-M");
+        if (hasModelReady(p)) dirs.formulaRec = p;
+      }
     }
     if (!args.highAccRec.empty()) {
       dirs.highAccRec = args.highAccRec;
@@ -631,8 +687,9 @@ int main(int argc, char** argv) {
         const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(
                             std::chrono::steady_clock::now() - t0)
                             .count();
-        std::printf("docx ok (%lld ms) paragraphs=%d tables=%d charts=%d images=%d -> %s\n",
-                    (long long)ms, st.paragraphs, st.tables, st.editableCharts, st.images, outPath.c_str());
+        std::printf("docx ok (%lld ms) paragraphs=%d tables=%d charts=%d formulas=%d images=%d -> %s\n",
+                    (long long)ms, st.paragraphs, st.tables, st.editableCharts, st.formulas, st.images,
+                    outPath.c_str());
         ++ok;
       } catch (const std::exception& e) {
         std::fprintf(stderr, "转 Word 失败（%s）：%s\n", input.c_str(), e.what());

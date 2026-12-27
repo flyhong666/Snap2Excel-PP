@@ -76,6 +76,8 @@ struct AppConfig {
   std::vector<Choice> structure, det, rec, ocrSources, tableAlgorithms;
   std::string auxTableCls, auxCellWired, auxCellWireless;
   std::string auxDocOri, auxLayoutDet;
+  std::string auxUvdoc, auxTextlineOri, auxWiredLineSeg;
+  std::string auxSuperRes, auxWatermarkDet, auxLama, auxFormulaRec;
 };
 
 // Load the effective config/manifest: a valid file next to the exe if present and at
@@ -93,6 +95,8 @@ std::wstring exeDir();
 
 // True when modelsDir\<dir> already holds model.onnx + inference.yml.
 bool modelDirReady(const std::wstring& modelsDir, const std::string& dir);
+bool modelDirReadyForSpec(const ModelCatalog& cat, const std::wstring& modelsDir,
+                          const std::string& id);
 
 // Progress callback: percent of the current archive (0..100, or -1 for an
 // indeterminate stage) plus a human-readable stage label.

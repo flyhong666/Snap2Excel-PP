@@ -737,8 +737,36 @@ std::vector<OfflineModelItem> listOfflineModelItems(const AppConfig& cfg,
             OfflineModelGroup::Aux, true);
   }
   if (!cfg.auxLayoutDet.empty()) {
-    addOnnx(cfg.auxLayoutDet, L"版面区域检测 · " + widenUtf8(cfg.auxLayoutDet),
+    addOnnx(cfg.auxLayoutDet, L"版面与阅读顺序检测 · " + widenUtf8(cfg.auxLayoutDet),
             OfflineModelGroup::Aux, true);
+  }
+  if (!cfg.auxUvdoc.empty()) {
+    addOnnx(cfg.auxUvdoc, L"文档弯曲矫正 · " + widenUtf8(cfg.auxUvdoc),
+            OfflineModelGroup::Aux, true);
+  }
+  if (!cfg.auxTextlineOri.empty()) {
+    addOnnx(cfg.auxTextlineOri, L"文本行方向分类 · " + widenUtf8(cfg.auxTextlineOri),
+            OfflineModelGroup::Aux, true);
+  }
+  if (!cfg.auxWiredLineSeg.empty()) {
+    addOnnx(cfg.auxWiredLineSeg, L"表格框线神经网络分割 · " + widenUtf8(cfg.auxWiredLineSeg),
+            OfflineModelGroup::Aux, true);
+  }
+  if (!cfg.auxSuperRes.empty()) {
+    addOnnx(cfg.auxSuperRes, L"低清文本超分辨率 · " + widenUtf8(cfg.auxSuperRes),
+            OfflineModelGroup::Aux, true);
+  }
+  if (!cfg.auxWatermarkDet.empty()) {
+    addOnnx(cfg.auxWatermarkDet, L"水印区域神经网络检测 · " + widenUtf8(cfg.auxWatermarkDet),
+            OfflineModelGroup::Aux, true);
+  }
+  if (!cfg.auxLama.empty()) {
+    addOnnx(cfg.auxLama, L"LaMa 深度学习修复/消除 · " + widenUtf8(cfg.auxLama),
+            OfflineModelGroup::Aux, false);
+  }
+  if (!cfg.auxFormulaRec.empty()) {
+    addOnnx(cfg.auxFormulaRec, L"数学公式识别 (LaTeX/OMML) · " + widenUtf8(cfg.auxFormulaRec),
+            OfflineModelGroup::Aux, false);
   }
 
   // Include any additional ONNX models declared in models.json not listed in config.json.
@@ -778,6 +806,11 @@ OfflinePlan planOfflineBundle(const AppConfig& cfg, const ModelCatalog& cat,
   auto addSelfEnhancementModels = [&]() {
     pushUnique(plan.onnxModelIds, cfg.auxDocOri);
     pushUnique(plan.onnxModelIds, cfg.auxLayoutDet);
+    pushUnique(plan.onnxModelIds, cfg.auxUvdoc);
+    pushUnique(plan.onnxModelIds, cfg.auxTextlineOri);
+    pushUnique(plan.onnxModelIds, cfg.auxWiredLineSeg);
+    pushUnique(plan.onnxModelIds, cfg.auxSuperRes);
+    pushUnique(plan.onnxModelIds, cfg.auxWatermarkDet);
     if (findModelSpec(cat, "SLANeXt_wired")) pushUnique(plan.onnxModelIds, "SLANeXt_wired");
     if (findModelSpec(cat, "SLANeXt_wireless")) pushUnique(plan.onnxModelIds, "SLANeXt_wireless");
   };
@@ -797,6 +830,8 @@ OfflinePlan planOfflineBundle(const AppConfig& cfg, const ModelCatalog& cat,
     plan.includeVlm = false;
   } else if (preset == OfflineModelPreset::FullWithVlm) {
     addRecommendedOcr();
+    pushUnique(plan.onnxModelIds, cfg.auxLama);
+    pushUnique(plan.onnxModelIds, cfg.auxFormulaRec);
     plan.includeVlm = true;
   } else if (preset == OfflineModelPreset::CurrentSelection) {
     const bool isVlmAlg = (sel.tableAlgorithm == 2 || sel.tableAlgorithm == 3);
@@ -924,24 +959,38 @@ OfflineBuildResult buildOfflineBundle(const AppConfig& cfg, const ModelCatalog& 
     const ModelSpec* spec = findModelSpec(cat, id);
     const std::string dir = spec ? spec->dir : id;
     const std::wstring base = req.modelsDirectory + L"\\" + widenUtf8(dir);
-    const std::wstring onnxPath = base + L"\\model.onnx";
-    const std::wstring ymlPath = base + L"\\inference.yml";
-    if (!fileExistsSafe(onnxPath) || !fileExistsSafe(ymlPath)) {
+    if (!modelDirReadyForSpec(cat, req.modelsDirectory, id)) {
       res.error = L"模型文件不完整：" + widenUtf8(dir);
       return res;
     }
-    BundleEntry eOnnx;
-    eOnnx.srcPath = onnxPath;
-    eOnnx.relPath = "models/" + dir + "/model.onnx";
-    eOnnx.size = fileSizeSafe(onnxPath);
-    eOnnx.storeOnly = true;
-    entries.push_back(std::move(eOnnx));
-
-    BundleEntry eYml;
-    eYml.srcPath = ymlPath;
-    eYml.relPath = "models/" + dir + "/inference.yml";
-    eYml.size = fileSizeSafe(ymlPath);
-    entries.push_back(std::move(eYml));
+    if (spec && !spec->files.empty()) {
+      for (const auto& f : spec->files) {
+        const std::wstring fPath = base + L"\\" + widenUtf8(f.name);
+        if (!fileExistsSafe(fPath)) continue;
+        BundleEntry e;
+        e.srcPath = fPath;
+        e.relPath = "models/" + dir + "/" + f.name;
+        e.size = fileSizeSafe(fPath);
+        e.storeOnly = endsWithI(widenUtf8(f.name), L".onnx");
+        entries.push_back(std::move(e));
+      }
+    } else {
+      const std::wstring onnxPath = base + L"\\model.onnx";
+      const std::wstring ymlPath = base + L"\\inference.yml";
+      BundleEntry eOnnx;
+      eOnnx.srcPath = onnxPath;
+      eOnnx.relPath = "models/" + dir + "/model.onnx";
+      eOnnx.size = fileSizeSafe(onnxPath);
+      eOnnx.storeOnly = true;
+      entries.push_back(std::move(eOnnx));
+      if (fileExistsSafe(ymlPath)) {
+        BundleEntry eYml;
+        eYml.srcPath = ymlPath;
+        eYml.relPath = "models/" + dir + "/inference.yml";
+        eYml.size = fileSizeSafe(ymlPath);
+        entries.push_back(std::move(eYml));
+      }
+    }
   }
 
   std::wstring vlmModelName, vlmMmprojName;

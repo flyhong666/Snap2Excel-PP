@@ -1,5 +1,5 @@
 {
-  "version": 5,
+  "version": 6,
   "url_template": "https://paddle-model-ecology.bj.bcebos.com/paddlex/official_inference_model/paddle3.0.0/{name}_infer.tar",
   "models": [
     {
@@ -374,7 +374,6 @@
       "dir": "PP-DocLayout_plus-L",
       "type": "aux",
       "display": "PP-DocLayout_plus-L",
-      "default": true,
       "files": [
         {
           "name": "model.onnx",
@@ -387,6 +386,154 @@
           "url": "https://www.modelscope.cn/api/v1/models/x5005x/Snap2Excel-PP-ONNX/repo?Revision=master&FilePath=PP-DocLayout_plus-L/inference.yml",
           "size": 1838,
           "sha256": "d60f782a16f96afb27e8280399899a94c3e9ffc694ffb2f913ea00af1c522f1e"
+        }
+      ]
+    },
+    {
+      "id": "PP-DocLayoutV4",
+      "dir": "PP-DocLayoutV4",
+      "type": "aux",
+      "display": "PP-DocLayoutV4 (版面与阅读顺序)",
+      "default": true,
+      "files": [
+        {
+          "name": "model.onnx",
+          "url": "https://www.modelscope.cn/api/v1/models/x5005x/Snap2Excel-PP-ONNX/repo?Revision=master&FilePath=PP-DocLayoutV4/model.onnx",
+          "size": 136832715,
+          "sha256": "47e158c877ba082674a00463e01a52aa84917f3ba5a2c77731688c85eb4b6e75"
+        },
+        {
+          "name": "inference.yml",
+          "url": "https://www.modelscope.cn/api/v1/models/x5005x/Snap2Excel-PP-ONNX/repo?Revision=master&FilePath=PP-DocLayoutV4/inference.yml",
+          "size": 1482,
+          "sha256": "12073ce49d0f7c96fc5ad5ebda2098267913b6b4a21fe453a9085765034ee408"
+        }
+      ]
+    },
+    {
+      "id": "UVDoc",
+      "dir": "UVDoc",
+      "type": "aux",
+      "display": "UVDoc (文档弯曲矫正)",
+      "default": true,
+      "files": [
+        {
+          "name": "model.onnx",
+          "url": "https://www.modelscope.cn/api/v1/models/x5005x/Snap2Excel-PP-ONNX/repo?Revision=master&FilePath=UVDoc/model.onnx",
+          "size": 31684150,
+          "sha256": "54cab30dc2cf347b4f3d6971c833b1c3d84f5ef17280f1f6d15796bff20e63d6"
+        },
+        {
+          "name": "inference.yml",
+          "url": "https://www.modelscope.cn/api/v1/models/x5005x/Snap2Excel-PP-ONNX/repo?Revision=master&FilePath=UVDoc/inference.yml",
+          "size": 330,
+          "sha256": "be83d537b358f3ff87740e77e14a83ee9e9a7bb215c33d091b69e8bd5904fe39"
+        }
+      ]
+    },
+    {
+      "id": "PP-LCNet_x1_0_textline_ori",
+      "dir": "PP-LCNet_x1_0_textline_ori",
+      "type": "aux",
+      "display": "PP-LCNet_x1_0_textline_ori (文本行方向)",
+      "default": true,
+      "files": [
+        {
+          "name": "model.onnx",
+          "url": "https://www.modelscope.cn/api/v1/models/x5005x/Snap2Excel-PP-ONNX/repo?Revision=master&FilePath=PP-LCNet_x1_0_textline_ori/model.onnx",
+          "size": 6777816,
+          "sha256": "38aa97cd4be591e0ad304e659f07ba30d946f27a63315433f6659c69c8778345"
+        },
+        {
+          "name": "inference.yml",
+          "url": "https://www.modelscope.cn/api/v1/models/x5005x/Snap2Excel-PP-ONNX/repo?Revision=master&FilePath=PP-LCNet_x1_0_textline_ori/inference.yml",
+          "size": 735,
+          "sha256": "8d5120d0e1a30a9df7ed46aa9119da3796ed066777089d1c1d705f132d5e90f9"
+        }
+      ]
+    },
+    {
+      "id": "WiredLineUNet",
+      "dir": "WiredLineUNet",
+      "type": "aux",
+      "display": "WiredLineUNet (神经网络框线分割)",
+      "default": true,
+      "files": [
+        {
+          "name": "model.onnx",
+          "url": "https://www.modelscope.cn/api/v1/models/x5005x/Snap2Excel-PP-ONNX/repo?Revision=master&FilePath=WiredLineUNet/model.onnx",
+          "size": 8335007,
+          "sha256": "0ea48d3a17e35ef5c2e498a5e799566073234d39b1079ca21d9f4fafe73c6d20"
+        }
+      ]
+    },
+    {
+      "id": "RealESRGAN_x4v3",
+      "dir": "RealESRGAN_x4v3",
+      "type": "aux",
+      "display": "RealESRGAN_x4v3 (神经网络超分辨率)",
+      "default": true,
+      "files": [
+        {
+          "name": "model.onnx",
+          "url": "https://www.modelscope.cn/api/v1/models/x5005x/Snap2Excel-PP-ONNX/repo?Revision=master&FilePath=RealESRGAN_x4v3/model.onnx",
+          "size": 4871786,
+          "sha256": "bf44aff5d58baa77945f3c090e790e4847d45ee84e28a391b90966e7e48a5b0a"
+        }
+      ]
+    },
+    {
+      "id": "WatermarkDet_YOLO11",
+      "dir": "WatermarkDet_YOLO11",
+      "type": "aux",
+      "display": "WatermarkDet_YOLO11 (神经网络水印检测)",
+      "default": true,
+      "files": [
+        {
+          "name": "model.onnx",
+          "url": "https://www.modelscope.cn/api/v1/models/x5005x/Snap2Excel-PP-ONNX/repo?Revision=master&FilePath=WatermarkDet_YOLO11/model.onnx",
+          "size": 11068970,
+          "sha256": "f3638870eedb2ac4ea202d25da35ac2ae520ba33d572479d1d9cfc671aaa253e"
+        },
+        {
+          "name": "config.json",
+          "url": "https://www.modelscope.cn/api/v1/models/x5005x/Snap2Excel-PP-ONNX/repo?Revision=master&FilePath=WatermarkDet_YOLO11/config.json",
+          "size": 110,
+          "sha256": "1b538463f02b8ff5b6952a4eff633e3dcfd13ce503ec6423b0b3cec5b8a05961"
+        }
+      ]
+    },
+    {
+      "id": "LaMa",
+      "dir": "LaMa",
+      "type": "aux",
+      "display": "LaMa (深度学习图像修复/消除)",
+      "files": [
+        {
+          "name": "model.onnx",
+          "url": "https://www.modelscope.cn/api/v1/models/x5005x/Snap2Excel-PP-ONNX/repo?Revision=master&FilePath=LaMa/model.onnx",
+          "size": 208044816,
+          "sha256": "1faef5301d78db7dda502fe59966957ec4b79dd64e16f03ed96913c7a4eb68d6"
+        }
+      ]
+    },
+    {
+      "id": "PP-FormulaNet_plus-M",
+      "dir": "PP-FormulaNet_plus-M",
+      "type": "aux",
+      "display": "PP-FormulaNet_plus-M (数学公式识别)",
+      "files": [
+        {
+          "name": "model.onnx",
+          "url": "https://www.modelscope.cn/api/v1/models/x5005x/Snap2Excel-PP-ONNX/repo?Revision=master&FilePath=PP-FormulaNet_plus-M/model.onnx",
+          "size": 593915961,
+          "sha256": "71b6d389cf7b857e45252a4b98cfced1a3ffca7bf24d9497d02d052a41d9493b"
+        },
+        {
+          "name": "inference.yml",
+          "url": "https://www.modelscope.cn/api/v1/models/x5005x/Snap2Excel-PP-ONNX/repo?Revision=master&FilePath=PP-FormulaNet_plus-M/inference.yml",
+          "size": 2244564,
+          "sha256": "87b5f3d7f2b2fe553627d77b37f496608ca150ebd0ef62d362591edca47b5538"
         }
       ]
     }

@@ -384,9 +384,18 @@ struct ModelDirs {
   std::string wirelessCell;  // RT-DETR-L_wireless_table_cell_det
   // Optional SelfDeveloped full-model pipeline extensions (empty = fallback to legacy).
   std::string docOri;             // PP-LCNet_x1_0_doc_ori (document orientation)
-  std::string layoutDet;          // PP-DocLayout_plus-L (table region localization / multi-table split)
+  std::string layoutDet;          // PP-DocLayoutV4 / PP-DocLayout_plus-L (layout + reading order)
   std::string wiredStructure;     // SLANeXt_wired (wired table structure)
   std::string wirelessStructure;  // SLANeXt_wireless (wireless table structure)
+  // Full Deep Learning Suite extensions (DL-first with lightweight CV fallback when absent).
+  std::string uvdoc;              // UVDoc (neural document geometric/curve unwarping)
+  std::string textlineOri;        // PP-LCNet_x1_0_textline_ori (0/180 deg text-line orientation)
+  std::string wiredLineSeg;       // WiredLineUNet (neural H/V table grid-line segmentation)
+  std::string superRes;           // RealESRGAN_x4v3 (neural super-resolution for low-res/blurry text)
+  std::string watermarkDet;       // WatermarkDet_YOLO11 (neural watermark/logo detection)
+  std::string lama;               // LaMa (Big-LaMa Fourier-convolution large-mask inpainting)
+  std::string formulaRec;         // PP-FormulaNet_plus-M (neural mathematical formula -> LaTeX)
+  bool preferDeepLearning = true; // Use DL models by default ahead of CV heuristics
 
   // Optional cloud OCR (PP-OCRv5 / PP-OCRv6). When enabled, det/rec are not loaded
   // and the OCR stage calls the PaddleOCR AI Studio API instead.
@@ -438,6 +447,10 @@ struct ModelDirs {
            wiredCell == o.wiredCell && wirelessCell == o.wirelessCell &&
            docOri == o.docOri && layoutDet == o.layoutDet &&
            wiredStructure == o.wiredStructure && wirelessStructure == o.wirelessStructure &&
+           uvdoc == o.uvdoc && textlineOri == o.textlineOri &&
+           wiredLineSeg == o.wiredLineSeg && superRes == o.superRes &&
+           watermarkDet == o.watermarkDet && lama == o.lama &&
+           formulaRec == o.formulaRec && preferDeepLearning == o.preferDeepLearning &&
            useCloudOcr == o.useCloudOcr &&
            useTencentOcr == o.useTencentOcr && tencentVersion == o.tencentVersion &&
            tencentSecretId == o.tencentSecretId && tencentSecretKey == o.tencentSecretKey &&

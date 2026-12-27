@@ -55,6 +55,7 @@ if(EXISTS "${CMAKE_SOURCE_DIR}/third_party/onnxruntime/lib/onnxruntime.lib"
     src/model_fetch.cpp
     src/mirror_fetch.cpp
     src/github_direct.cpp
+    src/dl_models.cpp
     src/recognizer.cpp
     src/mineru_table.cpp
     src/mineru_vlm.cpp

@@ -14,6 +14,7 @@
 #include <string>
 
 #include "cloud_ocr.h"
+#include "dl_models.h"
 #include "image_decode.h"
 #include "logger.h"
 #include "mineru_table.h"
@@ -43,47 +44,54 @@ bool hasStrongWiredGrid(const cv::Mat& bgr) {
   const int h = bgr.rows, w = bgr.cols;
   if (h < 80 || w < 80) return false;
 
-  cv::Mat gray;
-  cv::cvtColor(bgr, gray, cv::COLOR_BGR2GRAY);
-  cv::Mat dark;
-  cv::threshold(gray, dark, 175, 255, cv::THRESH_BINARY_INV);
-
-  const int hk = std::max(40, w / 5);
-  const int vk = std::max(40, h / 5);
   cv::Mat hMask, vMask;
-  cv::morphologyEx(dark, hMask, cv::MORPH_OPEN,
-                   cv::getStructuringElement(cv::MORPH_RECT, cv::Size(hk, 1)));
-  cv::morphologyEx(dark, vMask, cv::MORPH_OPEN,
-                   cv::getStructuringElement(cv::MORPH_RECT, cv::Size(1, vk)));
+  const ActiveNeuralGridMasks* nm = currentNeuralGridMasks();
+  if (nm && nm->rows == h && nm->cols == w && nm->hMask && nm->vMask &&
+      !nm->hMask->empty() && !nm->vMask->empty()) {
+    hMask = nm->hMask->clone();
+    vMask = nm->vMask->clone();
+  } else {
+    cv::Mat gray;
+    cv::cvtColor(bgr, gray, cv::COLOR_BGR2GRAY);
+    cv::Mat dark;
+    cv::threshold(gray, dark, 175, 255, cv::THRESH_BINARY_INV);
 
-  // Also detect 1-px pitch dotted borders (e.g. Excel hairline dotted gridlines [0,255,0,255]):
-  // isolate 1-px-thin dots perpendicular to the rule axis before 3-px 1D closing so text strokes
-  // are never bridged into fake lines.
-  cv::Mat hDot = cv::Mat::zeros(h, w, CV_8U);
-  cv::Mat vDot = cv::Mat::zeros(h, w, CV_8U);
-  for (int y = 1; y + 1 < h; ++y) {
-    const uchar* dPrev = dark.ptr<uchar>(y - 1);
-    const uchar* dCur = dark.ptr<uchar>(y);
-    const uchar* dNext = dark.ptr<uchar>(y + 1);
-    uchar* hp = hDot.ptr<uchar>(y);
-    uchar* vp = vDot.ptr<uchar>(y);
-    for (int x = 1; x + 1 < w; ++x) {
-      if (!dCur[x]) continue;
-      if (!dPrev[x] && !dNext[x]) hp[x] = 255;
-      if (!dCur[x - 1] && !dCur[x + 1]) vp[x] = 255;
+    const int hk = std::max(40, w / 5);
+    const int vk = std::max(40, h / 5);
+    cv::morphologyEx(dark, hMask, cv::MORPH_OPEN,
+                     cv::getStructuringElement(cv::MORPH_RECT, cv::Size(hk, 1)));
+    cv::morphologyEx(dark, vMask, cv::MORPH_OPEN,
+                     cv::getStructuringElement(cv::MORPH_RECT, cv::Size(1, vk)));
+
+    // Also detect 1-px pitch dotted borders (e.g. Excel hairline dotted gridlines [0,255,0,255]):
+    // isolate 1-px-thin dots perpendicular to the rule axis before 3-px 1D closing so text strokes
+    // are never bridged into fake lines.
+    cv::Mat hDot = cv::Mat::zeros(h, w, CV_8U);
+    cv::Mat vDot = cv::Mat::zeros(h, w, CV_8U);
+    for (int y = 1; y + 1 < h; ++y) {
+      const uchar* dPrev = dark.ptr<uchar>(y - 1);
+      const uchar* dCur = dark.ptr<uchar>(y);
+      const uchar* dNext = dark.ptr<uchar>(y + 1);
+      uchar* hp = hDot.ptr<uchar>(y);
+      uchar* vp = vDot.ptr<uchar>(y);
+      for (int x = 1; x + 1 < w; ++x) {
+        if (!dCur[x]) continue;
+        if (!dPrev[x] && !dNext[x]) hp[x] = 255;
+        if (!dCur[x - 1] && !dCur[x + 1]) vp[x] = 255;
+      }
     }
+    cv::Mat hDotClosed, hDotLine, vDotClosed, vDotLine;
+    cv::morphologyEx(hDot, hDotClosed, cv::MORPH_CLOSE,
+                     cv::getStructuringElement(cv::MORPH_RECT, cv::Size(3, 1)));
+    cv::morphologyEx(hDotClosed, hDotLine, cv::MORPH_OPEN,
+                     cv::getStructuringElement(cv::MORPH_RECT, cv::Size(hk, 1)));
+    cv::bitwise_or(hMask, hDotLine, hMask);
+    cv::morphologyEx(vDot, vDotClosed, cv::MORPH_CLOSE,
+                     cv::getStructuringElement(cv::MORPH_RECT, cv::Size(1, 3)));
+    cv::morphologyEx(vDotClosed, vDotLine, cv::MORPH_OPEN,
+                     cv::getStructuringElement(cv::MORPH_RECT, cv::Size(1, vk)));
+    cv::bitwise_or(vMask, vDotLine, vMask);
   }
-  cv::Mat hDotClosed, hDotLine, vDotClosed, vDotLine;
-  cv::morphologyEx(hDot, hDotClosed, cv::MORPH_CLOSE,
-                   cv::getStructuringElement(cv::MORPH_RECT, cv::Size(3, 1)));
-  cv::morphologyEx(hDotClosed, hDotLine, cv::MORPH_OPEN,
-                   cv::getStructuringElement(cv::MORPH_RECT, cv::Size(hk, 1)));
-  cv::bitwise_or(hMask, hDotLine, hMask);
-  cv::morphologyEx(vDot, vDotClosed, cv::MORPH_CLOSE,
-                   cv::getStructuringElement(cv::MORPH_RECT, cv::Size(1, 3)));
-  cv::morphologyEx(vDotClosed, vDotLine, cv::MORPH_OPEN,
-                   cv::getStructuringElement(cv::MORPH_RECT, cv::Size(1, vk)));
-  cv::bitwise_or(vMask, vDotLine, vMask);
 
   // Collect horizontal line y-clusters spanning >= 60% of image width (or >= 75% of table span).
   auto extractSpans = [](const cv::Mat& mask, bool horizontal, int minSpanPx) {
@@ -1187,6 +1195,7 @@ struct Recognizer::Impl {
   mutable std::unique_ptr<ClsModel> cls;
   mutable std::unique_ptr<ClsModel> docOri;
   mutable std::unique_ptr<LayoutDetModel> layoutDet;
+  mutable std::unique_ptr<WiredLineSegModel> wiredLineSeg;
   mutable std::unique_ptr<StructModel> structure;
   mutable std::string structureDir_;
   mutable std::unique_ptr<CellDetModel> cell;
@@ -1194,21 +1203,52 @@ struct Recognizer::Impl {
   mutable std::unique_ptr<mineru::VlmEngine> vlmEngine;
   mutable std::set<std::string> failedOptionalProvisions;
 
-  static bool isOptionalModelReadyOnDisk(const std::string& dir) {
+  static bool isOptionalModelReadyOnDisk(const std::string& dir, bool requireYml = true) {
     if (dir.empty()) return false;
     auto hasFile = [&](const char* name) {
       const DWORD attr = GetFileAttributesW(widenUtf8(dir + "/" + name).c_str());
       return attr != INVALID_FILE_ATTRIBUTES && (attr & FILE_ATTRIBUTE_DIRECTORY) == 0;
     };
-    return hasFile("inference.yml") &&
-           (hasFile("model.onnx") || hasFile("inference.onnx") || hasFile("inference.json") ||
-            hasFile("inference.pdmodel"));
+    const bool hasModel = hasFile("model.onnx") || hasFile("inference.onnx") ||
+                          hasFile("inference.json") || hasFile("inference.pdmodel");
+    return hasModel && (!requireYml || hasFile("inference.yml"));
+  }
+
+  void syncNeuralService() const {
+    if (!dirs.preferDeepLearning) {
+      setNeuralServicePaths({});
+      return;
+    }
+    auto pickDir = [&](const std::string& explicitDir, const char* defSub) -> std::string {
+      if (!explicitDir.empty()) return explicitDir;
+      if (dirs.modelsRoot.empty()) return {};
+      std::string cand = dirs.modelsRoot;
+      if (!cand.empty() && cand.back() != '/' && cand.back() != '\\') cand.push_back('/');
+      cand += defSub;
+      return isOptionalModelReadyOnDisk(cand, false) ? cand : std::string{};
+    };
+    NeuralModelPaths np;
+    np.uvdoc = pickDir(dirs.uvdoc, "UVDoc");
+    np.superRes = pickDir(dirs.superRes, "RealESRGAN_x4v3");
+    np.watermarkDet = pickDir(dirs.watermarkDet, "WatermarkDet_YOLO11");
+    np.lama = pickDir(dirs.lama, "LaMa");
+    setNeuralServicePaths(np);
+  }
+
+  std::string resolveEffectiveDir(const std::string& explicitDir, const char* defSub,
+                                  bool requireYml = true) const {
+    if (!explicitDir.empty()) return explicitDir;
+    if (!dirs.preferDeepLearning || dirs.modelsRoot.empty()) return {};
+    std::string cand = dirs.modelsRoot;
+    if (!cand.empty() && cand.back() != '/' && cand.back() != '\\') cand.push_back('/');
+    cand += defSub;
+    return isOptionalModelReadyOnDisk(cand, requireYml) ? cand : std::string{};
   }
 
   bool ensureOptionalModel(const std::string& dir, const char* tag,
-                           const std::atomic<bool>* cancel) const {
+                           const std::atomic<bool>* cancel, bool requireYml = true) const {
     if (dir.empty()) return false;
-    if (isOptionalModelReadyOnDisk(dir)) return true;
+    if (isOptionalModelReadyOnDisk(dir, requireYml)) return true;
     if (!provision || failedOptionalProvisions.count(dir)) return false;
     std::string err;
     if (!provision(dir, err)) {
@@ -1218,7 +1258,7 @@ struct Recognizer::Impl {
       return false;
     }
     if (cancel && cancel->load()) throw Cancelled();
-    if (!isOptionalModelReadyOnDisk(dir)) {
+    if (!isOptionalModelReadyOnDisk(dir, requireYml)) {
       failedOptionalProvisions.insert(dir);
       return false;
     }
@@ -1334,6 +1374,7 @@ Recognizer::Recognizer(const ModelDirs& dirs, ProvisionFn provision, bool reuseM
   impl_->dirs = dirs;
   impl_->provision = std::move(provision);
   impl_->reuseModels = reuseModels;
+  impl_->syncNeuralService();
   impl_->hwProfile = detectHardwareProfile();
   impl_->engineOpts = defaultEngineOptions();
   const int cacheCap = impl_->hwProfile.onednnCacheCapacity;
@@ -1411,12 +1452,14 @@ void Recognizer::releaseModels() const {
   impl_->cls.reset();
   impl_->docOri.reset();
   impl_->layoutDet.reset();
+  impl_->wiredLineSeg.reset();
   impl_->structure.reset();
   impl_->structureDir_.clear();
   impl_->cell.reset();
   impl_->cellDir_.clear();
   if (impl_->vlmEngine) impl_->vlmEngine->release();
   impl_->vlmEngine.reset();
+  releaseNeuralServiceModels();
 }
 
 void Recognizer::setReuseModels(bool reuse) {
@@ -3968,6 +4011,7 @@ std::vector<TableResult> Recognizer::Impl::runImage(
   // Stage 0: Whole-page orientation correction (SelfDeveloped pipeline only).
   // Prefer PP-LCNet_x1_0_doc_ori (~5 ms) when installed; fall back to the OCR-det probe
   // when docOri is absent. Upright pages pass through untouched so golden parity holds.
+  syncNeuralService();
   cv::Mat orientedIn = bgrIn;
   AppliedPreprocess applied =
       applyConfiguredPreprocessing(orientedIn, dirs.enhance, isPdfPage, pageProgress);
@@ -4076,17 +4120,19 @@ std::vector<TableResult> Recognizer::Impl::runImage(
        !applied.info.perspectiveDewarped && !applied.info.windowChromeStripped &&
        !applied.info.tableRoiCropped && pageBgr.rows == bgrIn.rows && pageBgr.cols == bgrIn.cols);
 
-  // Stage 1: Model-driven layout detection (PP-DocLayout_plus-L).
-  // Splits multi-table pages into independent table crops and trims heavy surrounding
-  // margins/photos/prose (<85% area). Tightly cropped single tables (>=85% area) pass
-  // through untouched to avoid edge clipping and preserve Golden parity.
+  // Stage 1: Model-driven layout detection (PP-DocLayoutV4 / PP-DocLayout_plus-L).
+  // Splits multi-table pages in neural reading order and trims heavy surrounding
+  // margins/photos/prose. Tightly cropped single tables pass through untouched.
   std::vector<cv::Mat> layoutCrops;
+  const std::string effLayoutDir = !dirs.layoutDet.empty()
+                                       ? dirs.layoutDet
+                                       : resolveEffectiveDir("", "PP-DocLayoutV4", true);
   if (!dirs.useCloudOcr && !isPdfPage &&
-      ensureOptionalModel(dirs.layoutDet, "layout", cancel)) {
+      ensureOptionalModel(effLayoutDir, "layout", cancel)) {
     pageReport(7, L"正在分析页面版面…");
     if (!layoutDet) {
       StageTimer lt("load_layout");
-      layoutDet = std::make_unique<LayoutDetModel>(dirs.layoutDet, engineOpts.cell);
+      layoutDet = std::make_unique<LayoutDetModel>(effLayoutDir, engineOpts.cell);
     }
     std::vector<LayoutRegion> allRegions;
     std::vector<LayoutRegion> rawTables;
@@ -4166,6 +4212,38 @@ std::vector<TableResult> Recognizer::Impl::runImage(
 
   TableResult result;
 
+  // Stage 1b: Deep neural wired table grid-line segmentation (WiredLineUNet).
+  // Produces watermark-, shadow-, and color-immune semantic H/V grid-line masks that
+  // wired_grid.h, hasStrongWiredGrid(), and table_scorer.h consume directly (with CV
+  // morphology kept only as fallback when WiredLineUNet is unavailable).
+  cv::Mat neuralHMask, neuralVMask;
+  const std::string effWiredLineDir = resolveEffectiveDir(dirs.wiredLineSeg, "WiredLineUNet", false);
+  if (dirs.preferDeepLearning && !dirs.useCloudOcr && !dirs.useTencentOcr &&
+      dirs.enhance.mode != PreprocessMode::RawModel &&
+      ensureOptionalModel(effWiredLineDir, "wired_line_seg", cancel, /*requireYml=*/false)) {
+    try {
+      if (!wiredLineSeg) {
+        StageTimer lt("load_wired_line_seg");
+        EngineOptions segOpt = engineOpts.det;
+        segOpt.staticInputShape.clear();
+        wiredLineSeg = std::make_unique<WiredLineSegModel>(effWiredLineDir, segOpt);
+      }
+      StageTimer rt("run_wired_line_seg");
+      wiredLineSeg->segmentLines(bgr, &neuralHMask, &neuralVMask, 1024);
+      if (!reuseModels) wiredLineSeg.reset();
+    } catch (const std::exception& e) {
+      TR_LOG_WARN("wired_line_seg", "WiredLineUNet failed, falling back to CV: %s", e.what());
+      neuralHMask.release();
+      neuralVMask.release();
+      wiredLineSeg.reset();
+    } catch (...) {
+      neuralHMask.release();
+      neuralVMask.release();
+      wiredLineSeg.reset();
+    }
+  }
+  ScopedNeuralGridMasks neuralMaskGuard(bgr, neuralHMask, neuralVMask);
+
   // Run OCR recognition and the table branch concurrently only when RecModel offloads
   // >=96 crops to OpenVINO Intel GPU while Cls/Struct/Cell run on ORT CPU (true heterogeneous
   // CPU+GPU execution after DetModel has already freed its memory). Pure-CPU runs execute
@@ -4207,6 +4285,14 @@ std::vector<TableResult> Recognizer::Impl::runImage(
       // --high-acc-rec); auto-enabling medium_rec on CPU multiplies latency 5-10x and
       // can overwrite clean small_rec reads on tiny low-res crops.
       ocr->setHighAccRecDir(dirs.highAccRec);
+      const std::string effTextlineOriDir =
+          resolveEffectiveDir(dirs.textlineOri, "PP-LCNet_x1_0_textline_ori", true);
+      if (dirs.preferDeepLearning &&
+          ensureOptionalModel(effTextlineOriDir, "textline_ori", cancel, /*requireYml=*/true)) {
+        ocr->setTextlineOriDir(effTextlineOriDir);
+      } else {
+        ocr->setTextlineOriDir("");
+      }
       int lastReportedPct = -1;
       auto onRecProgress = [&](int done, int total) {
         const int pct = total > 0 ? (22 + (32 * done) / total) : 54;
@@ -4405,7 +4491,9 @@ std::vector<TableResult> Recognizer::Impl::runImage(
     }
     if (nonEmptyTiny < 6) {
       cv::Mat up;
-      cv::resize(bgr, up, cv::Size(bgr.cols * 2, bgr.rows * 2), 0.0, 0.0, cv::INTER_CUBIC);
+      if (!dirs.preferDeepLearning || !tryNeuralSuperRes(bgr, 2.0, up)) {
+        cv::resize(bgr, up, cv::Size(bgr.cols * 2, bgr.rows * 2), 0.0, 0.0, cv::INTER_CUBIC);
+      }
       OcrPipeline::RunOptions upOpt;
       upOpt.deferRecRelease = true;
       auto upBoxes = ocr->run(up, nullptr, cancel, nullptr, upOpt);
@@ -4476,7 +4564,10 @@ std::vector<TableResult> Recognizer::Impl::runImage(
         ? (evPlus.hasPhysicalDefect() || baseBlankCols > 0 ||
            matchedOcr < totalOcr ||
            (baseOcrRows >= 4 && baseRows < (int)(baseOcrRows * 0.90)))
-        : (evPlus.energy() >= 24.0);
+        : (dirs.preferDeepLearning
+               ? (evPlus.hasPhysicalDefect() || baseBlankCols > 0 ||
+                  matchedOcr < totalOcr || evPlus.energy() >= 10.0)
+               : (evPlus.energy() >= 24.0));
     if (needsEscalation) {
       const std::string& escDir = isWiredEsc ? dirs.wiredStructure : dirs.wirelessStructure;
       if (ensureOptionalModel(escDir, "slanext", cancel)) {
@@ -5279,6 +5370,7 @@ std::vector<TableResult> Recognizer::Impl::runImage(
     cls.reset();
     docOri.reset();
     layoutDet.reset();
+    wiredLineSeg.reset();
     structure.reset();
     structureDir_.clear();
     cell.reset();

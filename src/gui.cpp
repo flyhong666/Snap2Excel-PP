@@ -57,6 +57,7 @@
 #include <nlohmann/json.hpp>
 
 #include "crash_dump.h"
+#include "dl_models.h"
 #include "logger.h"
 #include "image_decode.h"
 #include "mineru_vlm.h"
@@ -6973,10 +6974,45 @@ void startConvertToDocxDialog() {
              (hasF("model.onnx") || hasF("inference.onnx") || hasF("inference.json") ||
               hasF("inference.pdmodel"));
     };
-    dirs.docOri = base8 + "/PP-LCNet_x1_0_doc_ori";
-    dirs.layoutDet = base8 + "/PP-DocLayout_plus-L";
+    dirs.docOri = base8 + "/" +
+                  (g_config.auxDocOri.empty() ? std::string("PP-LCNet_x1_0_doc_ori")
+                                              : g_config.auxDocOri);
+    const std::string layoutId =
+        g_config.auxLayoutDet.empty() ? std::string("PP-DocLayoutV4") : g_config.auxLayoutDet;
+    dirs.layoutDet = base8 + "/" +
+                     (hasReadySub(layoutId.c_str()) || !hasReadySub("PP-DocLayout_plus-L")
+                          ? layoutId
+                          : std::string("PP-DocLayout_plus-L"));
     dirs.wiredStructure = base8 + "/SLANeXt_wired";
     if (hasReadySub("SLANeXt_wireless")) dirs.wirelessStructure = base8 + "/SLANeXt_wireless";
+    auto hasOnnxSub = [&](const std::string& sub) {
+      if (sub.empty()) return false;
+      const DWORD attr = GetFileAttributesW(tr::widenUtf8(base8 + "/" + sub + "/model.onnx").c_str());
+      return attr != INVALID_FILE_ATTRIBUTES && (attr & FILE_ATTRIBUTE_DIRECTORY) == 0;
+    };
+    const std::string uvdocId = g_config.auxUvdoc.empty() ? std::string("UVDoc") : g_config.auxUvdoc;
+    const std::string tlOriId = g_config.auxTextlineOri.empty()
+                                    ? std::string("PP-LCNet_x1_0_textline_ori")
+                                    : g_config.auxTextlineOri;
+    const std::string wiredSegId = g_config.auxWiredLineSeg.empty()
+                                       ? std::string("WiredLineUNet")
+                                       : g_config.auxWiredLineSeg;
+    const std::string srId =
+        g_config.auxSuperRes.empty() ? std::string("RealESRGAN_x4v3") : g_config.auxSuperRes;
+    const std::string wmDetId = g_config.auxWatermarkDet.empty()
+                                    ? std::string("WatermarkDet_YOLO11")
+                                    : g_config.auxWatermarkDet;
+    const std::string lamaId = g_config.auxLama.empty() ? std::string("LaMa") : g_config.auxLama;
+    const std::string formulaId = g_config.auxFormulaRec.empty()
+                                      ? std::string("PP-FormulaNet_plus-M")
+                                      : g_config.auxFormulaRec;
+    if (hasReadySub(uvdocId.c_str())) dirs.uvdoc = base8 + "/" + uvdocId;
+    dirs.textlineOri = base8 + "/" + tlOriId;
+    dirs.wiredLineSeg = base8 + "/" + wiredSegId;
+    if (hasOnnxSub(srId)) dirs.superRes = base8 + "/" + srId;
+    if (hasOnnxSub(wmDetId)) dirs.watermarkDet = base8 + "/" + wmDetId;
+    if (hasOnnxSub(lamaId)) dirs.lama = base8 + "/" + lamaId;
+    if (hasReadySub(formulaId.c_str())) dirs.formulaRec = base8 + "/" + formulaId;
   }
   dirs.enhance = g->enhance;
   dirs.pdf = g->pdfOpts;
@@ -7153,11 +7189,34 @@ void startRecognition() {
       const std::string docOriId =
           g_config.auxDocOri.empty() ? std::string("PP-LCNet_x1_0_doc_ori") : g_config.auxDocOri;
       const std::string layoutId =
-          g_config.auxLayoutDet.empty() ? std::string("PP-DocLayout_plus-L") : g_config.auxLayoutDet;
+          g_config.auxLayoutDet.empty() ? std::string("PP-DocLayoutV4") : g_config.auxLayoutDet;
       dirs.docOri = join(docOriId);
       dirs.layoutDet = join(layoutId);
       dirs.wiredStructure = join("SLANeXt_wired");
       dirs.wirelessStructure = join("SLANeXt_wireless");
+      const std::string uvdocId = g_config.auxUvdoc.empty() ? std::string("UVDoc") : g_config.auxUvdoc;
+      const std::string tlOriId = g_config.auxTextlineOri.empty()
+                                      ? std::string("PP-LCNet_x1_0_textline_ori")
+                                      : g_config.auxTextlineOri;
+      const std::string wiredSegId = g_config.auxWiredLineSeg.empty()
+                                         ? std::string("WiredLineUNet")
+                                         : g_config.auxWiredLineSeg;
+      const std::string srId =
+          g_config.auxSuperRes.empty() ? std::string("RealESRGAN_x4v3") : g_config.auxSuperRes;
+      const std::string wmDetId = g_config.auxWatermarkDet.empty()
+                                      ? std::string("WatermarkDet_YOLO11")
+                                      : g_config.auxWatermarkDet;
+      const std::string lamaId = g_config.auxLama.empty() ? std::string("LaMa") : g_config.auxLama;
+      const std::string formulaId = g_config.auxFormulaRec.empty()
+                                        ? std::string("PP-FormulaNet_plus-M")
+                                        : g_config.auxFormulaRec;
+      dirs.uvdoc = join(uvdocId);
+      dirs.textlineOri = join(tlOriId);
+      dirs.wiredLineSeg = join(wiredSegId);
+      dirs.superRes = join(srId);
+      dirs.watermarkDet = join(wmDetId);
+      dirs.lama = join(lamaId);
+      dirs.formulaRec = join(formulaId);
     }
   }
 
@@ -18880,6 +18939,9 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
         doneMsg += std::to_wstring(res->stats.paragraphs) + L" 段正文、";
         doneMsg += std::to_wstring(res->stats.tables) + L" 个表格、";
         doneMsg += std::to_wstring(res->stats.editableCharts) + L" 个可编辑图表、";
+        if (res->stats.formulas > 0) {
+          doneMsg += std::to_wstring(res->stats.formulas) + L" 个原生公式、";
+        }
         doneMsg += std::to_wstring(res->stats.images) + L" 张插图。";
         setInfoBar(InfoSeverity::Success, doneMsg);
       } else {
@@ -19507,6 +19569,20 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR lpCmdLine, int nCmdSho
   }
   const bool configLoaded = tr::loadAppConfig(g_config);
   g->modelsDir = findModelsDir(lpCmdLine);
+  {
+    const std::string mRoot = wideToUtf8(g->modelsDir);
+    if (!mRoot.empty()) {
+      auto joinM = [&](const std::string& sub, const char* defSub) {
+        return mRoot + "/" + (sub.empty() ? std::string(defSub) : sub);
+      };
+      tr::NeuralModelPaths np;
+      np.uvdoc = joinM(g_config.auxUvdoc, "UVDoc");
+      np.superRes = joinM(g_config.auxSuperRes, "RealESRGAN_x4v3");
+      np.watermarkDet = joinM(g_config.auxWatermarkDet, "WatermarkDet_YOLO11");
+      np.lama = joinM(g_config.auxLama, "LaMa");
+      tr::setNeuralServicePaths(np);
+    }
+  }
   tr::ModelCatalog startupCatalog;
   g->startupConfigVersion = g_config.version;
   g->startupModelsVersion = tr::loadModelCatalog(startupCatalog) ? startupCatalog.version : 0;

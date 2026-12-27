@@ -21,6 +21,8 @@
 #include <string>
 #include <vector>
 
+#include "dl_models.h"
+
 namespace tr {
 
 enum class CleanupStrokeKind {
@@ -5435,6 +5437,45 @@ inline SmartCleanupSuggestion autoDetectInterference(const CleanupPrecompCache& 
           tmp, tmpGray, cache.guard, cv::Mat(), /*probeOnly=*/false,
           /*wavesOnly=*/cache.periodicWmOk);
     }
+    // Deep-learning watermark / logo detection (WatermarkDet_YOLO11) + Big-LaMa inpainting
+    // for compact opaque logos/graphics missed by translucent unblending.
+    if (hasNeuralInpaintModel()) {
+      std::vector<WatermarkBox> wmBoxes;
+      if (tryNeuralDetectWatermarks(tmp, wmBoxes, 0.58) && !wmBoxes.empty()) {
+        cv::Mat neuralMask = cv::Mat::zeros(tmp.rows, tmp.cols, CV_8U);
+        const double imgArea = static_cast<double>(tmp.cols) * static_cast<double>(tmp.rows);
+        for (const auto& wb : wmBoxes) {
+          const cv::Rect rc = wb.rect & cv::Rect(0, 0, tmp.cols, tmp.rows);
+          const double areaFrac = imgArea > 0.0 ? (static_cast<double>(rc.area()) / imgArea) : 1.0;
+          if (rc.width < 16 || rc.height < 16 || areaFrac > 0.30) continue;
+          int maskedPx = 0;
+          for (int y = rc.y; y < rc.y + rc.height; ++y) {
+            const uchar* p = tmp.ptr<uchar>(y);
+            const uchar* bp = cache.bg.ptr<uchar>(y);
+            const uchar* gp = cache.guard.ptr<uchar>(y);
+            uchar* mp = neuralMask.ptr<uchar>(y);
+            for (int x = rc.x; x < rc.x + rc.width; ++x) {
+              if (gp[x] > 0) continue;
+              const int diff = std::abs((int)p[3 * x] - (int)bp[3 * x]) +
+                               std::abs((int)p[3 * x + 1] - (int)bp[3 * x + 1]) +
+                               std::abs((int)p[3 * x + 2] - (int)bp[3 * x + 2]);
+              if (diff >= 24) {
+                mp[x] = 255;
+                ++maskedPx;
+              }
+            }
+          }
+          if (maskedPx < 48) neuralMask(rc).setTo(0);
+        }
+        if (cv::countNonZero(neuralMask) >= 64) {
+          cv::Mat inpainted;
+          if (tryNeuralInpaint(tmp, neuralMask, inpainted) && !inpainted.empty()) {
+            tmp = std::move(inpainted);
+            cache.nonPeriodicWmOk = true;
+          }
+        }
+      }
+    }
     if (cache.periodicWmOk || cache.nonPeriodicWmOk) {
       cache.periodicWmCleaned = tmp;
     }
@@ -5596,8 +5637,12 @@ inline SmartStrokeType analyzeSmartStroke(const CleanupPrecompCache& cache,
 }
 
 // Fast cleanup execution using precomputed cache (runs in ~3..10 ms on 1280px preview).
+// When `allowNeuralInpaint` is true (full-resolution recognition/export or committed edit)
+// and LaMa is installed, Erase & SmartErase-Erase strokes use Big-LaMa Fourier inpainting
+// instead of local paper-bg blending to cleanly reconstruct table gridlines and fills.
 inline cv::Mat applyImageCleanupFast(const CleanupPrecompCache& cache,
-                                     const ImageCleanupConfig& cfg, bool applyCrop) {
+                                     const ImageCleanupConfig& cfg, bool applyCrop,
+                                     bool allowNeuralInpaint = false) {
   if (!cache.valid()) return cv::Mat();
   if (!cfg.isActive()) return cache.workBgr.clone();
 
@@ -6002,22 +6047,33 @@ inline cv::Mat applyImageCleanupFast(const CleanupPrecompCache& cache,
           }
         }
       } else {
-        cv::Mat softSub;
-        cv::GaussianBlur(sMask(bb), softSub, cv::Size(3, 3), 0);
-        for (int y = y0; y < y1; ++y) {
-          uchar* p = img.ptr<uchar>(y);
-          const uchar* bgp = cache.bg.ptr<uchar>(y);
-          const uchar* mp = softSub.ptr<uchar>(y - y0);
-          for (int x = x0; x < x1; ++x) {
-            const int m = mp[x - x0];
-            if (m == 0) continue;
-            const float alpha = (float)m * (1.0f / 255.0f);
-            const float oneMinusA = 1.0f - alpha;
-            for (int c = 0; c < 3; ++c) {
-              const float orig = (float)p[3 * x + c];
-              const float target = (float)bgp[3 * x + c];
-              p[3 * x + c] =
-                  (uchar)std::clamp(editor_detail::fastRound(orig * oneMinusA + target * alpha), 0, 255);
+        bool didNeural = false;
+        if (allowNeuralInpaint && hasNeuralInpaintModel()) {
+          cv::Mat inpainted;
+          if (tryNeuralInpaint(img, sMask, inpainted) && !inpainted.empty()) {
+            img = std::move(inpainted);
+            curGray.release();
+            didNeural = true;
+          }
+        }
+        if (!didNeural) {
+          cv::Mat softSub;
+          cv::GaussianBlur(sMask(bb), softSub, cv::Size(3, 3), 0);
+          for (int y = y0; y < y1; ++y) {
+            uchar* p = img.ptr<uchar>(y);
+            const uchar* bgp = cache.bg.ptr<uchar>(y);
+            const uchar* mp = softSub.ptr<uchar>(y - y0);
+            for (int x = x0; x < x1; ++x) {
+              const int m = mp[x - x0];
+              if (m == 0) continue;
+              const float alpha = (float)m * (1.0f / 255.0f);
+              const float oneMinusA = 1.0f - alpha;
+              for (int c = 0; c < 3; ++c) {
+                const float orig = (float)p[3 * x + c];
+                const float target = (float)bgp[3 * x + c];
+                p[3 * x + c] =
+                    (uchar)std::clamp(editor_detail::fastRound(orig * oneMinusA + target * alpha), 0, 255);
+              }
             }
           }
         }
@@ -6057,22 +6113,34 @@ inline cv::Mat applyImageCleanupFast(const CleanupPrecompCache& cache,
           }
         }
       }
-      cv::Mat softSub;
-      cv::GaussianBlur(subMask, softSub, cv::Size(3, 3), 0);
-      for (int ry = 0; ry < bb.height; ++ry) {
-        uchar* p = img.ptr<uchar>(bb.y + ry) + bb.x * 3;
-        const uchar* bgp = cache.bg.ptr<uchar>(bb.y + ry) + bb.x * 3;
-        const uchar* mp = softSub.ptr<uchar>(ry);
-        for (int rx = 0; rx < bb.width; ++rx) {
-          const int m = mp[rx];
-          if (m == 0) continue;
-          const float alpha = (float)m * (1.0f / 255.0f);
-          const float oneMinusA = 1.0f - alpha;
-          for (int c = 0; c < 3; ++c) {
-            const float orig = (float)p[3 * rx + c];
-            const float target = (float)bgp[3 * rx + c];
-            p[3 * rx + c] =
-                (uchar)std::clamp(editor_detail::fastRound(orig * oneMinusA + target * alpha), 0, 255);
+      bool didNeuralErase = false;
+      if (allowNeuralInpaint && hasNeuralInpaintModel()) {
+        cv::Mat fullMask = cv::Mat::zeros(h, w, CV_8U);
+        subMask.copyTo(fullMask(bb));
+        cv::Mat inpainted;
+        if (tryNeuralInpaint(img, fullMask, inpainted) && !inpainted.empty()) {
+          img = std::move(inpainted);
+          didNeuralErase = true;
+        }
+      }
+      if (!didNeuralErase) {
+        cv::Mat softSub;
+        cv::GaussianBlur(subMask, softSub, cv::Size(3, 3), 0);
+        for (int ry = 0; ry < bb.height; ++ry) {
+          uchar* p = img.ptr<uchar>(bb.y + ry) + bb.x * 3;
+          const uchar* bgp = cache.bg.ptr<uchar>(bb.y + ry) + bb.x * 3;
+          const uchar* mp = softSub.ptr<uchar>(ry);
+          for (int rx = 0; rx < bb.width; ++rx) {
+            const int m = mp[rx];
+            if (m == 0) continue;
+            const float alpha = (float)m * (1.0f / 255.0f);
+            const float oneMinusA = 1.0f - alpha;
+            for (int c = 0; c < 3; ++c) {
+              const float orig = (float)p[3 * rx + c];
+              const float target = (float)bgp[3 * rx + c];
+              p[3 * rx + c] =
+                  (uchar)std::clamp(editor_detail::fastRound(orig * oneMinusA + target * alpha), 0, 255);
+            }
           }
         }
       }
@@ -6155,7 +6223,7 @@ inline cv::Mat applyImageCleanup(const cv::Mat& srcBgr, const ImageCleanupConfig
   if (!buildCleanupCache(srcBgr, cfg.rotateQuarter, /*maxLongEdge=*/0, &fullCache)) {
     return srcBgr;
   }
-  return applyImageCleanupFast(fullCache, cfg, applyCrop);
+  return applyImageCleanupFast(fullCache, cfg, applyCrop, /*allowNeuralInpaint=*/true);
 }
 
 }  // namespace tr

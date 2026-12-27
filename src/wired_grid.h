@@ -22,6 +22,7 @@
 #include <string>
 #include <vector>
 
+#include "dl_models.h"
 #include "pipeline.h"
 #include "recognizer.h"
 #include "table_scorer.h"
@@ -199,6 +200,51 @@ inline void extractGridLineMasksAdaptive(const cv::Mat& bgr, cv::Mat* hMask, cv:
                                          bool colorRules, MaskTier tier,
                                          GridContrastProfile* profileOut = nullptr,
                                          bool suppressDarkHalo = false) {
+  // Deep-learning-first grid-line segmentation: when WiredLineUNet has predicted
+  // clean semantic H/V masks for this exact image, consume them directly (plus sharp
+  // horizontal step edges for borderless dark/colored headers) instead of CV morphology.
+  if (const ActiveNeuralGridMasks* nm = currentNeuralGridMasks()) {
+    if (nm->rows == bgr.rows && nm->cols == bgr.cols && nm->hMask && nm->vMask &&
+        !nm->hMask->empty() && !nm->vMask->empty()) {
+      *hMask = nm->hMask->clone();
+      *vMask = nm->vMask->clone();
+      if (profileOut) {
+        cv::Mat grayP;
+        cv::cvtColor(bgr, grayP, cv::COLOR_BGR2GRAY);
+        *profileOut = estimateGridContrastProfile(grayP);
+      }
+      if (bgr.rows >= 3 && bgr.cols >= 40) {
+        cv::Mat grayS;
+        cv::cvtColor(bgr, grayS, cv::COLOR_BGR2GRAY);
+        const int hLenS = std::clamp(bgr.cols / 40, 15, 45);
+        const int stepLenS = std::max(hLenS * 3, bgr.cols / 5);
+        cv::Mat hPos = cv::Mat::zeros(bgr.rows, bgr.cols, CV_8UC1);
+        cv::Mat hNeg = cv::Mat::zeros(bgr.rows, bgr.cols, CV_8UC1);
+        for (int y = 1; y + 1 < bgr.rows; ++y) {
+          const uchar* up = grayS.ptr<uchar>(y - 1);
+          const uchar* dn = grayS.ptr<uchar>(y + 1);
+          uchar* pDst = hPos.ptr<uchar>(y);
+          uchar* nDst = hNeg.ptr<uchar>(y);
+          for (int x = 0; x < bgr.cols; ++x) {
+            const int diff = (int)dn[x] - (int)up[x];
+            if (diff >= 42) pDst[x] = 255;
+            else if (diff <= -42) nDst[x] = 255;
+          }
+        }
+        cv::Mat kClose = cv::getStructuringElement(cv::MORPH_RECT, cv::Size(5, 1));
+        cv::Mat kH = cv::getStructuringElement(cv::MORPH_RECT, cv::Size(stepLenS, 1));
+        cv::Mat pClosed, nClosed, pOpen, nOpen;
+        cv::morphologyEx(hPos, pClosed, cv::MORPH_CLOSE, kClose);
+        cv::morphologyEx(hNeg, nClosed, cv::MORPH_CLOSE, kClose);
+        cv::morphologyEx(pClosed, pOpen, cv::MORPH_OPEN, kH);
+        cv::morphologyEx(nClosed, nOpen, cv::MORPH_OPEN, kH);
+        cv::bitwise_or(*hMask, pOpen, *hMask);
+        cv::bitwise_or(*hMask, nOpen, *hMask);
+      }
+      return;
+    }
+  }
+
   constexpr int kMaskWorkTrigger = 4000;
   constexpr int kMaskWorkMaxSide = 1600;
   const int fullLong = std::max(bgr.rows, bgr.cols);

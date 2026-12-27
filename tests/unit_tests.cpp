@@ -291,6 +291,39 @@ void testDocxLayoutAndSectionSwitching() {
   CHECK(xml.find("<w:pgSz w:w=\"11906\" w:h=\"16838\"") != std::string::npos);
   CHECK(xml.find("w:orient=\"landscape\"") != std::string::npos);
 }
+
+void testDocxOmmlFormulaOoxml() {
+  const std::string docxPath =
+      (std::filesystem::temp_directory_path() / "snap2excel_unit_test_formula.docx").string();
+  tr::RichDocument doc;
+  {
+    tr::DocBlock f;
+    f.kind = tr::DocBlock::Kind::Formula;
+    f.formula.display = true;
+    f.formula.latex = "[ \\frac{-b \\pm \\sqrt{b^{2} - 4ac}}{2a} = \\sum_{i=1}^{n} \\alpha_i ]";
+    doc.blocks.push_back(std::move(f));
+  }
+  tr::DocWriteStats stats = tr::writeRichDocx(docxPath, doc);
+  CHECK(stats.formulas == 1);
+
+  std::ifstream in(docxPath, std::ios::binary);
+  std::string zipBytes((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+  mz_zip_archive za{};
+  CHECK(mz_zip_reader_init_mem(&za, zipBytes.data(), zipBytes.size(), 0) != 0);
+  size_t xmlSize = 0;
+  void* xmlPtr = mz_zip_reader_extract_file_to_heap(&za, "word/document.xml", &xmlSize, 0);
+  CHECK(xmlPtr != nullptr && xmlSize > 0);
+  std::string xml(static_cast<const char*>(xmlPtr), xmlSize);
+  mz_free(xmlPtr);
+  mz_zip_reader_end(&za);
+
+  CHECK(xml.find("<m:oMathPara") != std::string::npos);
+  CHECK(xml.find("<m:f><m:num>") != std::string::npos);
+  CHECK(xml.find("<m:rad>") != std::string::npos);
+  CHECK(xml.find("<m:sSup>") != std::string::npos);
+  CHECK(xml.find("<m:nary>") != std::string::npos);
+  CHECK(xml.find("\xCE\xB1") != std::string::npos);  // alpha
+}
 void testGithubDirectHostMatching() {
   CHECK(tr::isGithubDirectHost(L"github.com"));
   CHECK(tr::isGithubDirectHost(L"GitHub.COM"));
@@ -375,6 +408,7 @@ int main(int argc, char** argv) {
   testMarkdownAndTextExport();
   testDocxTableAndChartOoxml();
   testDocxLayoutAndSectionSwitching();
+  testDocxOmmlFormulaOoxml();
   testGithubDirectHostMatching();
   for (int i = 1; i < argc; ++i) {
     if (std::string(argv[i]) == "--live-github") {

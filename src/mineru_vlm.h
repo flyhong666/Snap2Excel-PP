@@ -26,6 +26,7 @@
 #include <string>
 #include <vector>
 
+#include "doc_docx.h"
 #include "recognizer.h"
 
 namespace tr {
@@ -92,6 +93,11 @@ class VlmEngine {
                                            const std::string& tableClsTag,
                                            const ProgressFn& progress,
                                            const std::atomic<bool>* cancel);
+
+  // Extracts structured chart data (categories + numeric series + inferred chart type)
+  // from a chart crop using the local VLM so Word export emits native editable charts.
+  bool extractChart(const cv::Mat& chartBgr, DocChart& outChart,
+                    const std::atomic<bool>* cancel);
 
   // Releases loaded models / shuts down any managed llama-server child process.
   void release();

@@ -48,6 +48,14 @@ struct DocImage {
   std::string caption;
 };
 
+struct DocFormula {
+  std::string latex;
+  bool display = true;
+  std::vector<uint8_t> fallbackPng;
+  double widthIn = 3.2;
+  double heightIn = 0.7;
+};
+
 struct DocRun {
   std::string text;
   double fontSizePt = 0.0;  // 0 = inherit paragraph fontSizePt
@@ -88,12 +96,14 @@ struct DocBlock {
     Image = 2,
     Chart = 3,
     PageBreak = 4,
+    Formula = 5,
   };
   Kind kind = Kind::Paragraph;
   DocParagraph para;
   DocTable table;
   DocImage image;
   DocChart chart;
+  DocFormula formula;
   double nextPageWidthPt = 0.0;   // optional next-page width for PageBreak section switching
   double nextPageHeightPt = 0.0;  // optional next-page height for PageBreak section switching
 };
@@ -113,6 +123,7 @@ struct DocWriteStats {
   int headings = 0;
   int tables = 0;
   int editableCharts = 0;
+  int formulas = 0;
   int images = 0;
   int pages = 1;
 };

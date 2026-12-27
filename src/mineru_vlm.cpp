@@ -1707,5 +1707,123 @@ std::vector<TableResult> VlmEngine::recognizeTables(const cv::Mat& bgr, bool isP
   return {std::move(res)};
 }
 
+bool VlmEngine::extractChart(const cv::Mat& chartBgr, DocChart& outChart,
+                             const std::atomic<bool>* cancel) {
+  std::lock_guard<std::mutex> lock(impl_->mu);
+  if (chartBgr.empty()) return false;
+  checkCancel(cancel);
+
+  const cv::Mat resized = resizeForVlm(chartBgr, 1024 * 1024);
+  std::string raw;
+  try {
+    raw = impl_->runPrompt(resized, kTablePrompt, true, nullptr, cancel);
+  } catch (const Cancelled&) {
+    throw;
+  } catch (...) {
+    return false;
+  }
+  const std::string html = convertOtslToHtml(raw);
+  if (html.empty()) return false;
+  TableResult trRes =
+      buildTableResultFromVlmHtml(html, resized.cols, resized.rows, "vlm_chart");
+  if (trRes.grid.size() < 3 || trRes.grid[0].size() < 2) return false;
+
+  auto parseNum = [](const std::string& s, double& out, bool& pct) -> bool {
+    std::string t = trimAscii(s);
+    if (t.empty()) return false;
+    pct = false;
+    if (!t.empty() && t.back() == '%') {
+      pct = true;
+      t.pop_back();
+      t = trimAscii(t);
+    }
+    std::string clean;
+    bool hasDigit = false;
+    for (char c : t) {
+      if (c == ',' || c == ' ' || c == '$') continue;
+      if ((c >= '0' && c <= '9') || c == '.' || c == '-' || c == '+') {
+        if (c >= '0' && c <= '9') hasDigit = true;
+        clean.push_back(c);
+      } else if (static_cast<unsigned char>(c) >= 0x80) {
+        // Strip leading currency symbols (e.g. ¥) only before digits
+        if (hasDigit) return false;
+      } else {
+        return false;
+      }
+    }
+    if (!hasDigit) return false;
+    char* ep = nullptr;
+    const double v = std::strtod(clean.c_str(), &ep);
+    if (!ep || *ep != '\0' || !std::isfinite(v)) return false;
+    out = v;
+    return true;
+  };
+
+  const size_t nRows = trRes.grid.size();
+  const size_t nCols = trRes.grid[0].size();
+  std::vector<std::string> categories;
+  std::vector<ChartSeries> series;
+  series.resize(nCols - 1);
+  for (size_t c = 1; c < nCols; ++c) {
+    series[c - 1].name = trimAscii(trRes.grid[0][c]);
+    if (series[c - 1].name.empty()) series[c - 1].name = "Series " + std::to_string(c);
+  }
+
+  int validNumCells = 0;
+  int pctCells = 0;
+  double firstSeriesSum = 0.0;
+  for (size_t r = 1; r < nRows; ++r) {
+    const std::string cat = trimAscii(trRes.grid[r][0]);
+    if (cat.empty()) continue;
+    bool rowHasNum = false;
+    std::vector<double> rowVals(nCols - 1, 0.0);
+    for (size_t c = 1; c < nCols; ++c) {
+      double v = 0.0;
+      bool isPct = false;
+      if (c < trRes.grid[r].size() && parseNum(trRes.grid[r][c], v, isPct)) {
+        rowVals[c - 1] = v;
+        rowHasNum = true;
+        ++validNumCells;
+        if (isPct) ++pctCells;
+      }
+    }
+    if (!rowHasNum) continue;
+    categories.push_back(cat);
+    for (size_t s = 0; s < series.size(); ++s) {
+      series[s].values.push_back(rowVals[s]);
+    }
+    firstSeriesSum += std::fabs(rowVals[0]);
+  }
+  if (categories.size() < 2 || validNumCells < 2) return false;
+
+  // Drop empty series
+  std::vector<ChartSeries> nonEmptySeries;
+  for (auto& s : series) {
+    bool anyNz = false;
+    for (double v : s.values) {
+      if (std::fabs(v) > 1e-9) {
+        anyNz = true;
+        break;
+      }
+    }
+    if (anyNz) nonEmptySeries.push_back(std::move(s));
+  }
+  if (nonEmptySeries.empty()) return false;
+
+  // Infer chart type: single percentage series summing near 100% => Pie; else Bar.
+  ChartType inferred = ChartType::Bar;
+  if (nonEmptySeries.size() == 1 && pctCells >= static_cast<int>(categories.size() / 2) &&
+      firstSeriesSum >= 92.0 && firstSeriesSum <= 108.0) {
+    inferred = ChartType::Pie;
+  }
+
+  outChart.type = inferred;
+  outChart.title = trimAscii(trRes.grid[0][0]);
+  outChart.categories = std::move(categories);
+  outChart.series = std::move(nonEmptySeries);
+  outChart.confidence = 0.85;
+  return true;
+}
+
 }  // namespace mineru
 }  // namespace tr

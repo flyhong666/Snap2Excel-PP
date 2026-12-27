@@ -761,7 +761,14 @@ bool parseAppConfigJson(const std::string& text, AppConfig& out) {
     if (c.auxTableCls.empty() || c.auxCellWired.empty() || c.auxCellWireless.empty())
       return false;
     c.auxDocOri = aux.value("doc_ori", std::string("PP-LCNet_x1_0_doc_ori"));
-    c.auxLayoutDet = aux.value("layout_det", std::string("PP-DocLayout_plus-L"));
+    c.auxLayoutDet = aux.value("layout_det", std::string("PP-DocLayoutV4"));
+    c.auxUvdoc = aux.value("uvdoc", std::string("UVDoc"));
+    c.auxTextlineOri = aux.value("textline_ori", std::string("PP-LCNet_x1_0_textline_ori"));
+    c.auxWiredLineSeg = aux.value("wired_line_seg", std::string("WiredLineUNet"));
+    c.auxSuperRes = aux.value("super_res", std::string("RealESRGAN_x4v3"));
+    c.auxWatermarkDet = aux.value("watermark_det", std::string("WatermarkDet_YOLO11"));
+    c.auxLama = aux.value("lama", std::string("LaMa"));
+    c.auxFormulaRec = aux.value("formula_rec", std::string("PP-FormulaNet_plus-M"));
     out = std::move(c);
     return true;
   } catch (...) {
@@ -1690,9 +1697,29 @@ void cleanupDownloadArtifacts(const std::wstring& path);
 
 bool modelDirReady(const std::wstring& modelsDir, const std::string& dir) {
   std::wstring base = joinPath(modelsDir, dir);
-  for (const wchar_t* f : {L"\\model.onnx", L"\\inference.yml"})
-    if (GetFileAttributesW((base + f).c_str()) == INVALID_FILE_ATTRIBUTES) return false;
-  return true;
+  if (GetFileAttributesW((base + L"\\model.onnx").c_str()) == INVALID_FILE_ATTRIBUTES)
+    return false;
+  // Standalone non-Paddle ONNX models do not ship inference.yml.
+  if (dir == "WiredLineUNet" || dir == "RealESRGAN_x4v3" || dir == "WatermarkDet_YOLO11" ||
+      dir == "LaMa") {
+    return true;
+  }
+  return GetFileAttributesW((base + L"\\inference.yml").c_str()) != INVALID_FILE_ATTRIBUTES;
+}
+
+bool modelDirReadyForSpec(const ModelCatalog& cat, const std::wstring& modelsDir,
+                          const std::string& id) {
+  const ModelSpec* spec = findModelSpec(cat, id);
+  if (!spec) return modelDirReady(modelsDir, id);
+  const std::wstring base = joinPath(modelsDir, spec->dir);
+  if (!spec->files.empty()) {
+    for (const auto& f : spec->files) {
+      if (GetFileAttributesW(joinPath(base, f.name).c_str()) == INVALID_FILE_ATTRIBUTES)
+        return false;
+    }
+    return true;
+  }
+  return modelDirReady(modelsDir, spec->dir);
 }
 
 std::wstring extractUrlHost(const std::wstring& url) {
@@ -1720,12 +1747,12 @@ bool ensureModels(const ModelCatalog& cat, const std::wstring& modelsDir,
 
   int totalToFetch = 0;
   for (const auto& id : ids) {
-    if (!modelDirReady(modelsDir, id)) ++totalToFetch;
+    if (!modelDirReadyForSpec(cat, modelsDir, id)) ++totalToFetch;
   }
   int fetchIdx = 0;
 
   for (const auto& id : ids) {
-    if (modelDirReady(modelsDir, id)) continue;  // already installed
+    if (modelDirReadyForSpec(cat, modelsDir, id)) continue;  // already installed
     ++fetchIdx;
 
     const ModelSpec* spec = findModelSpec(cat, id);
@@ -1843,7 +1870,7 @@ bool ensureModels(const ModelCatalog& cat, const std::wstring& modelsDir,
           retriedFromZero = true;
         }
       }
-      if (!modelDirReady(modelsDir, spec->dir)) {
+      if (!modelDirReadyForSpec(cat, modelsDir, spec->id)) {
         error = L"模型文件缺失：" + label;
         return false;
       }
