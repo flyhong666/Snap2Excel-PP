@@ -1,0 +1,103 @@
+{
+  "schema_version": 2,
+  "description": "Declarative Golden Regression Manifest for Snap2Excel-PP. Reference .xlsx workbooks are immutable ground truth and must never be overwritten during verification.",
+  "profiles": {
+    "core": {
+      "description": "Deterministic 6-model core self baseline (pins optional auxiliary DL/SLANeXt models off so installing extra models in models/ never alters golden outputs)",
+      "base_args": [
+        "--algorithm",
+        "self",
+        "--no-dl",
+        "--no-slanext",
+        "--no-layout",
+        "--no-doc-ori",
+        "--no-auto-download"
+      ],
+      "mode": "exact_cells_and_merges"
+    },
+    "dl": {
+      "description": "Shipping default Auto + full auxiliary DL pipeline structural & content regression gate",
+      "base_args": [
+        "--algorithm",
+        "auto",
+        "--no-auto-download"
+      ],
+      "mode": "teds_threshold",
+      "min_mean_teds": 95.0,
+      "min_item_teds": 85.0
+    }
+  },
+  "corpora": [
+    {
+      "name": "public",
+      "dir": "verify/golden/public",
+      "required": true
+    },
+    {
+      "name": "private",
+      "dir": "verify/golden/private",
+      "required": false
+    }
+  ],
+  "sample_overrides": {
+    "Clipboard_20261206_204203": {
+      "known_merge_diffs": {
+        "missing": [[1, 1, 1, 6], [2, 1, 2, 6]],
+        "extra": [[1, 1, 1, 5], [2, 1, 2, 5]],
+        "reason": "Commit 39dbf8f pruned trailing empty phantom 6th column (spanning headers R1/R2 narrowed 1..6 -> 1..5; 0 cell text diffs)."
+      }
+    },
+    "四个一体化_考评表": {
+      "extra_args": [
+        "--enhance-watermark"
+      ],
+      "note": "Translucent page stamp ('第1页') crosses data rows; reference baseline was accepted with --enhance-watermark.",
+      "known_merge_diffs": {
+        "missing": [[1, 2, 1, 6], [1, 7, 1, 13]],
+        "extra": [[1, 2, 1, 13]],
+        "reason": "Top title row span unified from split R1C2:C6 + R1C7:C13 into R1C2:C13; all 13 body/header merges and all cell values match."
+      }
+    },
+    "bank_statement_complex_online_6m_encrypted": {
+      "kind": "pdf_text",
+      "extra_args": [
+        "--pdf-password",
+        "123456"
+      ],
+      "note": "RC4-encrypted 3-page electronic online-banking statement PDF (cross-page merge + header dedup).",
+      "known_merge_diffs": {
+        "missing": [[52, 1, 52, 3]],
+        "extra": [],
+        "reason": "Native PDF text-layer keeps row 52 summary label in A52 without synthetic A52:C52 merge; all 52x7 cell texts match."
+      }
+    },
+    "bank_statement_simple_online_1p": {
+      "kind": "pdf_text",
+      "extra_args": [],
+      "note": "Single-page electronic online-banking statement PDF (native PDFium text-layer extraction)."
+    },
+    "测试图": {
+      "known_diffs": [
+        {
+          "sheet": 0,
+          "row": 29,
+          "col": 11,
+          "expected": "钦北区",
+          "actual": "饮北区",
+          "reason": "Pre-existing ONNX PP-OCRv6_small_rec single-glyph difference vs Paddle 3.0 PIR baseline (since v1.3.3)."
+        },
+        {
+          "sheet": 0,
+          "row": 38,
+          "col": 6,
+          "expected": "邢坡县",
+          "actual": "邪坡县",
+          "reason": "Pre-existing ONNX PP-OCRv6_small_rec single-glyph difference vs Paddle 3.0 PIR baseline (since v1.3.3)."
+        }
+      ]
+    }
+  },
+  "excluded_samples": {
+    "bank_statement_complex_terminal_scan_2p": "纯扫描无文本层 PDF 且不透明红章物理遮盖文字笔画，OCR 无法凭空恢复被盖笔画（仅保留人工抽检，不纳入逐格硬门禁）"
+  }
+}

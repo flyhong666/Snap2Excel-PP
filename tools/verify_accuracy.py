@@ -44,7 +44,14 @@ import time
 from collections import Counter
 
 import openpyxl
+import warnings
 from rapidfuzz.distance import Levenshtein
+
+warnings.filterwarnings(
+    "ignore",
+    message="Workbook contains no default style.*",
+    category=UserWarning,
+)
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 IMAGE_EXTS = {".png", ".jpg", ".jpeg", ".bmp", ".webp", ".pdf"}
@@ -335,9 +342,9 @@ def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--cli", default=str(ROOT / "build" / "Snap2Excel-PP-cli.exe"))
     parser.add_argument("--models", default=str(ROOT / "models"))
-    parser.add_argument("--gt-dir", default=str(ROOT / "verify" / "private" / "shangmi"))
-    parser.add_argument("--algorithms", default="self,mineru")
-    parser.add_argument("--out-dir", default=str(ROOT / "out" / "accuracy"))
+    parser.add_argument("--gt-dir", default=str(ROOT / "verify" / "benchmarks" / "复杂表格80"))
+    parser.add_argument("--algorithms", default="self")
+    parser.add_argument("--out-dir", default=str(ROOT / "out" / "verify" / "accuracy"))
     parser.add_argument("--metric", choices=["strict", "loose", "teds", "all"], default="strict")
     parser.add_argument("--min-accuracy", type=float, default=None,
                         help="gate; defaults to 100 for strict and 0 (report only) otherwise")

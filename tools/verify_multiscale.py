@@ -22,11 +22,11 @@ DEFAULT_SCALES = [0.75, 0.85, 1.0, 1.25, 1.5]
 
 DEFAULT_SEEDS = [
     # Golden public/private clean tables
-    "verify/public/Clipboard_20261206_150103.png",
-    "verify/public/Clipboard_20261206_204203.png",
-    "verify/public/测试图.png",
-    "verify/private/issue7_colored_header_table.png",
-    "verify/private/issue7_dotted_grid_merged.png",
+    "verify/golden/public/Clipboard_20261206_150103.png",
+    "verify/golden/public/Clipboard_20261206_204203.png",
+    "verify/golden/public/测试图.png",
+    "verify/golden/private/issue7_colored_header_table.png",
+    "verify/golden/private/issue7_dotted_grid_merged.png",
     # Representative edge-suite tables
     "out/edge_suite/01_宽表分辨率悬崖/wide_cliff_03_w1570_c18.png",
     "out/edge_suite/02_强高亮底色与窄列单数字/highlight_narrow_01.png",
@@ -71,7 +71,7 @@ def prepare_multiscale_gt(repo: Path, seeds: List[str], scales: List[float], gt_
 def main() -> None:
     parser = argparse.ArgumentParser(description="Multi-scale metamorphic stress test")
     parser.add_argument("--cli", default="build/Snap2Excel-PP-cli.exe")
-    parser.add_argument("--out-dir", default="out/multiscale")
+    parser.add_argument("--out-dir", default="out/verify/multiscale")
     parser.add_argument("--scales", default="0.75,0.85,1.0,1.25,1.5")
     parser.add_argument("--batch-size", type=int, default=20)
     args = parser.parse_args()

@@ -11,7 +11,7 @@
 | ONNX Runtime DirectML 1.24.4 + DirectML 1.15.4 | `third_party/onnxruntime`（`include/`、`lib/onnxruntime.lib`、`bin/onnxruntime.dll`、`bin/onnxruntime_providers_shared.dll`、`bin/DirectML.dll`） |
 | OpenVINO C CPU / GPU 运行时 | `third_party/openvino/bin`（`openvino_c.dll`、`openvino.dll`、`openvino_intel_cpu_plugin.dll`、`openvino_intel_gpu_plugin.dll`、`openvino_onnx_frontend.dll`、`cache.json`、`tbb12.dll`、`tbbbind_2_5.dll`、`tbbmalloc.dll`），运行时动态加载 |
 | ONNX Runtime CUDA 12 EP（可选） | `onnxruntime_providers_cuda.dll` + CUDA 12 / cuDNN 9 运行时，与 VLM 共用 CUDA 12，发布时单独打成 `Snap2Excel-PP-cuda-ocr.zip` |
-| OpenCV 5.0.0 静态库 | 跑 `build_opencv5.bat <OpenCV 5.0.0 源码目录>` 编译到 `third_party/opencv5_install`（仅编 `core`/`geometry`/`imgproc`/`imgcodecs`/`flann`/`features`） |
+| OpenCV 5.0.0 静态库 | 跑 `scripts\build_opencv5.bat <OpenCV 5.0.0 源码目录>` 编译到 `third_party/opencv5_install`（仅编 `core`/`geometry`/`imgproc`/`imgcodecs`/`flann`/`features`） |
 | PDFium (Windows x64, BSD) | 仓库已内置在 `third_party/pdfium`；更新或重下跑 `python tools\fetch_pdfium.py` |
 | llama.cpp Windows x64 SDK（可选） | 跑 `python tools\fetch_llama.py --backend vulkan` 下载到 `third_party/llama`；检测到头文件和库文件时自动启用 `SNAP2EXCEL_ENABLE_LLAMA=1` |
 | MinerU2.5-Pro-1.2B GGUF（可选） | `python tools\fetch_llama.py --skip-runtime --download-model`，或运行时自动下载到 `models\MinerU2.5-Pro-1.2B\` |
@@ -50,15 +50,18 @@ build_cmake\Snap2Excel-PP-cli.exe table.png --models models --out result.xlsx
   - 物理核 ≥ 4 时文本支路（det → rec）与表格支路（cls → struct → cell）只读共享 `bgr` 并行，可用内存 ≥ 8 GB 时 `recWorkers` 最多开到 16；
   - `Auto` 模式下无 CUDA 12 EP 时，`det` / `cell` 动态走 OpenVINO FP32，其余轻量模型走 ONNX Runtime CPU EP。
 
-### 发布前校验
+### 验证与发布前校验
 
-打包前运行：
+日常开发与打包前可直接通过统一入口 `verify.bat`（`tools\verify.py`）执行分级验证：
 
 ```bat
-python tools\verify_release_bundle.py --dir build_cmake
+verify.bat --tier fast                         rem 元数据一致性 + C++17 核心单元测试 (/W4 /WX)
+verify.bat --tier pdf                          rem 电子 PDF 原生文本层 + --doc (.docx) OOXML 门禁
+verify.bat                                     rem 完整确定性 Golden 逐格 + 合并区域回归门禁
+verify.bat --tier release --build-dir build    rem 全套回归 + 发布目录 PE64 / DELAYLOAD / DLL 闭包校验
 ```
 
-脚本检查主包必需的 22 个文件、`llama\ggml-cpu-*.dll` 与 `llama\ggml-vulkan.dll` 是否齐全、是否都是 AMD64 PE，并验证 `Snap2Excel-PP.exe` 的普通导入表不含 `onnxruntime.dll`、延迟导入表包含 `onnxruntime.dll`。
+其中 `tools\verify_release_bundle.py` 检查主包必需二进制、`llama\ggml-cpu-*.dll` 与 `llama\ggml-vulkan.dll` 是否齐全、是否都是 AMD64 PE，并验证 `Snap2Excel-PP.exe` 的普通导入表不含 `onnxruntime.dll`、延迟导入表包含 `onnxruntime.dll` 以及全部 PE 传递依赖闭合。
 
 ## 2. 默认模型组合（自研 / MinerU v4.4.1 共用）
 
@@ -105,16 +108,16 @@ Snap2Excel-PP/
 │   ├── xlsx.h               # 无依赖 XLSX 写出（inline string + stored ZIP）
 │   ├── main.cpp             # CLI 入口
 │   └── gui.cpp              # Win32 + Direct2D 界面
-├── resources/               # models.json、pipeline.json、config.json、版本号、图标与 manifest
-├── tools/                   # 模型/依赖拉取脚本、verify_release_bundle.py 等
+├── resources/               # app_version.h、models.json、pipeline.json、config.json、图标与 manifest
+├── tests/                   # 零外部 DLL 依赖的 C++17 核心单元测试（unit_tests.cpp）与 manual/ 联调桩
+├── verify/                  # golden/ 严格回归语料、benchmarks/ 大规模评测集与 triage/ 待排查样本
+├── tools/                   # verify.py 分级验证总控、模型工具链与 bench_gen/ 评测集生成器
+├── scripts/                 # build_opencv5.bat、fetch_build_deps.py、package_release.py、build_diff.py、build-pages.sh
 ├── guides/                  # 用户与开发文档
-├── docs/                    # 官网静态页与 DEPLOY.md
-├── functions/               # Cloudflare Pages Functions（/releases/* 中转）
-├── scripts/                 # build-pages.sh、package_release.py、build_diff.py
+├── docs/ & functions/       # 官网静态页（docs/）与 Cloudflare Pages Releases 下载中转
 ├── assets/                  # 截图与架构图
 ├── third_party/             # 第三方依赖
-├── verify/                  # public/ 公开语料与 private/ 本地语料
-└── CMakeLists.txt / *.bat / wrangler.toml / AGENTS.md
+└── CMakeLists.txt / build*.bat / verify.bat / wrangler.toml / AGENTS.md
 ```
 
 ## 4. 实现备注

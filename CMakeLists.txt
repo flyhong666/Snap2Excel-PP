@@ -9,6 +9,8 @@ set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded")
 
+enable_testing()
+
 # Vendored third-party C/C++ objects (compiled at /W0)
 add_library(snap2excel_vendor STATIC
   third_party/clipper.cpp
@@ -35,8 +37,9 @@ add_executable(unit_tests
   src/github_direct.cpp
 )
 target_link_libraries(unit_tests PRIVATE snap2excel_vendor winhttp.lib ws2_32.lib secur32.lib crypt32.lib)
-target_compile_definitions(unit_tests PRIVATE _CRT_SECURE_NO_WARNINGS NOMINMAX)
+target_compile_definitions(unit_tests PRIVATE _CRT_SECURE_NO_WARNINGS NOMINMAX MINIZ_NO_ZLIB_APIS)
 target_compile_options(unit_tests PRIVATE /W4 /WX /O2 /EHsc /utf-8)
+add_test(NAME unit_tests COMMAND unit_tests)
 
 # Core CLI & GUI targets (enabled when vendored ONNX/OpenCV/PDFium SDKs are present)
 if(EXISTS "${CMAKE_SOURCE_DIR}/third_party/onnxruntime/lib/onnxruntime.lib"
@@ -108,8 +111,41 @@ if(EXISTS "${CMAKE_SOURCE_DIR}/third_party/onnxruntime/lib/onnxruntime.lib"
     OBJECT_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/resources/config.json;${CMAKE_CURRENT_SOURCE_DIR}/resources/models.json"
   )
 
+  # Stage runtime DLLs into CMAKE_BINARY_DIR so built executables run directly in place
+  file(GLOB _ORT_DLLS "${CMAKE_SOURCE_DIR}/third_party/onnxruntime/bin/*.dll")
+  file(GLOB _OV_FILES "${CMAKE_SOURCE_DIR}/third_party/openvino/bin/*.dll" "${CMAKE_SOURCE_DIR}/third_party/openvino/bin/cache.json")
+  set(_STAGE_CMDS
+    COMMAND ${CMAKE_COMMAND} -E copy_if_different
+      "${CMAKE_SOURCE_DIR}/third_party/pdfium/bin/pdfium.dll" "${CMAKE_BINARY_DIR}/"
+  )
+  if(_ORT_DLLS)
+    list(APPEND _STAGE_CMDS COMMAND ${CMAKE_COMMAND} -E copy_if_different ${_ORT_DLLS} "${CMAKE_BINARY_DIR}/")
+  endif()
+  if(_OV_FILES)
+    list(APPEND _STAGE_CMDS COMMAND ${CMAKE_COMMAND} -E copy_if_different ${_OV_FILES} "${CMAKE_BINARY_DIR}/")
+  endif()
+  if(EXISTS "${CMAKE_SOURCE_DIR}/third_party/llama/bin")
+    foreach(_LL_DLL IN ITEMS ggml.dll ggml-base.dll libomp.dll llama.dll mtmd.dll)
+      if(EXISTS "${CMAKE_SOURCE_DIR}/third_party/llama/bin/${_LL_DLL}")
+        list(APPEND _STAGE_CMDS COMMAND ${CMAKE_COMMAND} -E copy_if_different
+          "${CMAKE_SOURCE_DIR}/third_party/llama/bin/${_LL_DLL}" "${CMAKE_BINARY_DIR}/")
+      endif()
+    endforeach()
+    list(APPEND _STAGE_CMDS
+      COMMAND cmd /c "if not exist \"${CMAKE_BINARY_DIR}\\llama\" mklink /J \"${CMAKE_BINARY_DIR}\\llama\" \"${CMAKE_SOURCE_DIR}\\third_party\\llama\\bin\" >nul"
+    )
+  endif()
+  foreach(_MSVC_DLL IN ITEMS MSVCP140.dll MSVCP140_1.dll VCRUNTIME140.dll VCRUNTIME140_1.dll)
+    if(EXISTS "$ENV{SystemRoot}/System32/${_MSVC_DLL}")
+      list(APPEND _STAGE_CMDS COMMAND ${CMAKE_COMMAND} -E copy_if_different
+        "$ENV{SystemRoot}/System32/${_MSVC_DLL}" "${CMAKE_BINARY_DIR}/")
+    endif()
+  endforeach()
+  add_custom_target(stage_runtime_dlls ${_STAGE_CMDS} COMMENT "Staging runtime DLLs to ${CMAKE_BINARY_DIR}")
+
   # CLI executable
   add_executable(Snap2Excel-PP-cli src/main.cpp resources/app.rc)
+  add_dependencies(Snap2Excel-PP-cli stage_runtime_dlls)
   target_include_directories(Snap2Excel-PP-cli PRIVATE "${CMAKE_SOURCE_DIR}/resources")
   target_link_libraries(Snap2Excel-PP-cli PRIVATE snap2excel_core ${COMMON_LIBS})
   target_link_directories(Snap2Excel-PP-cli PRIVATE ${COMMON_LIB_DIRS})
@@ -118,6 +154,7 @@ if(EXISTS "${CMAKE_SOURCE_DIR}/third_party/onnxruntime/lib/onnxruntime.lib"
 
   # GUI executable
   add_executable(Snap2Excel-PP WIN32 src/gui.cpp src/offline_bundle.cpp resources/app.rc)
+  add_dependencies(Snap2Excel-PP stage_runtime_dlls)
   target_include_directories(Snap2Excel-PP PRIVATE "${CMAKE_SOURCE_DIR}/resources")
   target_compile_definitions(Snap2Excel-PP PRIVATE UNICODE _UNICODE)
   target_link_libraries(Snap2Excel-PP PRIVATE

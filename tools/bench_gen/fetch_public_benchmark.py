@@ -27,8 +27,8 @@ import pyarrow.parquet as pq
 from lxml import html as lxml_html
 from PIL import Image
 
-ROOT = pathlib.Path(__file__).resolve().parent.parent
-OUT_ROOT = ROOT / "verify" / "private" / "holdout_public"
+ROOT = pathlib.Path(__file__).resolve().parents[2]
+OUT_ROOT = ROOT / "verify" / "benchmarks" / "private" / "holdout_public"
 
 SOURCES = {
     "pubtabnet": "https://hf-mirror.com/datasets/apoidea/pubtabnet-html/resolve/main/data/validation-00000-of-00001.parquet",

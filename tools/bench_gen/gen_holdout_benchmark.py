@@ -34,8 +34,8 @@ from reportlab.pdfbase.ttfonts import TTFont
 from reportlab.platypus import Paragraph, SimpleDocTemplate, Table, TableStyle
 from reportlab.lib.styles import ParagraphStyle
 
-ROOT = pathlib.Path(__file__).resolve().parent.parent
-OUT_ROOT = ROOT / "verify" / "private" / "holdout_synth"
+ROOT = pathlib.Path(__file__).resolve().parents[2]
+OUT_ROOT = ROOT / "verify" / "benchmarks" / "private" / "holdout_synth"
 CHROME_EXE = pathlib.Path(r"C:\Program Files\Google\Chrome\Application\chrome.exe")
 
 FONT_DIR = pathlib.Path(r"C:\Windows\Fonts")

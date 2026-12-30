@@ -18,7 +18,7 @@ import sys
 import openpyxl
 from PIL import Image, ImageDraw, ImageFont
 
-ROOT = pathlib.Path(__file__).resolve().parent.parent
+ROOT = pathlib.Path(__file__).resolve().parents[2]
 
 
 def load_font(size: int, bold: bool = False):

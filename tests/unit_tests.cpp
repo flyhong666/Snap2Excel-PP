@@ -1,6 +1,7 @@
 // Fast, zero-external-dependency C++17 unit tests for Snap2Excel-PP core modules.
 // Build & run in ~2 seconds with MSVC /W4 /WX (no ONNX/OpenCV/PDFium binaries required).
 #include <cmath>
+#include <cstdint>
 #include <cstdio>
 #include <filesystem>
 #include <fstream>
@@ -8,11 +9,14 @@
 #include <string>
 #include <vector>
 
+#include "binary_delta.h"
 #include "doc_docx.h"
 #include "export_formats.h"
 #include "github_direct.h"
 #include "miniz.h"
+#include "ooxml_common.h"
 #include "xlsx.h"
+#include "yaml_lite.h"
 
 namespace {
 
@@ -29,6 +33,129 @@ void check(bool cond, const char* expr, int line) {
 }
 
 #define CHECK(expr) check((expr), #expr, __LINE__)
+
+void appendLe32(std::vector<uint8_t>& buf, uint32_t v) {
+  for (int i = 0; i < 4; ++i) buf.push_back(static_cast<uint8_t>((v >> (8 * i)) & 0xFF));
+}
+
+void appendLe64(std::vector<uint8_t>& buf, uint64_t v) {
+  for (int i = 0; i < 8; ++i) buf.push_back(static_cast<uint8_t>((v >> (8 * i)) & 0xFF));
+}
+
+void testOoxmlSanitizeAndZip() {
+  using namespace tr::ooxml;
+
+  CHECK(colName(0) == "A");
+  CHECK(colName(25) == "Z");
+  CHECK(colName(26) == "AA");
+  CHECK(colName(701) == "ZZ");
+  CHECK(colName(702) == "AAA");
+
+  // Illegal XML 1.0 control bytes (0x00, 0x07, 0x1F) stripped; 0x0B/0x0C normalized to \n;
+  // valid Chinese UTF-8 preserved; lone invalid UTF-8 continuation byte 0xFF stripped.
+  std::string dirty = std::string("表\x00头", 7) + "\x07" + "A\x0B" + "B\x0C" + "C\x1F" + "\xFF" + "正常";
+  std::string clean = sanitizeXmlText(dirty);
+  CHECK(clean == "表头A\nB\nC正常");
+
+  std::string esc = xmlEscape("A&B<C>\"D\"'E'\n\x01Z");
+  CHECK(esc == "A&amp;B&lt;C&gt;&quot;D&quot;&apos;E&apos;&#10;Z");
+
+  // Stored ZIP round-trip verified through miniz
+  std::vector<ZipEntry> entries = {
+      {"hello.txt", "Snap2Excel-PP ZIP test"},
+      {"nested/utf8.txt", "中文内容校验 12345"},
+  };
+  std::string zipBytes = buildZipBytes(entries);
+  mz_zip_archive za{};
+  CHECK(mz_zip_reader_init_mem(&za, zipBytes.data(), zipBytes.size(), 0) != 0);
+  CHECK(mz_zip_reader_get_num_files(&za) == 2);
+  size_t sz = 0;
+  void* ptr = mz_zip_reader_extract_file_to_heap(&za, "nested/utf8.txt", &sz, 0);
+  CHECK(ptr != nullptr && std::string(static_cast<const char*>(ptr), sz) == "中文内容校验 12345");
+  mz_free(ptr);
+  mz_zip_reader_end(&za);
+}
+
+void testBinaryDeltaPatcher() {
+  const std::string oldStr = "ABCDEFGHIJKLMNOP";  // 16 bytes
+  // Target: "ABCD" (COPY 0,4) + "-XY-" (ADD 4) + "FGHJ" (DIFF_COPY from "EFGH" +1,+1,+1,+2)
+  std::vector<uint8_t> delta = {'S', '2', 'E', 'D'};
+  appendLe32(delta, 1);   // version 1
+  appendLe64(delta, 16);  // old_size
+  appendLe64(delta, 12);  // new_size
+
+  // OP_COPY offset=0 len=4 -> "ABCD"
+  delta.push_back(tr::delta::kOpCopy);
+  appendLe64(delta, 0);
+  appendLe32(delta, 4);
+
+  // OP_ADD len=4 "-XY-"
+  delta.push_back(tr::delta::kOpAdd);
+  appendLe32(delta, 4);
+  delta.insert(delta.end(), {'-', 'X', 'Y', '-'});
+
+  // OP_DIFF_COPY offset=4 ("EFGH") len=4 diff={1,1,1,2} -> "FGHJ"
+  delta.push_back(tr::delta::kOpDiffCopy);
+  appendLe64(delta, 4);
+  appendLe32(delta, 4);
+  delta.insert(delta.end(), {1, 1, 1, 2});
+
+  delta.push_back(tr::delta::kOpEnd);
+
+  std::string outNew, err;
+  CHECK(tr::delta::applyBinaryDeltaMem(reinterpret_cast<const uint8_t*>(oldStr.data()),
+                                       oldStr.size(), delta.data(), delta.size(), outNew, err));
+  CHECK(err.empty());
+  CHECK(outNew == "ABCD-XY-FGHJ");
+
+  // Reject wrong old_size
+  CHECK(!tr::delta::applyBinaryDeltaMem(reinterpret_cast<const uint8_t*>(oldStr.data()),
+                                        oldStr.size() - 1, delta.data(), delta.size(), outNew,
+                                        err));
+  CHECK(!err.empty());
+
+  // Reject bad magic
+  std::vector<uint8_t> badMagic = delta;
+  badMagic[0] = 'X';
+  CHECK(!tr::delta::applyBinaryDeltaMem(reinterpret_cast<const uint8_t*>(oldStr.data()),
+                                        oldStr.size(), badMagic.data(), badMagic.size(), outNew,
+                                        err));
+}
+
+void testYamlLiteParser() {
+  const std::filesystem::path tmpDir = std::filesystem::temp_directory_path() / "snap2excel_ut";
+  std::filesystem::create_directories(tmpDir);
+  const std::filesystem::path ymlPath = tmpDir / "inference_test.yml";
+
+  const std::string ymlContent =
+      "\xEF\xBB\xBF"  // UTF-8 BOM
+      "---\n"
+      "Global:\n"
+      "  model_name: SLANet_plus # inline comment\n"
+      "  thresh: 0.3\n"
+      "  max_side: 960\n"
+      "PostProcess:\n"
+      "  character_dict:\n"
+      "  - 'a''b'\n"
+      "  - \"#not_a_comment\"\n"
+      "  - 表格\n";
+  {
+    std::ofstream out(ymlPath, std::ios::binary);
+    out.write(ymlContent.data(), static_cast<std::streamsize>(ymlContent.size()));
+  }
+
+  auto root = tr::loadYaml(ymlPath.string());
+  CHECK(root != nullptr && root->has("Global") && root->has("PostProcess"));
+  CHECK(root->at("Global").at("model_name").str() == "SLANet_plus");
+  CHECK(std::abs(root->at("Global").at("thresh").num() - 0.3) < 1e-9);
+  CHECK(root->at("Global").at("max_side").integer() == 960);
+
+  const auto& dict = root->at("PostProcess").at("character_dict");
+  CHECK(dict.kind == tr::YamlNode::kSeq && dict.seq.size() == 3);
+  CHECK(dict.seq[0]->str() == "a'b");
+  CHECK(dict.seq[1]->str() == "#not_a_comment");
+  CHECK(dict.seq[2]->str() == "表格");
+}
 
 void testSmartNumberParsing() {
   using tr::xlsx_detail::tryParseExcelNumber;
@@ -205,7 +332,6 @@ void testDocxLayoutAndSectionSwitching() {
   doc.pageWidthPt = 595.28;
   doc.pageHeightPt = 841.89;
 
-  // Page 1: centered title + justified body paragraph with 2-char first-line indent + KV form table
   {
     tr::DocBlock b;
     b.kind = tr::DocBlock::Kind::Paragraph;
@@ -241,7 +367,6 @@ void testDocxLayoutAndSectionSwitching() {
     }
     doc.blocks.push_back(std::move(t));
   }
-  // Section switch to landscape A4
   {
     tr::DocBlock pb;
     pb.kind = tr::DocBlock::Kind::PageBreak;
@@ -249,7 +374,6 @@ void testDocxLayoutAndSectionSwitching() {
     pb.nextPageHeightPt = 595.28;
     doc.blocks.push_back(std::move(pb));
   }
-  // Page 2: structured landscape 8-column table
   {
     tr::DocBlock t;
     t.kind = tr::DocBlock::Kind::Table;
@@ -277,17 +401,13 @@ void testDocxLayoutAndSectionSwitching() {
   mz_free(xmlPtr);
   mz_zip_reader_end(&za);
 
-  // Justified paragraph + both twips & chars first-line indent
   CHECK(xml.find("w:jc w:val=\"both\"") != std::string::npos);
   CHECK(xml.find("w:firstLine=\"480\"") != std::string::npos);
   CHECK(xml.find("w:firstLineChars=\"200\"") != std::string::npos);
-  // Fixed table layout present
   CHECK(xml.find("<w:tblLayout w:type=\"fixed\"") != std::string::npos);
-  // Only the second table (structured data table) gets <w:tblHeader/>, not the KV form table
   const size_t firstHdr = xml.find("<w:tblHeader");
   const size_t secondTbl = xml.find("<w:tbl>", xml.find("<w:tbl>") + 1);
   CHECK(firstHdr != std::string::npos && secondTbl != std::string::npos && firstHdr > secondTbl);
-  // Intermediate section break keeps portrait A4, trailing section is landscape A4
   CHECK(xml.find("<w:pgSz w:w=\"11906\" w:h=\"16838\"") != std::string::npos);
   CHECK(xml.find("w:orient=\"landscape\"") != std::string::npos);
 }
@@ -322,8 +442,9 @@ void testDocxOmmlFormulaOoxml() {
   CHECK(xml.find("<m:rad>") != std::string::npos);
   CHECK(xml.find("<m:sSup>") != std::string::npos);
   CHECK(xml.find("<m:nary>") != std::string::npos);
-  CHECK(xml.find("\xCE\xB1") != std::string::npos);  // alpha
+  CHECK(xml.find("\xCE\xB1") != std::string::npos);
 }
+
 void testGithubDirectHostMatching() {
   CHECK(tr::isGithubDirectHost(L"github.com"));
   CHECK(tr::isGithubDirectHost(L"GitHub.COM"));
@@ -350,7 +471,6 @@ void testGithubDirectLive() {
     std::printf("[LIVE] DoH github.com -> %s (%zu IPs)\n", ips[0].c_str(), ips.size());
   }
 
-  // 1) Full manifest fetch across 302 redirects (github.com -> release-assets.githubusercontent.com)
   tr::DirectRequestOptions opt;
   opt.connectTimeoutMs = 6000;
   opt.ioTimeoutMs = 8000;
@@ -373,9 +493,7 @@ void testGithubDirectLive() {
   CHECK(hdrs.status == 200);
   CHECK(body.find("\"version\"") != std::string::npos);
   CHECK(body.find("\"sha256\"") != std::string::npos);
-  std::printf("[LIVE] update.json: status=%d bytes=%zu\n", hdrs.status, body.size());
 
-  // 2) Range request (206 Partial Content) over empty-SNI SChannel TLS
   opt.rangeHeader = L"Range: bytes=0-63\r\n";
   tr::DirectResponseHeaders rHdrs;
   std::string rBody;
@@ -396,13 +514,14 @@ void testGithubDirectLive() {
   CHECK(rBody.size() == 64);
   CHECK(!rHdrs.contentRange.empty());
   CHECK(body.size() >= 64 && rBody == body.substr(0, 64));
-  std::printf("[LIVE] Range 0-63: status=%d bytes=%zu match=%d\n", rHdrs.status, rBody.size(),
-              (int)(body.size() >= 64 && rBody == body.substr(0, 64)));
 }
 
 }  // namespace
 
 int main(int argc, char** argv) {
+  testOoxmlSanitizeAndZip();
+  testBinaryDeltaPatcher();
+  testYamlLiteParser();
   testSmartNumberParsing();
   testXlsxGenerationAndSheetNames();
   testMarkdownAndTextExport();

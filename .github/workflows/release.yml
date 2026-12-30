@@ -98,7 +98,7 @@ jobs:
         run: |
           curl -L -o opencv.zip https://github.com/opencv/opencv/archive/refs/tags/5.0.0.zip || exit /b 1
           powershell -NoProfile -Command "Expand-Archive -Path opencv.zip -DestinationPath . -Force" || exit /b 1
-          call build_opencv5.bat "%CD%\opencv-5.0.0" || exit /b 1
+          call scripts\build_opencv5.bat "%CD%\opencv-5.0.0" || exit /b 1
           rmdir /s /q opencv-5.0.0\build
           del opencv.zip
 
