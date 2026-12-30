@@ -38,6 +38,7 @@
 #include <nlohmann/json.hpp>
 
 #include "mineru_table.h"
+#include "vlm_policy.h"
 #include "win_path.h"
 
 #ifdef SNAP2EXCEL_ENABLE_LLAMA
@@ -980,24 +981,83 @@ struct VlmEngine::Impl {
     });
   }
 
-  static bool nativeGpuAvailable() {
+  static bool nativeDedicatedGpuAvailable() {
     if (!llama_supports_gpu_offload()) return false;
-    return ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_GPU) != nullptr;
+    ggml_backend_dev_t dgpu = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_GPU);
+    if (!dgpu) return false;
+#ifdef _WIN32
+    const uint64_t vram = vlm_policy::queryMaxHardwareDedicatedVramBytes();
+    if (vram > 0 && !vlm_policy::shouldUseGpuForVlmAuto(true, vram)) return false;
+#endif
+    return true;
   }
 
-  bool loadNative(bool useGpu, std::string& error) {
+  static bool nativeAnyGpuAvailable() {
+    if (!llama_supports_gpu_offload()) return false;
+    return ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_GPU) != nullptr ||
+           ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_IGPU) != nullptr;
+  }
+
+  static bool llamaProgressCancelCheck(float /*progress*/, void* userData) {
+    const auto* cancel = static_cast<const std::atomic<bool>*>(userData);
+    return !(cancel && cancel->load());
+  }
+
+  static void prefetchFileSequentialIfHeadroom(const std::string& pathUtf8,
+                                               const std::atomic<bool>* cancel) {
+#ifdef _WIN32
+    const uint64_t avail = vlm_policy::queryAvailablePhysicalRamBytes();
+    if (avail < 2300ULL * 1024ULL * 1024ULL) return;
+    HANDLE hFile = CreateFileW(widenUtf8(pathUtf8).c_str(), GENERIC_READ,
+                               FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                               nullptr, OPEN_EXISTING, FILE_FLAG_SEQUENTIAL_SCAN, nullptr);
+    if (hFile == INVALID_HANDLE_VALUE) return;
+    std::vector<char> chunk(8 * 1024 * 1024);
+    DWORD got = 0;
+    while (ReadFile(hFile, chunk.data(), static_cast<DWORD>(chunk.size()), &got, nullptr) &&
+           got > 0) {
+      if (cancel && cancel->load()) break;
+    }
+    CloseHandle(hFile);
+#else
+    (void)pathUtf8;
+    (void)cancel;
+#endif
+  }
+
+  bool loadNative(bool useGpu, const std::atomic<bool>* cancel, std::string& error) {
     releaseUnlocked();
+    checkCancel(cancel);
     ensureLlamaBackendInit(opts.llamaBinDir);
 
-    if (useGpu && !nativeGpuAvailable()) {
+    if (useGpu && !nativeAnyGpuAvailable()) {
       error = "当前 llama.cpp 运行时未检测到可用 GPU 后端（CUDA/Vulkan）。";
       return false;
     }
 
+    ggml_backend_dev_t cpuDev = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU);
+    ggml_backend_dev_t dgpuDev = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_GPU);
+    ggml_backend_dev_t igpuDev = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_IGPU);
+
+    // Pin explicit device lists so UMA Vulkan devices (e.g. Intel Iris Xe) are never
+    // implicitly bound when !useGpu, avoiding non-pageable Vulkan_Host DMA buffers.
+    ggml_backend_dev_t cpuOnlyDevs[2] = {cpuDev, nullptr};
+    ggml_backend_dev_t explicitGpuDevs[3] = {dgpuDev ? dgpuDev : igpuDev, cpuDev, nullptr};
+
     llama_model_params mparams = llama_model_default_params();
     mparams.n_gpu_layers = effectiveGpuLayers(useGpu);
+    mparams.progress_callback = llamaProgressCancelCheck;
+    mparams.progress_callback_user_data =
+        const_cast<void*>(static_cast<const void*>(cancel));
+    if (!useGpu && cpuDev) {
+      mparams.devices = cpuOnlyDevs;
+      mparams.load_mode = LLAMA_LOAD_MODE_MMAP;
+    } else if (useGpu && (dgpuDev || igpuDev)) {
+      mparams.devices = explicitGpuDevs;
+    }
 
     model = llama_model_load_from_file(opts.modelPath.c_str(), mparams);
+    checkCancel(cancel);
     if (!model) {
       error = "无法加载 VLM GGUF 模型：" + opts.modelPath;
       return false;
@@ -1021,13 +1081,28 @@ struct VlmEngine::Impl {
       return false;
     }
 
+    prefetchFileSequentialIfHeadroom(opts.mmprojPath, cancel);
+    checkCancel(cancel);
+
     mtmd_context_params vparams = mtmd_context_params_default();
     vparams.use_gpu = useGpu;
+    if (!useGpu && cpuDev) {
+      vparams.device = cpuDev;
+    } else if (useGpu && (dgpuDev || igpuDev)) {
+      vparams.device = dgpuDev ? dgpuDev : igpuDev;
+    }
     vparams.n_threads = effectiveThreads();
     vparams.print_timings = false;
     vparams.warmup = false;
+    if (vlm_policy::queryAvailablePhysicalRamBytes() < 4096ULL * 1024ULL * 1024ULL) {
+      vparams.image_max_tokens = 1280;
+    }
+    vparams.progress_callback = llamaProgressCancelCheck;
+    vparams.progress_callback_user_data =
+        const_cast<void*>(static_cast<const void*>(cancel));
 
     mctx = mtmd_init_from_file(opts.mmprojPath.c_str(), model, vparams);
+    checkCancel(cancel);
     if (!mctx || !mtmd_support_vision(mctx)) {
       releaseUnlocked();
       error = "无法加载 VLM 视觉编码器（mmproj）：" + opts.mmprojPath;
@@ -1167,14 +1242,15 @@ struct VlmEngine::Impl {
     if (!nativeLoaded) {
       std::string err;
       if (opts.device == VlmDevice::Cpu) {
-        if (!loadNative(false, err)) throw std::runtime_error(err);
+        if (!loadNative(false, cancel, err)) throw std::runtime_error(err);
       } else if (opts.device == VlmDevice::Gpu) {
-        if (!loadNative(true, err)) throw std::runtime_error(err);
+        if (!loadNative(true, cancel, err)) throw std::runtime_error(err);
       } else {
-        // Auto: prefer GPU when available, fall back seamlessly to CPU on any load error.
-        if (!nativeGpuAvailable() || !loadNative(true, err)) {
+        // Auto: prefer dedicated GPU (>= 1.5 GiB dedicated VRAM) when available; on
+        // UMA integrated GPUs (e.g. Intel Iris Xe) go straight to pinned-CPU + mmap.
+        if (!nativeDedicatedGpuAvailable() || !loadNative(true, cancel, err)) {
           std::string cpuErr;
-          if (!loadNative(false, cpuErr)) {
+          if (!loadNative(false, cancel, cpuErr)) {
             throw std::runtime_error(err.empty() ? cpuErr : (err + "；CPU 回退失败：" + cpuErr));
           }
         }
@@ -1189,7 +1265,7 @@ struct VlmEngine::Impl {
       if (opts.device == VlmDevice::Auto && nativeUsingGpu) {
         // GPU runtime failure (e.g. VRAM OOM on large table): fall back cleanly to CPU.
         std::string cpuErr;
-        if (loadNative(false, cpuErr)) {
+        if (loadNative(false, cancel, cpuErr)) {
           return inferNativeOnce(bgr, userPrompt, isTable, progress, cancel);
         }
       }
@@ -1362,10 +1438,13 @@ struct VlmEngine::Impl {
         if (progress) progress(15, L"正在启动 MinerU VLM（GPU）…");
         if (!startManagedServer(serverExe, true, cancel, err)) throw std::runtime_error(err);
       } else {
-        // Auto: try GPU when a GPU backend DLL is present, otherwise start directly on CPU;
-        // if GPU launch fails, fall back automatically to CPU.
+        // Auto: only start on GPU when both a GPU backend DLL AND dedicated hardware
+        // VRAM (>= 1.5 GiB) exist; skip UMA integrated GPUs (e.g. Intel Iris Xe).
+        const uint64_t dedVram = vlm_policy::queryMaxHardwareDedicatedVramBytes();
+        const bool canAutoGpu =
+            gpuDllPresent && vlm_policy::shouldUseGpuForVlmAuto(dedVram > 0, dedVram);
         bool started = false;
-        if (gpuDllPresent) {
+        if (canAutoGpu) {
           if (progress) progress(15, L"正在启动 MinerU VLM（GPU）…");
           started = startManagedServer(serverExe, true, cancel, err);
         }
@@ -1410,7 +1489,6 @@ struct VlmEngine::Impl {
     cmd += L" -n " + std::to_wstring(std::max(64, opts.maxNewTokens));
     cmd += L" -t " + std::to_wstring(effectiveThreads());
     cmd += L" -ngl " + std::to_wstring(effectiveGpuLayers(useGpu));
-    cmd += L" --special";
     if (!useGpu) cmd += L" --no-mmproj-offload";
     cmd += L" --temp 0 --top-k 1 --top-p 0.01 --no-display-prompt";
     if (isTable) cmd += L" --presence-penalty 1.0 --frequency-penalty 0.005";

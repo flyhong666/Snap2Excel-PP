@@ -19,6 +19,7 @@
 #include "logger.h"
 #include "mineru_table.h"
 #include "mineru_vlm.h"
+#include "vlm_policy.h"
 #include "orientation.h"
 #include "pdf_merge.h"
 #include "pdf_render.h"
@@ -1267,6 +1268,19 @@ struct Recognizer::Impl {
 
   const std::string& resolvePrimaryStructureDir(const std::string&) const {
     return dirs.structure;
+  }
+
+  void releaseCachedModelsForVlm() const {
+    ocr.reset();
+    cls.reset();
+    docOri.reset();
+    layoutDet.reset();
+    wiredLineSeg.reset();
+    structure.reset();
+    structureDir_.clear();
+    cell.reset();
+    cellDir_.clear();
+    releaseNeuralServiceModels();
   }
 
   // One image end to end. `isPdfPage` enables PDF-tuned OCR detection resolution,
@@ -3951,16 +3965,9 @@ std::vector<TableResult> Recognizer::Impl::runImageMinerUVlm(const cv::Mat& bgrI
   // core count, unlike the memory-bandwidth-bound det/cls/struct/cell branches. It runs
   // standalone (no CV branch contending), so give it every physical (P-)core by default
   // instead of the low tableBranchThreads budget; --vlm-threads still overrides.
-  // Free cached Paddle predictors before initializing VLM so Paddle's GPU memory pool
-  // does not starve llama.cpp when both use CUDA in the same session.
-  ocr.reset();
-  cls.reset();
-  docOri.reset();
-  layoutDet.reset();
-  structure.reset();
-  structureDir_.clear();
-  cell.reset();
-  cellDir_.clear();
+  // Free cached ONNX / DirectML / OpenVINO sessions before initializing VLM so their
+  // working set and shared iGPU aperture do not starve llama.cpp / mtmd.
+  releaseCachedModelsForVlm();
 
   const int cpuThreads = std::max(1, hwProfile.perfCores);
 
@@ -5052,14 +5059,37 @@ std::vector<TableResult> Recognizer::Impl::runImage(
       dirs.enhance.mode != PreprocessMode::RawModel &&
       !ocrBoxes.empty() && !result.grid.empty() && !result.grid[0].empty()) {
     int nonEmptyRec = 0, lowConfRec = 0;
-    double scoreSum = 0.0;
+    int substRec = 0, substLowConfRec = 0;
+    int fmtNoiseRec = 0;
+    double scoreSum = 0.0, substScoreSum = 0.0;
     for (const auto& b : ocrBoxes) {
       if (b.text.empty()) continue;
       ++nonEmptyRec;
       scoreSum += b.score;
       if (b.score < 0.85) ++lowConfRec;
+      if (vlm_policy::isSubstantiveOcrToken(b.text)) {
+        ++substRec;
+        substScoreSum += b.score;
+        if (b.score < 0.85) ++substLowConfRec;
+      } else if (vlm_policy::isFormattingMarkNoiseToken(b.text)) {
+        ++fmtNoiseRec;
+      }
     }
     const double meanRecScore = nonEmptyRec > 0 ? (scoreSum / (double)nonEmptyRec) : 1.0;
+    const double substMeanRecScore =
+        substRec > 0 ? (substScoreSum / (double)substRec) : meanRecScore;
+
+    const bool filterFmtNoise = vlm_policy::shouldFilterFormattingMarkNoiseForAuto(
+        isStrongWired(), substRec, substMeanRecScore, fmtNoiseRec);
+    std::vector<OcrBox> filteredOcrBoxes;
+    if (filterFmtNoise) {
+      filteredOcrBoxes.reserve(ocrBoxes.size());
+      for (const auto& b : ocrBoxes) {
+        if (!b.text.empty() && vlm_policy::isFormattingMarkNoiseToken(b.text)) continue;
+        filteredOcrBoxes.push_back(b);
+      }
+    }
+    const std::vector<OcrBox>& routeOcrBoxes = filterFmtNoise ? filteredOcrBoxes : ocrBoxes;
 
     cv::Mat vlmHMask, vlmVMask;
     if (result.tableCls == "wired_table") {
@@ -5068,7 +5098,7 @@ std::vector<TableResult> Recognizer::Impl::runImage(
                                                  /*suppressDarkHalo=*/true);
     }
     table_scorer::TableEvidenceReport finalEv = table_scorer::evaluateTableEvidence(
-        result, ocrBoxes, vlmHMask, vlmVMask, bgr.cols, bgr.rows);
+        result, routeOcrBoxes, vlmHMask, vlmVMask, bgr.cols, bgr.rows);
 
     // Stage 1: Fast MinerU Basic fallback when SelfDeveloped shows residual anomalies.
     const bool needsMineruFallback =
@@ -5080,7 +5110,7 @@ std::vector<TableResult> Recognizer::Impl::runImage(
         if (mineruTables.size() == 1 && !mineruTables[0].grid.empty() &&
             !mineruTables[0].grid[0].empty()) {
           const table_scorer::TableEvidenceReport mineruEv = table_scorer::evaluateTableEvidence(
-              mineruTables[0], ocrBoxes, vlmHMask, vlmVMask, bgr.cols, bgr.rows);
+              mineruTables[0], routeOcrBoxes, vlmHMask, vlmVMask, bgr.cols, bgr.rows);
           const bool textPreserved =
               mineruEv.totalChars >= (int)std::round((double)finalEv.totalChars * 0.90);
           const bool energyMuchBetter = (mineruEv.energy() + 10.0 < finalEv.energy()) &&
@@ -5109,8 +5139,17 @@ std::vector<TableResult> Recognizer::Impl::runImage(
     }
 
     // Stage 2: Dual-gate low-false-positive local VLM escalation.
+    // On defect-free strong-wired forms filled with short formatting marks (e.g. Word '↵'
+    // symbols in empty cells), evaluate Tier-A confidence on substantive text boxes so
+    // non-lexical empty-cell marks do not trigger an unnecessary 1.72 GB VLM reload.
+    const bool useSubstConf = vlm_policy::shouldUseSubstantiveConfidenceForTierA(
+        isStrongWired(), finalEv.energy(), finalEv.ocrMatchRatio(), nonEmptyRec, substRec);
+    const int effRecCount = useSubstConf ? substRec : nonEmptyRec;
+    const int effLowConf = useSubstConf ? substLowConfRec : lowConfRec;
+    const double effMeanScore = useSubstConf ? substMeanRecScore : meanRecScore;
+
     const table_scorer::VlmRouteDecision route = table_scorer::decideVlmEscalation(
-        finalEv, ocrRows, nonEmptyRec, lowConfRec, meanRecScore, isStrongWired(),
+        finalEv, ocrRows, effRecCount, effLowConf, effMeanScore, isStrongWired(),
         bgr.cols, bgr.rows);
 
     if (route.shouldEscalate) {
@@ -5118,48 +5157,70 @@ std::vector<TableResult> Recognizer::Impl::runImage(
       std::string vlmErr;
       if (mineru::resolveVlmModelFiles(dirs.modelsRoot, vlmOpts, vlmErr) &&
           mineru::checkVlmRuntime(dirs.modelsRoot, vlmOpts, vlmErr)) {
-        TR_LOG_INFO("vlm_route",
-                    "escalate tier=%s reason=%s mean_rec=%.3f low_conf=%d/%d "
-                    "self(R=%d,C=%d,E=%.1f,match=%.2f,blank=%.2f,cram=%d)",
-                    route.tier, route.reason.c_str(), meanRecScore, lowConfRec, nonEmptyRec,
-                    finalEv.rows, finalEv.cols, finalEv.energy(), finalEv.ocrMatchRatio(),
-                    finalEv.blankRowRatio(), finalEv.crammedMultiLineRows);
-        report(96, L"检测到复杂/异常表格，启用 VLM 模型复核…");
-        const int cpuThreads = std::max(1, hwProfile.perfCores);
-        try {
-          std::vector<TableResult> vlmTables;
-          const cv::Mat& vlmInput = (bgr.cols == orientedIn.cols && bgr.rows == orientedIn.rows)
-                                        ? orientedIn
-                                        : bgr;
-          if (reuseModels) {
-            if (!vlmEngine) {
-              vlmEngine = std::make_unique<mineru::VlmEngine>(vlmOpts, dirs.modelsRoot, cpuThreads);
-            }
-            vlmTables = vlmEngine->recognizeTables(vlmInput, false, result.tableCls, nullptr, cancel);
-          } else {
-            mineru::VlmEngine localVlm(vlmOpts, dirs.modelsRoot, cpuThreads);
-            vlmTables = localVlm.recognizeTables(vlmInput, false, result.tableCls, nullptr, cancel);
+        const char* envVlmUrl = std::getenv("SNAP2EXCEL_VLM_URL");
+        const bool isRemoteVlm = !vlmOpts.serverUrl.empty() || (envVlmUrl && *envVlmUrl);
+        bool canRunAutoVlm = true;
+        if (!isRemoteVlm && !vlmEngine) {
+          // Reclaim cached ONNX / DirectML memory before probing available physical RAM.
+          releaseCachedModelsForVlm();
+#ifdef _WIN32
+          const uint64_t availBytes = vlm_policy::queryAvailablePhysicalRamBytes();
+          if (availBytes > 0 && !vlm_policy::hasEnoughRamForOpportunisticVlm(availBytes)) {
+            const unsigned long long availMB =
+                static_cast<unsigned long long>(availBytes / (1024ULL * 1024ULL));
+            TR_LOG_WARN("vlm_route",
+                        "skip auto vlm escalation: available physical RAM %llu MB < %llu MB "
+                        "(prevents 1.7 GB mmproj swap thrashing), keeping self result",
+                        availMB,
+                        static_cast<unsigned long long>(vlm_policy::kMinAvailPhysRamForAutoVlmMB));
+            canRunAutoVlm = false;
           }
-          if (!vlmTables.empty() && !vlmTables[0].grid.empty()) {
-            const table_scorer::TableEvidenceReport vlmEv = table_scorer::evaluateTableEvidence(
-                vlmTables[0], ocrBoxes, vlmHMask, vlmVMask, bgr.cols, bgr.rows);
-            const bool acceptVlm =
-                table_scorer::shouldAcceptVlmCandidate(finalEv, vlmEv, route.tier);
-            TR_LOG_INFO("vlm_route",
-                        "arbiter tier=%s accept=%d self(R=%d,C=%d,ch=%d,E=%.1f) vs "
-                        "vlm(R=%d,C=%d,ch=%d,E=%.1f)",
-                        route.tier, acceptVlm ? 1 : 0, finalEv.rows, finalEv.cols,
-                        finalEv.totalChars, finalEv.energy(), vlmEv.rows, vlmEv.cols,
-                        vlmEv.totalChars, vlmEv.energy());
-            if (acceptVlm) {
-              result = std::move(vlmTables[0]);
-              result.engineUsed = "自动 → MinerU2.5-Pro VLM";
+#endif
+        }
+        if (canRunAutoVlm) {
+          TR_LOG_INFO("vlm_route",
+                      "escalate tier=%s reason=%s mean_rec=%.3f low_conf=%d/%d "
+                      "self(R=%d,C=%d,E=%.1f,match=%.2f,blank=%.2f,cram=%d)",
+                      route.tier, route.reason.c_str(), effMeanScore, effLowConf, effRecCount,
+                      finalEv.rows, finalEv.cols, finalEv.energy(), finalEv.ocrMatchRatio(),
+                      finalEv.blankRowRatio(), finalEv.crammedMultiLineRows);
+          report(96, L"检测到复杂/异常表格，启用 VLM 模型复核…");
+          const int cpuThreads = std::max(1, hwProfile.perfCores);
+          try {
+            std::vector<TableResult> vlmTables;
+            const cv::Mat& vlmInput = (bgr.cols == orientedIn.cols && bgr.rows == orientedIn.rows)
+                                          ? orientedIn
+                                          : bgr;
+            if (reuseModels) {
+              if (!vlmEngine) {
+                vlmEngine = std::make_unique<mineru::VlmEngine>(vlmOpts, dirs.modelsRoot, cpuThreads);
+              }
+              vlmTables = vlmEngine->recognizeTables(vlmInput, false, result.tableCls, nullptr, cancel);
+            } else {
+              mineru::VlmEngine localVlm(vlmOpts, dirs.modelsRoot, cpuThreads);
+              vlmTables = localVlm.recognizeTables(vlmInput, false, result.tableCls, nullptr, cancel);
             }
+            if (!vlmTables.empty() && !vlmTables[0].grid.empty()) {
+              const table_scorer::TableEvidenceReport vlmEv = table_scorer::evaluateTableEvidence(
+                  vlmTables[0], ocrBoxes, vlmHMask, vlmVMask, bgr.cols, bgr.rows);
+              const bool acceptVlm =
+                  table_scorer::shouldAcceptVlmCandidate(finalEv, vlmEv, route.tier);
+              TR_LOG_INFO("vlm_route",
+                          "arbiter tier=%s accept=%d self(R=%d,C=%d,ch=%d,E=%.1f) vs "
+                          "vlm(R=%d,C=%d,ch=%d,E=%.1f)",
+                          route.tier, acceptVlm ? 1 : 0, finalEv.rows, finalEv.cols,
+                          finalEv.totalChars, finalEv.energy(), vlmEv.rows, vlmEv.cols,
+                          vlmEv.totalChars, vlmEv.energy());
+              if (acceptVlm) {
+                result = std::move(vlmTables[0]);
+                result.engineUsed = "自动 → MinerU2.5-Pro VLM";
+              }
+            }
+          } catch (const Cancelled&) {
+            throw;
+          } catch (const std::exception& e) {
+            TR_LOG_WARN("vlm_route", "vlm_escalation failed, keeping self result: %s", e.what());
           }
-        } catch (const Cancelled&) {
-          throw;
-        } catch (const std::exception& e) {
-          TR_LOG_WARN("vlm_route", "vlm_escalation failed, keeping self result: %s", e.what());
         }
       }
     }

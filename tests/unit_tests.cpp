@@ -13,6 +13,7 @@
 #include "doc_docx.h"
 #include "export_formats.h"
 #include "github_direct.h"
+#include "vlm_policy.h"
 #include "miniz.h"
 #include "ooxml_common.h"
 #include "xlsx.h"
@@ -518,8 +519,57 @@ void testGithubDirectLive() {
 
 }  // namespace
 
+void testVlmEscalationAndDevicePolicy() {
+  // Formatting marks / 1-2 char symbol noise must not be treated as substantive text.
+  CHECK(!tr::vlm_policy::isSubstantiveOcrToken(""));
+  CHECK(!tr::vlm_policy::isSubstantiveOcrToken("   "));
+  CHECK(!tr::vlm_policy::isSubstantiveOcrToken("t"));
+  CHECK(!tr::vlm_policy::isSubstantiveOcrToken("It"));
+  CHECK(!tr::vlm_policy::isSubstantiveOcrToken("Ht"));
+  CHECK(!tr::vlm_policy::isSubstantiveOcrToken("/"));
+  CHECK(!tr::vlm_policy::isSubstantiveOcrToken("↓"));
+  CHECK(!tr::vlm_policy::isSubstantiveOcrToken("□"));
+
+  // Real Chinese text, multi-digit numbers, and >=3-char codes are substantive.
+  CHECK(tr::vlm_policy::isSubstantiveOcrToken("个人所得税自行纳税申报表"));
+  CHECK(tr::vlm_policy::isSubstantiveOcrToken("序号"));
+  CHECK(tr::vlm_policy::isSubstantiveOcrToken("96"));
+  CHECK(tr::vlm_policy::isSubstantiveOcrToken("0.15"));
+  CHECK(tr::vlm_policy::isSubstantiveOcrToken("CCS"));
+  CHECK(tr::vlm_policy::isSubstantiveOcrToken("AFAE71B"));
+
+  // Defect-free strong-wired form with many empty-cell formatting marks uses substantive conf.
+  CHECK(tr::vlm_policy::shouldUseSubstantiveConfidenceForTierA(true, 0.0, 0.98, 165, 48));
+  // Broken grid energy or wireless table keeps full-box Tier-A check.
+  CHECK(!tr::vlm_policy::shouldUseSubstantiveConfidenceForTierA(false, 0.0, 0.98, 165, 48));
+  CHECK(!tr::vlm_policy::shouldUseSubstantiveConfidenceForTierA(true, 24.0, 0.98, 165, 48));
+  CHECK(!tr::vlm_policy::shouldUseSubstantiveConfidenceForTierA(true, 0.0, 0.98, 50, 48));
+
+  // Formatting-mark noise filter preserves single digits ('0'..'9') while catching 't'/'It'/'↵'.
+  CHECK(tr::vlm_policy::isFormattingMarkNoiseToken("t"));
+  CHECK(tr::vlm_policy::isFormattingMarkNoiseToken("It"));
+  CHECK(tr::vlm_policy::isFormattingMarkNoiseToken("Ht"));
+  CHECK(tr::vlm_policy::isFormattingMarkNoiseToken("\xE2\x86\xB5"));
+  CHECK(!tr::vlm_policy::isFormattingMarkNoiseToken("5"));
+  CHECK(!tr::vlm_policy::isFormattingMarkNoiseToken("23"));
+  CHECK(!tr::vlm_policy::isFormattingMarkNoiseToken("税率"));
+  CHECK(tr::vlm_policy::shouldFilterFormattingMarkNoiseForAuto(true, 48, 0.95, 100));
+  CHECK(!tr::vlm_policy::shouldFilterFormattingMarkNoiseForAuto(false, 48, 0.95, 100));
+  CHECK(!tr::vlm_policy::shouldFilterFormattingMarkNoiseForAuto(true, 48, 0.75, 100));
+
+  // UMA iGPU (128 MiB dedicated aperture) rejected in Auto; >=2 GiB dGPU accepted.
+  CHECK(!tr::vlm_policy::shouldUseGpuForVlmAuto(false, 8ULL * 1024 * 1024 * 1024));
+  CHECK(!tr::vlm_policy::shouldUseGpuForVlmAuto(true, 128ULL * 1024 * 1024));
+  CHECK(tr::vlm_policy::shouldUseGpuForVlmAuto(true, 4ULL * 1024 * 1024 * 1024));
+
+  // Opportunistic Auto VLM RAM guard (2048 MiB threshold).
+  CHECK(!tr::vlm_policy::hasEnoughRamForOpportunisticVlm(1200ULL * 1024 * 1024));
+  CHECK(tr::vlm_policy::hasEnoughRamForOpportunisticVlm(2500ULL * 1024 * 1024));
+}
+
 int main(int argc, char** argv) {
   testOoxmlSanitizeAndZip();
+  testVlmEscalationAndDevicePolicy();
   testBinaryDeltaPatcher();
   testYamlLiteParser();
   testSmartNumberParsing();

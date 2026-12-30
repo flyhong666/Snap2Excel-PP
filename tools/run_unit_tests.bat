@@ -5,7 +5,7 @@ if not exist build mkdir build
 
 rem Fast incremental skip when build\unit_tests.exe is newer than all tests/* and src/* files
 if exist build\unit_tests.exe (
-  powershell -NoProfile -Command "$exe = (Get-Item 'build\unit_tests.exe').LastWriteTimeUtc; $dirty = Get-ChildItem 'tests','src' -File -Include *.cpp,*.h | Where-Object { $_.LastWriteTimeUtc -gt $exe } | Select-Object -First 1; if ($dirty) { exit 1 } else { exit 0 }"
+  powershell -NoProfile -Command "$exe = (Get-Item 'build\unit_tests.exe').LastWriteTimeUtc; $dirty = Get-ChildItem 'tests','src' -Recurse -File -Include *.cpp,*.h | Where-Object { $_.LastWriteTimeUtc -gt $exe } | Select-Object -First 1; if ($dirty) { exit 1 } else { exit 0 }"
   if not errorlevel 1 goto :run_ut
 )
 

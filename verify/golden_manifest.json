@@ -182,13 +182,7 @@
       ]
     },
     "52pj_835_tax_form_a": {
-      "profile_extra_args": {
-        "dl": [
-          "--algorithm",
-          "self"
-        ]
-      },
-      "note": "Source screenshot includes visible Word paragraph marks ('↵') in all empty cells; in --profile dl, pin --algorithm self (26 ONNX DL models) to avoid VLM fallback on Word mark tokens.",
+      "note": "Source screenshot includes visible Word paragraph marks ('↵') in all empty cells; guards against false-positive VLM Tier-A escalation and UMA iGPU Vulkan_Host stalls.",
       "known_diffs": [
         {
           "sheet": 0,
