@@ -133,7 +133,8 @@ def main() -> int:
         for p in to_infer:
             ov = overrides.get(p.stem, {})
             is_pdf = p.suffix.lower() == ".pdf" or ov.get("kind") == "pdf_text"
-            extra = tuple(ov.get("extra_args", []))
+            prof_extra = ov.get("profile_extra_args", {}).get(args.profile, [])
+            extra = tuple([*ov.get("extra_args", []), *prof_extra])
             batches.setdefault((is_pdf, extra), []).append(p)
 
         # Run PDF batches first (instant), then image OCR batches

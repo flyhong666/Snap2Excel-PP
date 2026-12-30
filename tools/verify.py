@@ -80,13 +80,13 @@ def main() -> int:
     ap = argparse.ArgumentParser(description="Unified Multi-Tier Verification Runner for Snap2Excel-PP.")
     ap.add_argument(
         "--tier",
-        choices=("fast", "pdf", "golden", "dl", "bench", "release"),
+        choices=("fast", "pdf", "golden", "dl", "realworld", "bench", "release"),
         default="golden",
         help="Verification tier to execute (default: golden)",
     )
     ap.add_argument(
         "--suite",
-        choices=("complex80", "ext12", "watermark", "multiscale", "shangmi", "edge", "holdout_pub", "holdout_synth"),
+        choices=("complex80", "ext12", "realworld_long", "watermark", "multiscale", "shangmi", "edge", "holdout_pub", "holdout_synth"),
         default="complex80",
         help="Benchmark suite when --tier bench is selected",
     )
@@ -104,7 +104,7 @@ def main() -> int:
     py = sys.executable
     steps: list[tuple[str, list[str]]] = []
 
-    if args.tier in ("fast", "golden", "release"):
+    if args.tier in ("fast", "golden", "realworld", "release"):
         steps.append(("Metadata & Hygiene Check", [py, str(ROOT / "tools" / "check_consistency.py")]))
         steps.append(("C++17 Core Unit Tests (/W4 /WX)", ["cmd.exe", "/c", str(ROOT / "tools" / "run_unit_tests.bat")]))
 
@@ -120,7 +120,7 @@ def main() -> int:
 
     inc_flags = ["--incremental"] if args.incremental else []
 
-    if args.tier in ("golden", "release"):
+    if args.tier in ("golden", "realworld", "release"):
         steps.append((
             "Full-Page Word (.docx) OOXML Pipeline",
             [py, str(ROOT / "tools" / "verify_docx.py"), "--cli", args.cli, "--models", args.models],
@@ -128,6 +128,12 @@ def main() -> int:
         steps.append((
             "Core Deterministic Golden Regression (Cells + Merges)",
             [py, str(ROOT / "tools" / "verify_golden.py"), "--profile", "core", "--cli", args.cli, "--models", args.models, *inc_flags],
+        ))
+
+    if args.tier == "realworld":
+        steps.append((
+            "Extended Real-World Long-Table & Triage Non-Degradation",
+            [py, str(ROOT / "tools" / "verify_realworld.py"), "--cli", args.cli, "--models", args.models, *inc_flags],
         ))
 
     if args.tier == "dl":
@@ -140,6 +146,7 @@ def main() -> int:
         suite_dirs = {
             "complex80": ROOT / "verify" / "benchmarks" / "复杂表格80",
             "ext12": ROOT / "verify" / "benchmarks" / "复杂表格_扩展12类",
+            "realworld_long": ROOT / "verify" / "benchmarks" / "realworld_long",
             "shangmi": ROOT / "verify" / "benchmarks" / "private" / "shangmi",
             "edge": ROOT / "out" / "edge_suite",
             "holdout_pub": ROOT / "verify" / "benchmarks" / "private" / "holdout_public",

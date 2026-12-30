@@ -54,17 +54,19 @@ Snap2Excel-PP/
 │                        win_path.h, logger.h, crash_dump.h
 ├── resources/                    # 单一版本源 app_version.h、models.json、config.json、pipeline.json、图标与 RC
 ├── tests/                        # 零外部 DLL 依赖的秒级 C++17 单元测试（unit_tests.cpp）与 tests/manual/ 手工联调桩
-├── verify/                       # 三层隔离验证语料库（详见 verify/README.md）
-│   ├── golden_manifest.json      # 声明式 Golden 回归配置（core/dl 双 Profile 参数绑定与已知差异登记）
-│   ├── golden/                   # [Tier 1/2] 逐格 + 合并区域严格回归门禁（public/ 已提交，private/ 本地忽略）
-│   ├── benchmarks/               # [Tier 3] 复杂表格80、扩展12类、watermark_test 及 private/ 大规模评测集
-│   └── triage/                   # [gitignored] 临时缺陷复现样本隔离区（不进入自动门禁）
+├── verify/                       # 三层隔离真实世界验证语料库（详见 verify/README.md）
+│   ├── golden_manifest.json      # 声明式 Golden 回归配置（core/dl 双 Profile 参数绑定、17 组真实样本溯源与单字容差登记）
+│   ├── realworld_manifest.json   # 超长滚动表（1:12 网页长图 / 万像素水印长表）与已知局限样本防退化清单
+│   ├── golden/                   # [Tier 1/2] 逐格 + 合并区域严格回归门禁（public/ 11 组已提交，private/ 6 组本地忽略）
+│   ├── benchmarks/               # [Tier 3] realworld_long、复杂表格80、扩展12类、watermark_test 及 private/ 大规模评测集
+│   └── triage/                   # [gitignored] 开放边界问题复现样本与真实真值对照区（如 52pojie 837# 旋转扫描 A3 稀疏表）
 ├── tools/                        # 开发者验证门禁与模型工具链
 │   ├── verify.py                 # 统一分级验证总控入口（根目录 verify.bat 直接转发至此）
-│   ├── check_consistency.py      # 版本号、models/config/pipeline 清单交叉引用与根目录整洁度校验
+│   ├── check_consistency.py      # 版本号、models/config/pipeline 清单、Golden/RealWorld 语料与根目录整洁度校验
 │   ├── run_unit_tests.bat        # 增量编译并运行 tests/unit_tests.cpp（/W4 /WX）
 │   ├── compare_xlsx.py           # 多工作表 + 单元格文本 + 合并单元格区域（rowspan/colspan）比对器
 │   ├── verify_golden.py          # Golden 回归执行器（支持 --profile core 严格确定性门禁与 --profile dl 全模型门禁）
+│   ├── verify_realworld.py       # 超长滚动表与已知局限样本防退化验证器（行数/列数/合并数/锚点/Loose/S-TEDS 下限门禁）
 │   ├── verify_docx.py            # --doc 整页转 Word (.docx) ZIP/XML-1.0/OOXML 图表与表格端到端门禁
 │   ├── verify_watermark.py       # 水印抑制阳性召回与无水印阴性对照（防误伤）评测器
 │   ├── verify_accuracy.py        # 通用基准集评测（Strict / Loose / Grid / S-TEDS / TEDS）
@@ -131,9 +133,10 @@ cmd /c "`"$vsRoot\VC\Auxiliary\Build\vcvars64.bat`" && build.bat"
 | --- | --- | --- | --- |
 | 文档、资源清单、`ooxml_common`、`xlsx`、`doc_docx`、`binary_delta`、`yaml_lite`、`github_direct` | `verify.bat --tier fast` | ~3–5s | 版本与 27 模型 SHA-256 清单交叉校验、根目录无残留 `.obj` 检查、`tests/unit_tests.cpp`（`/W4 /WX`）全量断言 |
 | 电子版 PDF 文本层提取、跨页合并、`doc_converter` / `--doc` Word 还原 | `verify.bat --tier pdf` | ~10–15s | 加密/普通电子网银 PDF 逐格 + 合并区域比对 + 6 组多版式 `.docx`（含双栏、旋转页、三线表、原生可编辑图表）ZIP/XML-1.0/OOXML 结构门禁 |
-| `self` 识别主链路、`wired_grid`、`self_wired`、`table_scorer`、`preprocess`、`models.h`、`pipeline.h` | `verify.bat`（默认 `--tier golden`） | 完整 ~80s / 增量 `--incremental` ~15s | `fast` + `pdf` + **锁定核心 6 模型参数的确定性 Golden 回归**（公开 + 私有语料逐单元格文本 + 合并区域 `rowspan/colspan` + 工作表数 0 意外偏差） |
-| `auto` 双门控路由、`dl_models.*`（8 个扩展 DL 模型）、`SLANeXt`、VLM 兜底策略 | `verify.bat --tier dl` | ~90s | 启用出厂默认 `--algorithm auto` 与全量已装扩展 DL 模型，校验 Golden 语料整体与单样本 TEDS / S-TEDS / Loose Recall 达标且零崩溃 |
-| 专项泛化、去水印或缩放悬崖优化 | `verify.bat --tier bench --suite <name>` | 按数据集 | `<name>` 可选 `complex80`、`ext12`、`watermark`、`multiscale`、`shangmi`、`edge`、`holdout_pub`、`holdout_synth`；JSON 报告写入 `out/verify/reports/` |
+| `self` 识别主链路、`wired_grid`、`self_wired`、`table_scorer`、`preprocess`、`models.h`、`pipeline.h` | `verify.bat`（默认 `--tier golden`） | 完整 ~75s / 增量 `--incremental` ~15s | `fast` + `pdf` + **17 组真实反馈 Golden 回归**（11 公开 + 6 私有，覆盖吾爱破解与 GitHub Issues 典型退化场景，逐单元格 + 合并区域 0 意外偏差） |
+| 大尺寸分块检测（2D Tiling）、超长滚动截图、扫描 A3 / 稀疏网格后处理 | `verify.bat --tier realworld` | ~3–5min | `fast` + `golden` + `verify_realworld.py`（52pojie 386# `844x10130` 国土分类 5 表拼接长图 HTML 真值 + Issue #4 万像素水印长表 + 837# A3 稀疏表不退化下限） |
+| `auto` 双门控路由、`dl_models.*`（8 个扩展 DL 模型）、`SLANeXt`、VLM 兜底策略 | `verify.bat --tier dl` | ~2–3min | 启用出厂默认 `--algorithm auto` 与全量已装扩展 DL 模型，校验 Golden 语料整体与单样本 TEDS / S-TEDS / Loose Recall 达标且零崩溃 |
+| 专项泛化、去水印或缩放悬崖优化 | `verify.bat --tier bench --suite <name>` | 按数据集 | `<name>` 可选 `complex80`、`ext12`、`realworld_long`、`watermark`、`multiscale`、`shangmi`、`edge`、`holdout_pub`、`holdout_synth`；JSON 报告写入 `out/verify/reports/` |
 | 构建脚本、延迟加载链接选项、DLL 分发或发版前终验 | `verify.bat --tier release` | ~15–90s | `fast` + `golden` + `verify_release_bundle.py`（检查 27 项必需二进制 AMD64 头、`onnxruntime.dll` 延迟导入表及全部 PE 传递依赖闭包） |
 
 ### 验证执行注意事项

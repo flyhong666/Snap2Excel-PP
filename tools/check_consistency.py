@@ -137,7 +137,32 @@ def main() -> int:
                 elif corp["name"] == "public":
                     public_checked += 1
         if failures == 0:
-            print(f"[ok] golden_manifest.json: schema valid, {public_checked} committed public golden pair(s)")
+            prov = gm.get("provenance", {})
+            print(f"[ok] golden_manifest.json: schema valid, {public_checked} committed public golden pair(s), {len(prov)} provenance record(s)")
+
+    # 4b. Real-world long-table & triage manifest check
+    rw_path = ROOT / "verify" / "realworld_manifest.json"
+    if not rw_path.is_file():
+        print("[X] verify/realworld_manifest.json missing")
+        failures += 1
+    else:
+        rw = json.loads(rw_path.read_text(encoding="utf-8"))
+        cases = rw.get("cases", [])
+        if not cases:
+            print("[X] verify/realworld_manifest.json: empty cases list")
+            failures += 1
+        req_checked = 0
+        for case in cases:
+            if case.get("required"):
+                inp = ROOT / case["input"]
+                gt = ROOT / case["ground_truth"]
+                if not inp.is_file() or not gt.is_file():
+                    print(f"[X] realworld_manifest.json required case '{case.get('id')}' missing input or ground_truth")
+                    failures += 1
+                else:
+                    req_checked += 1
+        if failures == 0:
+            print(f"[ok] realworld_manifest.json: {len(cases)} case(s) configured ({req_checked} required public long-table pair(s))")
 
     # 5. Repository root hygiene check
     stray_root = []

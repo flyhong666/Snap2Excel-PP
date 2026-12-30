@@ -42,8 +42,34 @@
   "sample_overrides": {
     "Clipboard_20261206_204203": {
       "known_merge_diffs": {
-        "missing": [[1, 1, 1, 6], [2, 1, 2, 6]],
-        "extra": [[1, 1, 1, 5], [2, 1, 2, 5]],
+        "missing": [
+          [
+            1,
+            1,
+            1,
+            6
+          ],
+          [
+            2,
+            1,
+            2,
+            6
+          ]
+        ],
+        "extra": [
+          [
+            1,
+            1,
+            1,
+            5
+          ],
+          [
+            2,
+            1,
+            2,
+            5
+          ]
+        ],
         "reason": "Commit 39dbf8f pruned trailing empty phantom 6th column (spanning headers R1/R2 narrowed 1..6 -> 1..5; 0 cell text diffs)."
       }
     },
@@ -53,8 +79,28 @@
       ],
       "note": "Translucent page stamp ('第1页') crosses data rows; reference baseline was accepted with --enhance-watermark.",
       "known_merge_diffs": {
-        "missing": [[1, 2, 1, 6], [1, 7, 1, 13]],
-        "extra": [[1, 2, 1, 13]],
+        "missing": [
+          [
+            1,
+            2,
+            1,
+            6
+          ],
+          [
+            1,
+            7,
+            1,
+            13
+          ]
+        ],
+        "extra": [
+          [
+            1,
+            2,
+            1,
+            13
+          ]
+        ],
         "reason": "Top title row span unified from split R1C2:C6 + R1C7:C13 into R1C2:C13; all 13 body/header merges and all cell values match."
       }
     },
@@ -66,7 +112,14 @@
       ],
       "note": "RC4-encrypted 3-page electronic online-banking statement PDF (cross-page merge + header dedup).",
       "known_merge_diffs": {
-        "missing": [[52, 1, 52, 3]],
+        "missing": [
+          [
+            52,
+            1,
+            52,
+            3
+          ]
+        ],
         "extra": [],
         "reason": "Native PDF text-layer keeps row 52 summary label in A52 without synthetic A52:C52 merge; all 52x7 cell texts match."
       }
@@ -95,9 +148,455 @@
           "reason": "Pre-existing ONNX PP-OCRv6_small_rec single-glyph difference vs Paddle 3.0 PIR baseline (since v1.3.3)."
         }
       ]
+    },
+    "52pj_808_exhibition_booth_form": {
+      "known_diffs": [
+        {
+          "sheet": 0,
+          "row": 2,
+          "col": 4,
+          "expected": "㎡",
+          "actual": "m",
+          "reason": "PP-OCRv6_small_rec reads squared-meter ligature '㎡' on low-res JPEG blue background as 'm'."
+        }
+      ]
+    },
+    "52pj_835_kpi_wide_eval": {
+      "known_diffs": [
+        {
+          "sheet": 0,
+          "row": 8,
+          "col": 45,
+          "expected": "总排 名",
+          "actual": "总名排",
+          "reason": "Single-cell small-font OCR transposition/slash read on 45-column dense KPI screenshot."
+        },
+        {
+          "sheet": 0,
+          "row": 16,
+          "col": 42,
+          "expected": "/",
+          "actual": "7",
+          "reason": "Single-cell small-font OCR transposition/slash read on 45-column dense KPI screenshot."
+        }
+      ]
+    },
+    "52pj_835_tax_form_a": {
+      "profile_extra_args": {
+        "dl": [
+          "--algorithm",
+          "self"
+        ]
+      },
+      "note": "Source screenshot includes visible Word paragraph marks ('↵') in all empty cells; in --profile dl, pin --algorithm self (26 ONNX DL models) to avoid VLM fallback on Word mark tokens.",
+      "known_diffs": [
+        {
+          "sheet": 0,
+          "row": 1,
+          "col": 1,
+          "expected": "个人所得税自行纳税申报表（A表） 税款所属期 月：年 月 日至 年 月 日 纳税人姓名： 纳税人识别号：口口口口口口口口口口口口口口口口口口 金额单位：人民币元（列至角分）",
+          "actual": "个人所得税自行纳税申报表（Α表） 税款所属期 月：年 月 日至 年 月 日 纳税人姓名： 纳税人识别号：口口口口口口口口口口口口口口口口口口 金额单位：人民币元（列至角分）",
+          "reason": "Word formatting marks ('↵') and spellcheck underlines adjacent to glyphs in source screenshot."
+        },
+        {
+          "sheet": 0,
+          "row": 4,
+          "col": 5,
+          "expected": "免税收 入",
+          "actual": "免税收 λ",
+          "reason": "Word formatting marks ('↵') and spellcheck underlines adjacent to glyphs in source screenshot."
+        },
+        {
+          "sheet": 0,
+          "row": 4,
+          "col": 9,
+          "expected": "失业保 险费",
+          "actual": "失业保 险费+",
+          "reason": "Word formatting marks ('↵') and spellcheck underlines adjacent to glyphs in source screenshot."
+        },
+        {
+          "sheet": 0,
+          "row": 4,
+          "col": 22,
+          "expected": "应补退 税额",
+          "actual": "应补退 税額",
+          "reason": "Word formatting marks ('↵') and spellcheck underlines adjacent to glyphs in source screenshot."
+        },
+        {
+          "sheet": 0,
+          "row": 5,
+          "col": 1,
+          "expected": "1",
+          "actual": "1t",
+          "reason": "Word formatting marks ('↵') and spellcheck underlines adjacent to glyphs in source screenshot."
+        },
+        {
+          "sheet": 0,
+          "row": 5,
+          "col": 5,
+          "expected": "5",
+          "actual": "S",
+          "reason": "Word formatting marks ('↵') and spellcheck underlines adjacent to glyphs in source screenshot."
+        },
+        {
+          "sheet": 0,
+          "row": 5,
+          "col": 17,
+          "expected": "17",
+          "actual": "174",
+          "reason": "Word formatting marks ('↵') and spellcheck underlines adjacent to glyphs in source screenshot."
+        }
+      ]
+    },
+    "52pj_539_telecom_call_log": {
+      "known_diffs": [
+        {
+          "sheet": 0,
+          "row": 6,
+          "col": 4,
+          "expected": "1736735",
+          "actual": "173673",
+          "reason": "Faint scan / user white-out masking artifact on wireless call-detail sheet."
+        },
+        {
+          "sheet": 0,
+          "row": 7,
+          "col": 3,
+          "expected": "至2025年08月31日",
+          "actual": "至2025年08月",
+          "reason": "Faint scan / user white-out masking artifact on wireless call-detail sheet."
+        },
+        {
+          "sheet": 0,
+          "row": 9,
+          "col": 11,
+          "expected": "转换",
+          "actual": "",
+          "reason": "Faint scan / user white-out masking artifact on wireless call-detail sheet."
+        },
+        {
+          "sheet": 0,
+          "row": 9,
+          "col": 12,
+          "expected": "备注",
+          "actual": "转换i备注",
+          "reason": "Faint scan / user white-out masking artifact on wireless call-detail sheet."
+        },
+        {
+          "sheet": 0,
+          "row": 20,
+          "col": 4,
+          "expected": "2025-08-02 21:09:04",
+          "actual": "2025-08-0221:09:04",
+          "reason": "Faint scan / user white-out masking artifact on wireless call-detail sheet."
+        },
+        {
+          "sheet": 0,
+          "row": 21,
+          "col": 8,
+          "expected": "十",
+          "actual": "十十",
+          "reason": "Faint scan / user white-out masking artifact on wireless call-detail sheet."
+        },
+        {
+          "sheet": 0,
+          "row": 22,
+          "col": 8,
+          "expected": "十",
+          "actual": "",
+          "reason": "Faint scan / user white-out masking artifact on wireless call-detail sheet."
+        },
+        {
+          "sheet": 0,
+          "row": 27,
+          "col": 8,
+          "expected": "十",
+          "actual": "十.",
+          "reason": "Faint scan / user white-out masking artifact on wireless call-detail sheet."
+        }
+      ]
+    },
+    "52pj_836_assembly_plan_1206": {
+      "known_merge_diffs": {
+        "missing": [
+          [
+            1,
+            1,
+            1,
+            18
+          ]
+        ],
+        "extra": [
+          [
+            1,
+            1,
+            1,
+            11
+          ],
+          [
+            1,
+            12,
+            1,
+            18
+          ]
+        ],
+        "reason": "Top title banner R1 split at C11/C12 boundary; all 16x18 header and data cells align 1:1."
+      },
+      "known_diffs": [
+        {
+          "sheet": 0,
+          "row": 4,
+          "col": 3,
+          "expected": "WPG41/F1",
+          "actual": "VPG41/F1",
+          "reason": "11px bitmap SimSun bold glyph / yellow-fill contrast OCR difference in PP-OCRv6_small_rec."
+        },
+        {
+          "sheet": 0,
+          "row": 4,
+          "col": 9,
+          "expected": "/",
+          "actual": "7",
+          "reason": "11px bitmap SimSun bold glyph / yellow-fill contrast OCR difference in PP-OCRv6_small_rec."
+        },
+        {
+          "sheet": 0,
+          "row": 4,
+          "col": 12,
+          "expected": "DH2.3D0073*0 1",
+          "actual": "DH2.3D0073*0",
+          "reason": "11px bitmap SimSun bold glyph / yellow-fill contrast OCR difference in PP-OCRv6_small_rec."
+        },
+        {
+          "sheet": 0,
+          "row": 5,
+          "col": 14,
+          "expected": "P0050207101 1",
+          "actual": "P0050207101",
+          "reason": "11px bitmap SimSun bold glyph / yellow-fill contrast OCR difference in PP-OCRv6_small_rec."
+        },
+        {
+          "sheet": 0,
+          "row": 7,
+          "col": 4,
+          "expected": "DH23NFMK0050A005",
+          "actual": "DH23NFK0050A005",
+          "reason": "11px bitmap SimSun bold glyph / yellow-fill contrast OCR difference in PP-OCRv6_small_rec."
+        },
+        {
+          "sheet": 0,
+          "row": 7,
+          "col": 6,
+          "expected": "非入级 CCS",
+          "actual": "丰入级 CCS",
+          "reason": "11px bitmap SimSun bold glyph / yellow-fill contrast OCR difference in PP-OCRv6_small_rec."
+        },
+        {
+          "sheet": 0,
+          "row": 7,
+          "col": 10,
+          "expected": "孚创",
+          "actual": "享创",
+          "reason": "11px bitmap SimSun bold glyph / yellow-fill contrast OCR difference in PP-OCRv6_small_rec."
+        },
+        {
+          "sheet": 0,
+          "row": 7,
+          "col": 18,
+          "expected": "南通潍柴",
+          "actual": "南通淮柴",
+          "reason": "11px bitmap SimSun bold glyph / yellow-fill contrast OCR difference in PP-OCRv6_small_rec."
+        },
+        {
+          "sheet": 0,
+          "row": 9,
+          "col": 13,
+          "expected": "潍柴牌",
+          "actual": "维柴牌",
+          "reason": "11px bitmap SimSun bold glyph / yellow-fill contrast OCR difference in PP-OCRv6_small_rec."
+        },
+        {
+          "sheet": 0,
+          "row": 9,
+          "col": 18,
+          "expected": "唐山潍柴",
+          "actual": "唐山淮柴",
+          "reason": "11px bitmap SimSun bold glyph / yellow-fill contrast OCR difference in PP-OCRv6_small_rec."
+        },
+        {
+          "sheet": 0,
+          "row": 11,
+          "col": 13,
+          "expected": "潍柴牌",
+          "actual": "葉柴牌",
+          "reason": "11px bitmap SimSun bold glyph / yellow-fill contrast OCR difference in PP-OCRv6_small_rec."
+        },
+        {
+          "sheet": 0,
+          "row": 13,
+          "col": 12,
+          "expected": "DHP06D0514*0 1",
+          "actual": "DHP06D0514*0",
+          "reason": "11px bitmap SimSun bold glyph / yellow-fill contrast OCR difference in PP-OCRv6_small_rec."
+        },
+        {
+          "sheet": 0,
+          "row": 14,
+          "col": 12,
+          "expected": "DHM21D0132- 113*01",
+          "actual": "DH21D0132- 113*01",
+          "reason": "11px bitmap SimSun bold glyph / yellow-fill contrast OCR difference in PP-OCRv6_small_rec."
+        },
+        {
+          "sheet": 0,
+          "row": 15,
+          "col": 3,
+          "expected": "WPG165L9",
+          "actual": "VPG165L9",
+          "reason": "11px bitmap SimSun bold glyph / yellow-fill contrast OCR difference in PP-OCRv6_small_rec."
+        },
+        {
+          "sheet": 0,
+          "row": 15,
+          "col": 8,
+          "expected": "/",
+          "actual": "I",
+          "reason": "11px bitmap SimSun bold glyph / yellow-fill contrast OCR difference in PP-OCRv6_small_rec."
+        },
+        {
+          "sheet": 0,
+          "row": 16,
+          "col": 9,
+          "expected": "/",
+          "actual": "I",
+          "reason": "11px bitmap SimSun bold glyph / yellow-fill contrast OCR difference in PP-OCRv6_small_rec."
+        },
+        {
+          "sheet": 0,
+          "row": 17,
+          "col": 4,
+          "expected": "DHP13FMK0300A190",
+          "actual": "DHP13FK0300A190",
+          "reason": "11px bitmap SimSun bold glyph / yellow-fill contrast OCR difference in PP-OCRv6_small_rec."
+        }
+      ]
     }
   },
   "excluded_samples": {
     "bank_statement_complex_terminal_scan_2p": "纯扫描无文本层 PDF 且不透明红章物理遮盖文字笔画，OCR 无法凭空恢复被盖笔画（仅保留人工抽检，不纳入逐格硬门禁）"
+  },
+  "provenance": {
+    "Clipboard_20261206_145958": {
+      "corpus": "public",
+      "source": "Author real clipboard benchmark (v1.0.0 baseline)",
+      "category": "dense_wired_financial",
+      "guards_against": "Multi-column numeric alignment and merged header regressions"
+    },
+    "Clipboard_20261206_150103": {
+      "corpus": "public",
+      "source": "Author real clipboard benchmark (v1.0.0 baseline)",
+      "category": "compact_spreadsheet_crop",
+      "guards_against": "Small-table outer border clipping and cell text truncation"
+    },
+    "Clipboard_20261206_155229": {
+      "corpus": "public",
+      "source": "Author real clipboard benchmark (v1.0.0 baseline)",
+      "category": "multi_row_merged_wired",
+      "guards_against": "Rowspan/colspan reconstruction drift"
+    },
+    "Clipboard_20261206_204203": {
+      "corpus": "public",
+      "source": "Author real clipboard benchmark (commit 39dbf8f)",
+      "category": "spanning_currency_header",
+      "guards_against": "Phantom trailing spanned column creation and currency split-column regressions"
+    },
+    "四个一体化_考评表": {
+      "corpus": "public",
+      "source": "GitHub Issue #2 by backdreamliu (https://github.com/x500x/Snap2Excel-PP/issues/2)",
+      "size": "2904x3902",
+      "category": "large_scrolling_watermarked_wired",
+      "guards_against": "Missing trailing column on 2904x3902 scrolling screenshot and translucent page-stamp ('第1页') interference"
+    },
+    "测试图": {
+      "corpus": "public",
+      "source": "52pojie 194# pid=56302368 by winshaw (Lanzou share 测试图.png)",
+      "category": "regional_multi_merge_wired",
+      "guards_against": "38-row administrative table multi-level row/col span misalignment"
+    },
+    "52pj_373_emotion_appraisal": {
+      "corpus": "public",
+      "source": "52pojie 373# pid=56310736 by 虞美人草 (https://www.52pojie.cn/thread-2141336-38-1.html)",
+      "size": "1055x704 (.webp)",
+      "category": "multiline_paragraph_webp_wired",
+      "guards_against": "WIC WebP decode regression and multi-line wrapped paragraph row over-splitting (7x2 must never split into 18x2)"
+    },
+    "52pj_528_highway_inspection": {
+      "corpus": "public",
+      "source": "52pojie 528# pid=56318046 by 泡菜久坛 (https://www.52pojie.cn/thread-2141336-53-1.html)",
+      "size": "792x432",
+      "category": "engineering_stake_slash_wired",
+      "guards_against": "Slash '/' cells misrecognized as digit '1' on bottom empty-placeholder row and signed stake decimals (+1.1/-0.7)"
+    },
+    "52pj_808_exhibition_booth_form": {
+      "corpus": "public",
+      "source": "52pojie 185# & 808# pid=56358117 by wuloveyou (https://www.52pojie.cn/thread-2141336-81-1.html)",
+      "size": "1182x242 (.jpg)",
+      "category": "gradient_bg_diagonal_slash_form",
+      "guards_against": "Dropping first row ('参展企业名称', 4x4 -> 3x4 regression) and diagonal empty-box slash noise"
+    },
+    "52pj_835_kpi_wide_eval": {
+      "corpus": "public",
+      "source": "52pojie 835# pid=56370699 #1 by Tillagesoft (https://www.52pojie.cn/thread-2141336-84-1.html)",
+      "size": "1835x783",
+      "category": "ultra_wide_45col_72merge_chromatic_header",
+      "guards_against": "45-column 8-row nested header merge errors (specifically cols AF-AK / C32-C37) and yellow/cyan/green fill line loss"
+    },
+    "52pj_835_tax_form_a": {
+      "corpus": "public",
+      "source": "52pojie 835# pid=56370699 #2 by Tillagesoft (https://www.52pojie.cn/thread-2141336-84-1.html)",
+      "size": "1189x843",
+      "category": "official_23col_tax_form_template",
+      "guards_against": "Header cols B-I cross-column text spillover and 23-column vertical narrow sub-header merges"
+    },
+    "bank_statement_simple_online_1p": {
+      "corpus": "private",
+      "source": "Local private corpus (1-page electronic PDF statement)",
+      "category": "pdf_native_text_layer_1p",
+      "guards_against": "PDFium single-page native text-layer coordinate clustering regressions"
+    },
+    "bank_statement_complex_online_6m_encrypted": {
+      "corpus": "private",
+      "source": "Local private corpus (RC4-encrypted 3-page electronic PDF statement)",
+      "category": "pdf_encrypted_multipage_merge",
+      "guards_against": "PDF password decryption, cross-page continuation merge, and repeated header deduplication regressions"
+    },
+    "issue7_colored_header_table": {
+      "corpus": "private",
+      "source": "GitHub Issue #7 #1 by backdreamliu (https://github.com/x500x/Snap2Excel-PP/issues/7)",
+      "size": "1537x669",
+      "category": "dark_colored_header_wired",
+      "guards_against": "Dark-header white-text row dropping and header/body column boundary mismatch"
+    },
+    "issue7_dotted_grid_merged": {
+      "corpus": "private",
+      "source": "GitHub Issue #7 #2 by backdreamliu (https://github.com/x500x/Snap2Excel-PP/issues/7)",
+      "size": "1083x1150",
+      "category": "dotted_grid_rowspan_wired",
+      "guards_against": "Faint dotted grid line breaks and vertical rowspan merge loss"
+    },
+    "52pj_539_telecom_call_log": {
+      "corpus": "private",
+      "source": "52pojie 407# & 539# pid=56318512 by fysxq (promoted from verify/triage/1.jpg)",
+      "size": "1169x827 (.jpg)",
+      "category": "wireless_12col_call_log_with_stamp",
+      "guards_against": "Serial number (1..24) merging into adjacent phone-number column and 12-column wireless horizontal shift"
+    },
+    "52pj_836_assembly_plan_1206": {
+      "corpus": "private",
+      "source": "52pojie 836# pid=56371514 by 123help (https://www.52pojie.cn/thread-2141336-84-1.html)",
+      "size": "1570x558",
+      "category": "saturated_yellow_18col_schedule",
+      "guards_against": "BGR chromatic border loss on saturated yellow highlight rows across 18 dense industrial columns"
+    }
   }
 }

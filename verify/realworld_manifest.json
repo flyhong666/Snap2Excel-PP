@@ -1,0 +1,100 @@
+{
+  "schema_version": 1,
+  "description": "Extended Real-World Long-Table & Known-Limitation Non-Degradation Suite collected from 52pojie (tid=2141336), GitHub Issues, and user triage.",
+  "base_args": [
+    "--algorithm",
+    "self",
+    "--no-dl",
+    "--no-slanext",
+    "--no-layout",
+    "--no-doc-ori",
+    "--no-auto-download"
+  ],
+  "cases": [
+    {
+      "id": "52pj_386_wencheng_land_survey",
+      "status": "active_long_table",
+      "required": true,
+      "input": "verify/benchmarks/realworld_long/52pj_386_wencheng_land_survey.png",
+      "ground_truth": "verify/benchmarks/realworld_long/52pj_386_wencheng_land_survey.xlsx",
+      "source": "52pojie 386# pid=56311629 by whitetiger28 (wencheng.gov.cn 国土变更调查工作分类 2024年度适用, 844x10130 5-table scrolling capture)",
+      "extra_args": [],
+      "invariants": {
+        "min_rows": 90,
+        "min_cols": 5,
+        "min_non_empty": 210,
+        "min_merges": 80,
+        "min_loose": 44.0,
+        "min_s_teds": 31.0,
+        "required_anchors": [
+          "一级类",
+          "二级类",
+          "湿地",
+          "红树林地",
+          "裸岩石砾地",
+          "后备耕地"
+        ]
+      },
+      "note": "1:12 aspect-ratio (844x10130) scrolling screenshot spanning 5 stacked hierarchical government tables with 3-level partial sub-columns. Ground truth parsed directly from official wencheng.gov.cn HTML DOM."
+    },
+    {
+      "id": "gh_issue4_shangmi_provincial",
+      "status": "verified_long_watermarked",
+      "required": false,
+      "input": "verify/benchmarks/private/shangmi/scrolling_20261209_152404.png",
+      "ground_truth": "verify/benchmarks/private/shangmi/2022年以来全行先进模范党员汇总表_全国级省部级.xlsx",
+      "source": "GitHub Issue #4 by backdreamliu (https://github.com/x500x/Snap2Excel-PP/issues/4, 1657x11857 scrolling watermarked table)",
+      "extra_args": [
+        "--enhance-watermark"
+      ],
+      "invariants": {
+        "min_rows": 45,
+        "min_cols": 14,
+        "min_non_empty": 550,
+        "min_loose": 92.0,
+        "min_s_teds": 90.0
+      },
+      "note": "Previously collapsed to 12x2 in Issue #4 before ultra-long scrolling det tiling and watermark suppression."
+    },
+    {
+      "id": "gh_issue4_shangmi_head_office",
+      "status": "verified_long_watermarked",
+      "required": false,
+      "input": "verify/benchmarks/private/shangmi/scrolling_20261209_153709.png",
+      "ground_truth": "verify/benchmarks/private/shangmi/2022年以来全行先进模范党员汇总表_全国金融系统级总行级.xlsx",
+      "source": "GitHub Issue #4 companion long watermarked table (196x14)",
+      "extra_args": [
+        "--enhance-watermark"
+      ],
+      "invariants": {
+        "min_rows": 185,
+        "min_cols": 13,
+        "min_non_empty": 2200,
+        "min_loose": 90.0,
+        "min_s_teds": 88.0
+      }
+    },
+    {
+      "id": "52pj_837_a3_habit_tracker",
+      "status": "known_limitation",
+      "required": false,
+      "input": "verify/triage/a3_56379996/a3_test.pdf",
+      "ground_truth": "verify/triage/a3_56379996/a3_test.xlsx",
+      "source": "52pojie 837# pid=56379996 by 花生牛奶饮料 (rotated scanned A3 sparse 1,488-cell Habit Tracker checkbox PDF)",
+      "extra_args": [
+        "--auto-orient"
+      ],
+      "invariants": {
+        "min_rows": 10,
+        "min_cols": 15,
+        "min_non_empty": 28,
+        "required_anchors": [
+          "Habit Tracker",
+          "Month",
+          "星期"
+        ]
+      },
+      "note": "Known limitation: 98% empty 3mm checkbox squares lack OCR text anchors, causing sparse-grid empty-cell pruning to collapse day columns. Tracked with non-degradation floor against true 51x34 ground truth."
+    }
+  ]
+}
