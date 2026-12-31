@@ -37,16 +37,19 @@ if not exist build\clipper.obj cl /nologo /std:c++17 /EHsc /MT /O2 /W0 /D_CRT_SE
 if not exist build\pugixml.obj cl /nologo /std:c++17 /EHsc /MT /O2 /W0 /D_CRT_SECURE_NO_WARNINGS /DNOMINMAX ^
   /I"third_party\minidocx\3rdparty\pugixml-1.13" ^
   /Fo:build\pugixml.obj /c third_party\minidocx\3rdparty\pugixml-1.13\pugixml.cpp
-cl /nologo /std:c++17 /EHsc /MT /O2 /W0 /D_CRT_SECURE_NO_WARNINGS /DNOMINMAX /utf-8 ^
+if not exist build\minidocx.obj cl /nologo /std:c++17 /EHsc /MT /O2 /W0 /D_CRT_SECURE_NO_WARNINGS /DNOMINMAX /utf-8 ^
   /I"src" /I"third_party\minidocx\src" /I"third_party\minidocx\3rdparty\pugixml-1.13" ^
   /Fo:build\minidocx.obj /c third_party\minidocx\src\minidocx.cpp
 rem Archive extraction (model tars + release zips) is done in-process with miniz/microtar,
 rem so the GUI never needs the system tar.exe.
 rem MINIZ_NO_ZLIB_APIS keeps miniz from exporting zlib-compatible names (crc32, inflate, ...)
 rem that would collide with the zlib.lib OpenCV already links.
-cl /nologo /MT /O2 /W0 /D_CRT_SECURE_NO_WARNINGS /DMINIZ_NO_ZLIB_APIS ^
-  /I"third_party\miniz" /I"third_party\microtar" ^
-  /Fo:build\ /c third_party\miniz\miniz.c third_party\microtar\microtar.c
+if not exist build\miniz.obj cl /nologo /MT /O2 /W0 /D_CRT_SECURE_NO_WARNINGS /DMINIZ_NO_ZLIB_APIS ^
+  /I"third_party\miniz" ^
+  /Fo:build\miniz.obj /c third_party\miniz\miniz.c
+if not exist build\microtar.obj cl /nologo /MT /O2 /W0 /D_CRT_SECURE_NO_WARNINGS ^
+  /I"third_party\microtar" ^
+  /Fo:build\microtar.obj /c third_party\microtar\microtar.c
 rem GUI entry point is wWinMain, so the linker uses the WINDOWS subsystem.
 set "LLAMA_CFLAGS="
 set "LLAMA_LFLAGS="
@@ -82,29 +85,37 @@ cl /nologo /MT /Fe:build\Snap2Excel-PP.exe ^
   user32.lib gdi32.lib ole32.lib oleaut32.lib shell32.lib advapi32.lib comctl32.lib comdlg32.lib d2d1.lib dwrite.lib windowscodecs.lib crypt32.lib runtimeobject.lib shcore.lib ^
   pdfium.dll.lib %LLAMA_LIBS%
 
-copy /y third_party\pdfium\bin\pdfium.dll build\ >nul
-echo [OK] PDFium.dll copied next to the exe
+xcopy /d /y /q third_party\pdfium\bin\pdfium.dll build\ >nul
+echo [OK] PDFium.dll synced next to the exe
 if exist third_party\llama\bin (
   rem The native VLM backend links ggml at load time and delay-loads llama/mtmd, so
   rem those loader DLLs must sit next to the exe. Backend plugins (ggml-cpu/vulkan/
-  rem cuda) load from build\llama at runtime, which also serves the subprocess backend,
-  rem so keep the full runtime there instead of duplicating ~1 GB into build\.
+  rem cuda) load from build\llama at runtime via a zero-copy NTFS Junction (falling
+  rem back to timestamp-only /D xcopy if Junction creation is unavailable).
   for %%f in (ggml.dll ggml-base.dll libomp.dll llama.dll mtmd.dll) do (
-    if exist "third_party\llama\bin\%%f" copy /y "third_party\llama\bin\%%f" build\ >nul
+    if exist "third_party\llama\bin\%%f" xcopy /d /y /q "third_party\llama\bin\%%f" build\ >nul
   )
-  if not exist build\llama mkdir build\llama
-  xcopy /y /q third_party\llama\bin\* build\llama\ >nul
-  echo [OK] llama.cpp VLM runtime: loader DLLs in build\, full runtime in build\llama
+  if not exist build\llama (
+    mklink /J "build\llama" "%~dp0third_party\llama\bin" >nul 2>&1
+    if errorlevel 1 (
+      mkdir build\llama
+      xcopy /d /y /q third_party\llama\bin\* build\llama\ >nul
+    )
+  ) else (
+    fsutil reparsepoint query "build\llama" >nul 2>&1
+    if errorlevel 1 xcopy /d /y /q third_party\llama\bin\* build\llama\ >nul
+  )
+  echo [OK] llama.cpp VLM runtime: loader DLLs synced in build\, full runtime in build\llama
 )
 
-rem --- Ship the ONNX Runtime + optional OpenVINO CPU runtime next to the exes ---
-xcopy /y /q third_party\onnxruntime\bin\*.dll build\ >nul
+rem --- Sync the ONNX Runtime + optional OpenVINO CPU/GPU runtime next to the exes ---
+xcopy /d /y /q third_party\onnxruntime\bin\*.dll build\ >nul
 if exist third_party\openvino\bin (
-  xcopy /y /q third_party\openvino\bin\*.dll build\ >nul
-  if exist third_party\openvino\bin\cache.json copy /y third_party\openvino\bin\cache.json build\ >nul
-  echo [OK] OpenVINO CPU/GPU runtime DLLs copied next to the exe
+  xcopy /d /y /q third_party\openvino\bin\*.dll build\ >nul
+  if exist third_party\openvino\bin\cache.json xcopy /d /y /q third_party\openvino\bin\cache.json build\ >nul
+  echo [OK] OpenVINO CPU/GPU runtime DLLs synced next to the exe
 )
 for %%f in (MSVCP140.dll MSVCP140_1.dll VCRUNTIME140.dll VCRUNTIME140_1.dll) do (
   if not exist "build\%%f" if exist "%SystemRoot%\System32\%%f" copy /y "%SystemRoot%\System32\%%f" build\ >nul
 )
-echo [OK] ONNX Runtime / DirectML / MSVC runtime DLLs copied next to the exe
+echo [OK] ONNX Runtime / DirectML / MSVC runtime DLLs synced next to the exe

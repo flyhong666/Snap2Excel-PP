@@ -70,7 +70,7 @@ if(EXISTS "${CMAKE_SOURCE_DIR}/third_party/onnxruntime/lib/onnxruntime.lib"
     src/doc_converter.cpp
   )
 
-  add_library(snap2excel_core STATIC ${COMMON_CORE_SRCS})
+  add_library(snap2excel_core OBJECT ${COMMON_CORE_SRCS})
   target_link_libraries(snap2excel_core PUBLIC snap2excel_vendor)
   target_include_directories(snap2excel_core PUBLIC
     "${CMAKE_SOURCE_DIR}/third_party/onnxruntime/include"
@@ -111,22 +111,27 @@ if(EXISTS "${CMAKE_SOURCE_DIR}/third_party/onnxruntime/lib/onnxruntime.lib"
     OBJECT_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/resources/config.json;${CMAKE_CURRENT_SOURCE_DIR}/resources/models.json"
   )
 
-  # Stage runtime DLLs into CMAKE_BINARY_DIR so built executables run directly in place
+  # Stage runtime DLLs into CMAKE_BINARY_DIR via a timestamped stamp file so incremental
+  # Ninja builds skip 150+ MB byte-by-byte copy_if_different reads when third_party DLLs are unchanged.
   file(GLOB _ORT_DLLS "${CMAKE_SOURCE_DIR}/third_party/onnxruntime/bin/*.dll")
   file(GLOB _OV_FILES "${CMAKE_SOURCE_DIR}/third_party/openvino/bin/*.dll" "${CMAKE_SOURCE_DIR}/third_party/openvino/bin/cache.json")
+  set(_STAGE_DEPS "${CMAKE_SOURCE_DIR}/third_party/pdfium/bin/pdfium.dll")
   set(_STAGE_CMDS
     COMMAND ${CMAKE_COMMAND} -E copy_if_different
       "${CMAKE_SOURCE_DIR}/third_party/pdfium/bin/pdfium.dll" "${CMAKE_BINARY_DIR}/"
   )
   if(_ORT_DLLS)
+    list(APPEND _STAGE_DEPS ${_ORT_DLLS})
     list(APPEND _STAGE_CMDS COMMAND ${CMAKE_COMMAND} -E copy_if_different ${_ORT_DLLS} "${CMAKE_BINARY_DIR}/")
   endif()
   if(_OV_FILES)
+    list(APPEND _STAGE_DEPS ${_OV_FILES})
     list(APPEND _STAGE_CMDS COMMAND ${CMAKE_COMMAND} -E copy_if_different ${_OV_FILES} "${CMAKE_BINARY_DIR}/")
   endif()
   if(EXISTS "${CMAKE_SOURCE_DIR}/third_party/llama/bin")
     foreach(_LL_DLL IN ITEMS ggml.dll ggml-base.dll libomp.dll llama.dll mtmd.dll)
       if(EXISTS "${CMAKE_SOURCE_DIR}/third_party/llama/bin/${_LL_DLL}")
+        list(APPEND _STAGE_DEPS "${CMAKE_SOURCE_DIR}/third_party/llama/bin/${_LL_DLL}")
         list(APPEND _STAGE_CMDS COMMAND ${CMAKE_COMMAND} -E copy_if_different
           "${CMAKE_SOURCE_DIR}/third_party/llama/bin/${_LL_DLL}" "${CMAKE_BINARY_DIR}/")
       endif()
@@ -141,7 +146,15 @@ if(EXISTS "${CMAKE_SOURCE_DIR}/third_party/onnxruntime/lib/onnxruntime.lib"
         "$ENV{SystemRoot}/System32/${_MSVC_DLL}" "${CMAKE_BINARY_DIR}/")
     endif()
   endforeach()
-  add_custom_target(stage_runtime_dlls ${_STAGE_CMDS} COMMENT "Staging runtime DLLs to ${CMAKE_BINARY_DIR}")
+  set(_STAGE_STAMP "${CMAKE_BINARY_DIR}/.runtime_dlls.stamp")
+  add_custom_command(
+    OUTPUT "${_STAGE_STAMP}"
+    DEPENDS ${_STAGE_DEPS}
+    ${_STAGE_CMDS}
+    COMMAND ${CMAKE_COMMAND} -E touch "${_STAGE_STAMP}"
+    COMMENT "Staging runtime DLLs to ${CMAKE_BINARY_DIR}"
+  )
+  add_custom_target(stage_runtime_dlls DEPENDS "${_STAGE_STAMP}")
 
   # CLI executable
   add_executable(Snap2Excel-PP-cli src/main.cpp resources/app.rc)

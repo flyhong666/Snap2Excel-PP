@@ -22,8 +22,10 @@ Usage:
 from __future__ import annotations
 
 import argparse
+import os
 import pathlib
 import shutil
+import stat
 import subprocess
 import sys
 import time
@@ -32,14 +34,17 @@ ROOT = pathlib.Path(__file__).resolve().parent.parent
 
 
 def resolve_default_cli() -> pathlib.Path:
-    for cand in (
-        ROOT / "build" / "Snap2Excel-PP-cli.exe",
-        ROOT / "build_cmake" / "Snap2Excel-PP-cli.exe",
-    ):
-        if cand.is_file():
-            return cand
+    existing = [
+        cand
+        for cand in (
+            ROOT / "build" / "Snap2Excel-PP-cli.exe",
+            ROOT / "build_cmake" / "Snap2Excel-PP-cli.exe",
+        )
+        if cand.is_file()
+    ]
+    if existing:
+        return max(existing, key=lambda p: p.stat().st_mtime)
     return ROOT / "build" / "Snap2Excel-PP-cli.exe"
-
 
 def run_step(title: str, cmd: list[str]) -> tuple[bool, float]:
     print(f"\n=== [{title}] ===", flush=True)
@@ -52,23 +57,39 @@ def run_step(title: str, cmd: list[str]) -> tuple[bool, float]:
 
 
 def clean_out_verify() -> int:
-    """Clean temporary outputs inside out/ while strictly preserving NTFS Junctions and dataset caches."""
+    """Clean temporary outputs inside out/ and stale (>7d) ov_cache blobs while strictly preserving NTFS Junctions."""
     out_root = ROOT / "out"
-    if not out_root.exists():
-        print("[clean] out/ does not exist; nothing to clean.")
-        return 0
-    preserved = {"deps", "hf_cache", "public_bench_cache", "edge_suite", "cuda_ort"}
     removed = 0
-    for child in out_root.iterdir():
-        if child.is_dir() and child.name in preserved:
-            continue
-        if child.is_dir():
-            shutil.rmtree(child)
-        else:
-            child.unlink()
-        removed += 1
-    (out_root / "verify").mkdir(parents=True, exist_ok=True)
-    print(f"[clean] removed {removed} temporary artifact entry(s) under out/ (junction & caches preserved).")
+    if out_root.exists():
+        preserved = {"deps", "hf_cache", "public_bench_cache", "edge_suite", "cuda_ort"}
+        for child in out_root.iterdir():
+            if child.is_dir() and child.name in preserved:
+                continue
+            if child.is_dir():
+                shutil.rmtree(child)
+            else:
+                child.unlink()
+            removed += 1
+        (out_root / "verify").mkdir(parents=True, exist_ok=True)
+    cutoff = time.time() - 7 * 86400.0
+    pruned_blobs = 0
+    pruned_bytes = 0
+    for bdir in ("build", "build_cmake"):
+        ov_dir = ROOT / bdir / "ov_cache"
+        if ov_dir.is_dir():
+            for pat in ("*.blob", "*.cl_cache"):
+                for blob in list(ov_dir.rglob(pat)):
+                    try:
+                        st = blob.stat()
+                        if st.st_mtime < cutoff:
+                            os.chmod(blob, stat.S_IWRITE)
+                            blob.unlink()
+                            pruned_blobs += 1
+                            pruned_bytes += st.st_size
+                    except OSError:
+                        pass
+    blob_msg = f"; pruned {pruned_blobs} stale ov_cache blob(s) ({pruned_bytes / 1e6:.1f} MB)" if pruned_blobs else ""
+    print(f"[clean] removed {removed} temporary artifact entry(s) under out/ (junction & caches preserved){blob_msg}.")
     return 0
 
 

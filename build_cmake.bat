@@ -32,6 +32,7 @@ if defined VSDIR if not exist "%VSDIR%\VC\Auxiliary\Build\vcvars64.bat" set "VSD
 if defined VSDIR call "%VSDIR%\VC\Auxiliary\Build\vcvars64.bat" >nul 2>&1
 
 :msvc_ready
+set "VSLANG=1033"
 where /q cl
 if errorlevel 1 (
   echo [!] MSVC 'cl' not found. Run from a Developer Command Prompt, or set VCVARS64 to the path of vcvars64.bat.
@@ -43,6 +44,13 @@ if "%DO_CLEAN%"=="1" if exist build_cmake rmdir /s /q build_cmake
 if not exist build_cmake\build.ninja (
   cmake -S . -B build_cmake -G Ninja -DCMAKE_BUILD_TYPE=Release ^
     -DCMAKE_C_COMPILER=cl -DCMAKE_CXX_COMPILER=cl || exit /b 1
+)
+rem Throttle Ninja parallelism automatically when free physical RAM is low so 4+ concurrent
+rem heavy cl.exe /O2 translation units do not thrash pagefile.sys on the system SSD.
+if not defined CMAKE_BUILD_PARALLEL_LEVEL (
+  for /f "usebackq delims=" %%m in (`powershell -NoProfile -Command "$mb=[int]((Get-CimInstance Win32_OperatingSystem).FreePhysicalMemory/1024); if ($mb -lt 900) { 1 } elseif ($mb -lt 2200) { 2 } else { 0 }" 2^>nul`) do (
+    if not "%%m"=="0" set "CMAKE_BUILD_PARALLEL_LEVEL=%%m"
+  )
 )
 if defined TARGETS (
   cmake --build build_cmake --target %TARGETS% || exit /b 1

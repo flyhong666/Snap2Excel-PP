@@ -27,12 +27,16 @@ import verify_accuracy  # noqa: E402
 
 
 def resolve_default_cli() -> pathlib.Path:
-    for cand in (
-        ROOT / "build" / "Snap2Excel-PP-cli.exe",
-        ROOT / "build_cmake" / "Snap2Excel-PP-cli.exe",
-    ):
-        if cand.is_file():
-            return cand
+    existing = [
+        cand
+        for cand in (
+            ROOT / "build" / "Snap2Excel-PP-cli.exe",
+            ROOT / "build_cmake" / "Snap2Excel-PP-cli.exe",
+        )
+        if cand.is_file()
+    ]
+    if existing:
+        return max(existing, key=lambda p: p.stat().st_mtime)
     return ROOT / "build" / "Snap2Excel-PP-cli.exe"
 
 
