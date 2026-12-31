@@ -610,6 +610,16 @@ class RecModel {
     chars_ = cfg_.dict;
     chars_.push_back(" ");
     chars_.insert(chars_.begin(), "blank");
+    WIN32_FILE_ATTRIBUTE_DATA fad{};
+    const std::wstring onnxPath = widenUtf8(dir) + L"\\model.onnx";
+    if (GetFileAttributesExW(onnxPath.c_str(), GetFileExInfoStandard, &fad)) {
+      const uint64_t bytes =
+          (static_cast<uint64_t>(fad.nFileSizeHigh) << 32) | static_cast<uint64_t>(fad.nFileSizeLow);
+      // Compact SVTR/LCNet rec models (<= 36 MiB: tiny/small/mobile) compile fast on
+      // OpenVINO Intel iGPU static buckets; 75-85 MiB medium/server Transformer rec
+      // models stall OpenCL shader compilation for >30s and run faster on ORT CPU.
+      isCompactModel_ = (bytes <= 36ULL * 1024ULL * 1024ULL);
+    }
   }
 
   struct Result {
@@ -654,10 +664,46 @@ class RecModel {
   // mask sharpens glyph strokes rather than smearing small characters or JPEG blocks.
   cv::Mat enhanceRecCrop(const cv::Mat& crop) const {
     cv::Mat base = crop;
+    // Neutralize single-channel dropout on neon-saturated cell fills (e.g. #FFFF00 pure
+    // yellow where B=0 everywhere, starving the blue input plane of text-to-bg contrast).
+    if (base.channels() == 3 && base.rows >= 4 && base.cols >= 4) {
+      int satPixels = 0, darkInkPixels = 0, totalSampled = 0;
+      const int sy = std::max(1, base.rows / 16);
+      const int sx = std::max(1, base.cols / 32);
+      for (int y = 0; y < base.rows; y += sy) {
+        const uchar* p = base.ptr<uchar>(y);
+        for (int x = 0; x < base.cols; x += sx) {
+          const int b = p[3 * x], g = p[3 * x + 1], r = p[3 * x + 2];
+          const int hi = std::max({b, g, r});
+          const int lo = std::min({b, g, r});
+          const int mid = b + g + r - hi - lo;
+          if (hi >= 210 && mid >= 195 && lo <= 45) ++satPixels;
+          if (hi <= 95) ++darkInkPixels;
+          ++totalSampled;
+        }
+      }
+      if (totalSampled >= 8 && satPixels * 10 >= totalSampled * 4 &&
+          darkInkPixels * 25 >= totalSampled) {
+        cv::Mat neutral(base.rows, base.cols, CV_8UC3);
+        for (int y = 0; y < base.rows; ++y) {
+          const uchar* sp = base.ptr<uchar>(y);
+          uchar* dp = neutral.ptr<uchar>(y);
+          for (int x = 0; x < base.cols; ++x) {
+            const uchar mv = std::max({sp[3 * x], sp[3 * x + 1], sp[3 * x + 2]});
+            dp[3 * x] = mv;
+            dp[3 * x + 1] = mv;
+            dp[3 * x + 2] = mv;
+          }
+        }
+        base = std::move(neutral);
+      }
+    }
     if (crop.rows > 0 && crop.rows < 32 && cfg_.imgH > crop.rows) {
       const double scale = (double)cfg_.imgH / (double)crop.rows;
       const int upW = std::max(1, std::min(cfg_.maxImgW, (int)std::lround(crop.cols * scale)));
-      cv::resize(crop, base, cv::Size(upW, cfg_.imgH), 0.0, 0.0, cv::INTER_CUBIC);
+      cv::Mat upscaled;
+      cv::resize(base, upscaled, cv::Size(upW, cfg_.imgH), 0.0, 0.0, cv::INTER_CUBIC);
+      base = std::move(upscaled);
     }
     cv::Mat blurred, sharp;
     cv::GaussianBlur(base, blurred, cv::Size(0, 0), 1.0);
@@ -772,7 +818,7 @@ class RecModel {
     // (DirectML is intentionally excluded for RecModel because SVTR ops produce numerical
     // errors under DirectML EP; AMD/DirectML systems run RecModel on multi-worker CPU.)
     const bool canOvGpuStatic =
-        total >= 96 && !eng_.usingGpu() &&
+        isCompactModel_ && total >= 96 && !eng_.usingGpu() &&
         (opt_.device == PaddleDevice::Gpu || opt_.device == PaddleDevice::Auto) &&
         !ortCudaEpAvailable(opt_.gpuId) && openVinoGpuAvailable();
     if (canOvGpuStatic) {
@@ -1077,6 +1123,7 @@ class RecModel {
   RecConfig cfg_;
   std::vector<std::string> chars_;
   int workers_ = 1;
+  bool isCompactModel_ = true;
   std::vector<Engine> clones_;  // created on first use by recognizeMany
   std::unique_ptr<Engine> gpuStaticEng_;     // lazy static [16,3,48,320] Intel GPU FP16 engine
   std::unique_ptr<Engine> gpuStaticEng2_;    // 2nd pipelined infer request for 320 bucket

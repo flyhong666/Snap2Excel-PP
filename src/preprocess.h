@@ -275,10 +275,12 @@ inline cv::Mat maybeRemoveWatermark(const cv::Mat& bgr, PreprocessInfo* info,
         ++accepted;
       }
       if (accepted > 0) {
+        const cv::Mat gridAndTextGuard = editor_detail::buildTextAndGridGuard(bgr, gray);
         cv::Mat dGuard;
-        cv::dilate(dark, dGuard, cv::getStructuringElement(cv::MORPH_RECT, cv::Size(3, 3)));
+        cv::dilate(gridAndTextGuard, dGuard,
+                   cv::getStructuringElement(cv::MORPH_RECT, cv::Size(3, 3)));
         mask.setTo(0, dGuard);
-        if (cv::countNonZero(mask) > 0) {
+        if (cv::countNonZero(mask) >= 120) {
           cv::Rect bounds = cv::boundingRect(mask);
           const int pad = closeK + 2;
           bounds.x = std::max(0, bounds.x - pad);
@@ -553,7 +555,9 @@ inline cv::Mat maybeDeskew(const cv::Mat& bgr, PreprocessInfo* info) {
   if (h < 80 || w < 80) return bgr;
 
   const int maxDim = std::max(h, w);
-  const double scale = maxDim > 960 ? (960.0 / (double)maxDim) : 1.0;
+  const bool highResPage = (maxDim >= 1800);
+  const double probeTarget = highResPage ? 1600.0 : 960.0;
+  const double scale = maxDim > probeTarget ? (probeTarget / (double)maxDim) : 1.0;
   // `small` is a macro in the Windows RPC headers (`#define small char`), so the
   // downscaled copy needs a different name.
   cv::Mat scaled;
@@ -568,8 +572,14 @@ inline cv::Mat maybeDeskew(const cv::Mat& bgr, PreprocessInfo* info) {
   cv::Canny(gray, edges, 50, 150, 3);
 
   const double minLineLen = std::max(40.0, (double)std::min(scaled.rows, scaled.cols) * 0.15);
+  const double thetaStep = highResPage ? (CV_PI / 1800.0) : (CV_PI / 360.0);
   std::vector<cv::Vec4i> lines;
-  cv::HoughLinesP(edges, lines, 1.0, CV_PI / 360.0, 50, minLineLen, 8.0);
+  cv::HoughLinesP(edges, lines, 1.0, thetaStep, 50, minLineLen, 8.0);
+  if (highResPage && lines.size() < 12) {
+    cv::Mat faintEdges;
+    cv::Canny(gray, faintEdges, 18, 60, 3);
+    cv::HoughLinesP(faintEdges, lines, 1.0, thetaStep, 65, minLineLen, 10.0);
+  }
   if (lines.size() < 4) return bgr;
 
   struct AngleSample {
@@ -605,14 +615,16 @@ inline cv::Mat maybeDeskew(const cv::Mat& bgr, PreprocessInfo* info) {
       break;
     }
   }
-  if (std::fabs(medDeg) < 0.6) return bgr;
+  const double minMedDeg = highResPage ? 0.20 : 0.60;
+  if (std::fabs(medDeg) < minMedDeg) return bgr;
 
   // Verify strong consensus around the weighted median angle.
   double inlierW = 0.0;
   int inlierCount = 0;
   double sumDegW = 0.0;
+  const double inlierTol = (std::fabs(medDeg) < 0.6) ? 0.35 : 1.0;
   for (const auto& s : samples) {
-    if (std::fabs(s.deg - medDeg) <= 1.0) {
+    if (std::fabs(s.deg - medDeg) <= inlierTol) {
       inlierW += s.weight;
       sumDegW += s.deg * s.weight;
       ++inlierCount;
@@ -621,7 +633,19 @@ inline cv::Mat maybeDeskew(const cv::Mat& bgr, PreprocessInfo* info) {
   if (inlierCount < 4 || inlierW < totalW * 0.60) return bgr;
 
   const double angleDeg = sumDegW / inlierW;
-  if (std::fabs(angleDeg) < 0.6 || std::fabs(angleDeg) > 15.0) return bgr;
+  const double absAngle = std::fabs(angleDeg);
+  if (absAngle > 15.0) return bgr;
+  if (absAngle < 0.6) {
+    // Sub-0.6 deg tilt on high-resolution scanned pages (e.g. 0.45 deg across 3300 px)
+    // shifts 1-2 px rules by >25 pixels across the page, blinding 1D axis projections.
+    // Only trigger fine-angle deskew when lateral pixel drift >= 6 px with high consensus.
+    const double lateralDriftPx =
+        static_cast<double>(maxDim) * std::sin(absAngle * (CV_PI / 180.0));
+    if (!highResPage || absAngle < 0.22 || lateralDriftPx < 6.0 ||
+        inlierCount < 8 || inlierW < totalW * 0.65) {
+      return bgr;
+    }
+  }
 
   const cv::Point2f center((float)w * 0.5f, (float)h * 0.5f);
   cv::Mat M = cv::getRotationMatrix2D(center, angleDeg, 1.0);

@@ -223,9 +223,11 @@ def _xlsx_to_row_trees(path):
                 if (r, c) != (r0, c0):
                     covered.add((r, c))
 
-    # Find bounding box of non-empty cells (including their merged extents)
+    # Find bounding box of non-empty cells (including their merged extents), clamping
+    # trailing empty phantom columns that are only covered by a full-row title banner.
     used_rows = set()
     used_cols = set()
+    non_banner_cols = set()
     for r in range(max_r):
         for c in range(max_c):
             if (r, c) in covered:
@@ -234,6 +236,11 @@ def _xlsx_to_row_trees(path):
                 rs, cs = span_map.get((r, c), (1, 1))
                 used_rows.update(range(r, min(max_r, r + rs)))
                 used_cols.update(range(c, min(max_c, c + cs)))
+                if not (c == 0 and cs == max_c and rs == 1):
+                    non_banner_cols.update(range(c, min(max_c, c + cs)))
+    if non_banner_cols:
+        max_body_col = max(non_banner_cols)
+        used_cols = {c for c in used_cols if c <= max_body_col}
     if not used_rows or not used_cols:
         return []
     r_min, r_max = min(used_rows), max(used_rows)

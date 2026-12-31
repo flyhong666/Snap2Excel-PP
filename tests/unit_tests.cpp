@@ -16,6 +16,8 @@
 #include "vlm_policy.h"
 #include "miniz.h"
 #include "ooxml_common.h"
+#include "pdf_merge.h"
+#include "table_candidates.h"
 #include "xlsx.h"
 #include "yaml_lite.h"
 
@@ -567,9 +569,134 @@ void testVlmEscalationAndDevicePolicy() {
   CHECK(tr::vlm_policy::hasEnoughRamForOpportunisticVlm(2500ULL * 1024 * 1024));
 }
 
+void testCandidateTournamentAndPdfWiredPreservation() {
+  using namespace tr::table_candidates;
+
+  // 1. Periodic closed-grid detection (e.g. 34-col x 51-row monthly Habit Tracker).
+  std::vector<int> xs{0, 120, 210};
+  for (int d = 1; d <= 32; ++d) xs.push_back(210 + d * 58);
+  std::vector<int> ys{0, 65};
+  for (int r = 1; r <= 50; ++r) ys.push_back(65 + r * 38);
+  const PeriodicGridMetrics pm = analyzeGridPeriodicity(xs, ys);
+  CHECK(pm.totalCols == 34);
+  CHECK(pm.totalRows == 51);
+  CHECK(pm.periodicCols >= 31);
+  CHECK(pm.periodicRows >= 49);
+  CHECK(pm.isPeriodicGrid());
+
+  const PeriodicGridMetrics nonPm =
+      analyzeGridPeriodicity({0, 80, 340, 410, 780}, {0, 40, 190, 240, 520});
+  CHECK(!nonPm.isPeriodicGrid());
+
+  // 2. Periodic grid rescue beats collapsed 10x20 neural output despite 40 blank rows.
+  CandidateScoreSummary baseNeural;
+  baseNeural.rows = 10;
+  baseNeural.cols = 20;
+  baseNeural.nonEmptyRows = 10;
+  baseNeural.nonEmptyCells = 32;
+  baseNeural.totalChars = 140;
+  baseNeural.ocrTotalChars = 140;
+  baseNeural.totalNonEmptyOcr = 48;
+  baseNeural.matchedOcrBoxes = 42;
+  baseNeural.unmatchedOcrBoxes = 6;
+  baseNeural.crossRuleCellMerges = 4;
+  baseNeural.spatialOrderViolations = 2;
+  baseNeural.interiorBlankRows = 0;
+  baseNeural.isPeriodicGrid = false;
+
+  CandidateScoreSummary selfWiredPartial = baseNeural;
+  selfWiredPartial.rows = 50;
+  selfWiredPartial.cols = 34;
+  selfWiredPartial.nonEmptyCells = 41;
+  selfWiredPartial.totalChars = 120;  // dropped top unbordered header row
+  selfWiredPartial.matchedOcrBoxes = 41;
+  selfWiredPartial.unmatchedOcrBoxes = 7;
+  selfWiredPartial.crossRuleCellMerges = 0;
+  selfWiredPartial.spatialOrderViolations = 0;
+  selfWiredPartial.interiorBlankRows = 38;
+  selfWiredPartial.isPeriodicGrid = true;
+
+  CandidateScoreSummary fullPeriodicCv = selfWiredPartial;
+  fullPeriodicCv.rows = 51;
+  fullPeriodicCv.cols = 34;
+  fullPeriodicCv.nonEmptyCells = 48;
+  fullPeriodicCv.totalChars = 140;
+  fullPeriodicCv.matchedOcrBoxes = 48;
+  fullPeriodicCv.unmatchedOcrBoxes = 0;
+  fullPeriodicCv.crossRuleCellMerges = 0;
+  fullPeriodicCv.spatialOrderViolations = 0;
+  fullPeriodicCv.interiorBlankRows = 38;
+  fullPeriodicCv.isPeriodicGrid = true;
+
+  // Periodic closed grid beats collapsed neural baseline AND beats partial self_wired.
+  CHECK(shouldSelectOverCurrentBest(baseNeural, baseNeural, /*currentIsNeural=*/true,
+                                    fullPeriodicCv, /*ocrRows=*/15, false, 0));
+  CHECK(shouldSelectOverCurrentBest(baseNeural, selfWiredPartial, /*currentIsNeural=*/false,
+                                    fullPeriodicCv, /*ocrRows=*/15, false, 0));
+
+  // Periodic candidate that crushes populated cells (< currentBest.nonEmptyCells) must be rejected.
+  CandidateScoreSummary crushedPeriodic = fullPeriodicCv;
+  crushedPeriodic.nonEmptyCells = 18;
+  CHECK(!shouldSelectOverCurrentBest(baseNeural, baseNeural, /*currentIsNeural=*/true,
+                                     crushedPeriodic, /*ocrRows=*/15, false, 0));
+
+  // Clean Model-First neural baseline rejects phantom blank-row over-splits on non-periodic tables.
+  CandidateScoreSummary cleanNeural = baseNeural;
+  cleanNeural.unmatchedOcrBoxes = 0;
+  cleanNeural.crossRuleCellMerges = 0;
+  cleanNeural.spatialOrderViolations = 0;
+  CandidateScoreSummary phantomSplit = cleanNeural;
+  phantomSplit.rows = 14;
+  phantomSplit.interiorBlankRows = 3;
+  phantomSplit.isPeriodicGrid = false;
+  CHECK(!shouldSelectOverCurrentBest(cleanNeural, cleanNeural, /*currentIsNeural=*/true,
+                                     phantomSplit, /*ocrRows=*/10, false, 0));
+
+  // 3. cleanOcrPageTable preserves blank rows, blank columns, and bottom rowspans on
+  //    non-bank wired PDFs while stripping explicit page-number footer noise.
+  tr::PdfPageTable tracker;
+  tracker.tableCls = "wired_table";
+  tracker.grid.assign(9, std::vector<std::string>(8));
+  tracker.spans.assign(9, std::vector<tr::CellSpan>(8));
+  tracker.grid[0][0] = "Habit Tracker";
+  tracker.grid[0][7] = "Month";
+  tracker.grid[1][0] = "to do";
+  tracker.grid[1][1] = "星期";
+  tracker.grid[2][1] = "日期";
+  for (int c = 2; c < 7; ++c) tracker.grid[2][(size_t)c] = std::to_string(c - 1);
+  tracker.grid[4][0] = "12";
+  tracker.spans[4][0].rowspan = 4;
+  tracker.spans[4][0].colspan = 1;
+  for (int r = 5; r <= 7; ++r) {
+    tracker.spans[(size_t)r][0].anchorRow = 4;
+    tracker.spans[(size_t)r][0].anchorCol = 0;
+  }
+  tracker.grid[8][0] = "第1页 共1页";  // trailing page footer noise
+  tr::cleanOcrPageTable(&tracker);
+  CHECK(tracker.grid.size() == 8);
+  CHECK(tracker.grid[0].size() == 8);  // blank column 7 body preserved
+  CHECK(tracker.spans.size() == 8);
+  CHECK(tracker.spans[4][0].rowspan == 4);  // bottom covered blank rows 5..7 NOT popped
+  CHECK(tracker.grid[0][0] == "Habit Tracker");
+
+  // Bank statement PDF still strips leading account noise and empty columns.
+  tr::PdfPageTable bank;
+  bank.tableCls = "wired_table";
+  bank.grid = {
+      {"某某银行交易明细", "", "", "", ""},
+      {"交易日期", "", "金额", "余额", "摘要"},
+      {"2026-01-05", "", "-500.00", "1,234.56", "李建国 (房租)"},
+  };
+  tr::cleanOcrPageTable(&bank);
+  CHECK(bank.grid.size() == 2);
+  CHECK(bank.grid[0].size() == 4);
+  CHECK(bank.grid[1][3] == "李建国（房租）");
+}
+
 int main(int argc, char** argv) {
   testOoxmlSanitizeAndZip();
   testVlmEscalationAndDevicePolicy();
+  testCandidateTournamentAndPdfWiredPreservation();
   testBinaryDeltaPatcher();
   testYamlLiteParser();
   testSmartNumberParsing();

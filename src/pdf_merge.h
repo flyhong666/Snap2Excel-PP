@@ -929,24 +929,52 @@ inline void cleanOcrPageTable(PdfPageTable* t) {
     const int sc = ocrHeaderScore(g[(size_t)i]);
     if (sc > best) { best = sc; hdr = i; }
   }
+  int firstData = -1;
+  for (int i = 0; i < (int)g.size(); ++i) {
+    bool hasDate = false;
+    for (const auto& c : g[(size_t)i]) {
+      if (ocrIsDateCell(c)) { hasDate = true; break; }
+    }
+    if (hasDate) { firstData = i; break; }
+  }
+
+  // Preserve physical empty rows, empty columns, and rowspan/colspan merges on non-bank
+  // structured wired grids (e.g. printable Habit Trackers, checklists, blank tax/entry
+  // forms), where deleting blank rows/columns collapses the true form geometry.
+  const bool isBankStatementLike = (best >= 2 || firstData >= 0);
+  const int origCols = g.empty() ? 0 : (int)g[0].size();
+  if (!isBankStatementLike && t->tableCls == "wired_table" && origCols >= 4) {
+    // Only trim trailing outer non-empty page-number / timestamp noise rows (never blank
+    // physical wired rows or covered bottom rowspan rows) and normalize cell text.
+    while (g.size() > 1 && !isRowEmpty(g.back()) && isPageNoiseRow(g.back())) {
+      g.pop_back();
+      if (t->spans.size() > g.size()) t->spans.pop_back();
+      if (t->rowPx.size() > g.size()) t->rowPx.pop_back();
+    }
+    const int keptRows = (int)g.size();
+    for (int r = 0; r < (int)t->spans.size(); ++r) {
+      for (auto& sp : t->spans[(size_t)r]) {
+        if (sp.anchorRow < 0 && r + sp.rowspan > keptRows) {
+          sp.rowspan = std::max(1, keptRows - r);
+        }
+      }
+    }
+    for (auto& r : g) {
+      for (auto& c : r) {
+        if (!c.empty()) c = ocrNormalizeCell(c);
+      }
+    }
+    return;
+  }
+
   if (best >= 3) {
     if (hdr > 0) {
       g.erase(g.begin(), g.begin() + hdr);
       structureChanged = true;
     }
-  } else {
-    int firstData = -1;
-    for (int i = 0; i < (int)g.size(); ++i) {
-      bool hasDate = false;
-      for (const auto& c : g[(size_t)i]) {
-        if (ocrIsDateCell(c)) { hasDate = true; break; }
-      }
-      if (hasDate) { firstData = i; break; }
-    }
-    if (firstData > 0) {
-      g.erase(g.begin(), g.begin() + firstData);
-      structureChanged = true;
-    }
+  } else if (firstData > 0) {
+    g.erase(g.begin(), g.begin() + firstData);
+    structureChanged = true;
   }
   if (g.empty()) return;
 

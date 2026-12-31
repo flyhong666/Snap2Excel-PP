@@ -373,20 +373,103 @@ inline bool shouldDropBlankCellRecResult(const std::string& text, double score) 
   return kDropTexts.count(norm) > 0;
 }
 
+inline bool isCjkIdeograph(uint32_t cp) {
+  return (cp >= 0x4E00 && cp <= 0x9FFF) || (cp >= 0x3400 && cp <= 0x4DBF);
+}
+
+// Harmonizes asymmetric half/full-width parenthesis pairs (e.g. "(消费者权益保护部）" or
+// "（二级)") and CJK-enclosed parentheticals (e.g. "主要事迹(300字左右)") across assembled
+// cell lines while leaving ASCII/code tokens (e.g. "foo(1)", "(a)") untouched.
+inline void normalizeCjkCellParentheses(std::vector<std::string>& lines) {
+  if (lines.empty()) return;
+  std::vector<std::vector<uint32_t>> lineCps(lines.size());
+  for (size_t i = 0; i < lines.size(); ++i) lineCps[i] = toCodepoints(lines[i]);
+
+  bool hasOpen = false;
+  size_t openLi = 0, openCi = 0;
+  uint32_t openCp = 0;
+  bool precededByCjk = false;
+  bool hasCjkInside = false;
+  bool prevWasCjk = false;
+  std::vector<uint8_t> dirty(lines.size(), 0);
+
+  for (size_t li = 0; li < lineCps.size(); ++li) {
+    auto& cps = lineCps[li];
+    for (size_t ci = 0; ci < cps.size(); ++ci) {
+      const uint32_t cp = cps[ci];
+      if (cp == '(' || cp == 0xFF08) {
+        hasOpen = true;
+        openLi = li;
+        openCi = ci;
+        openCp = cp;
+        precededByCjk = prevWasCjk;
+        hasCjkInside = false;
+      } else if ((cp == ')' || cp == 0xFF09) && hasOpen) {
+        bool nextIsCjk = false;
+        if (ci + 1 < cps.size()) {
+          nextIsCjk = isCjkIdeograph(cps[ci + 1]);
+        } else if (li + 1 < lineCps.size() && !lineCps[li + 1].empty()) {
+          nextIsCjk = isCjkIdeograph(lineCps[li + 1][0]);
+        }
+        const bool mismatchedWidth =
+            (openCp == '(' && cp == 0xFF09) || (openCp == 0xFF08 && cp == ')');
+        const bool cjkParenthetical =
+            hasCjkInside && (precededByCjk || nextIsCjk || mismatchedWidth);
+        if ((mismatchedWidth && (hasCjkInside || precededByCjk || nextIsCjk)) ||
+            cjkParenthetical) {
+          if (lineCps[openLi][openCi] != 0xFF08) {
+            lineCps[openLi][openCi] = 0xFF08;
+            dirty[openLi] = 1;
+          }
+          if (cps[ci] != 0xFF09) {
+            cps[ci] = 0xFF09;
+            dirty[li] = 1;
+          }
+        }
+        hasOpen = false;
+      } else if (hasOpen && isCjkIdeograph(cp)) {
+        hasCjkInside = true;
+      }
+      if (cp != ' ' && cp != '\t') prevWasCjk = isCjkIdeograph(cp);
+    }
+  }
+
+  for (size_t i = 0; i < lines.size(); ++i) {
+    if (dirty[i]) lines[i] = fromCodepoints(lineCps[i], 0, lineCps[i].size());
+  }
+}
+
+inline bool isShortWatermarkGhostToken(const std::string& raw) {
+  const std::string s = trimSpaces(raw);
+  if (s.empty()) return false;
+  const auto cps = toCodepoints(s);
+  if (cps.empty() || cps.size() > 3) return false;
+  for (uint32_t cp : cps) {
+    const bool ok = (cp >= '0' && cp <= '9') || cp == 'I' || cp == 'l' || cp == '|' ||
+                    cp == '-' || cp == '.' || cp == 0x4E00 || cp == 0x2014;
+    if (!ok) return false;
+  }
+  return true;
+}
+
 // Extracts wired cell polygons in CCW order [TL, BL, BR, TR] with:
 // - single-column partial horizontal rules preserved for stacked merged sub-rows
 // - real-rule-segment horizontal merge check (resistant to text/watermark crossings)
 // - bottom-edge extension when the bottom rule sits on the image edge
-inline std::vector<mineru::Poly4x2> extractCellPolygons(const cv::Mat& bgrIn, bool colorRules,
-                                                        GridSensitivity sensitivity) {
+struct ExtractedWiredGrid {
+  std::vector<mineru::Poly4x2> polygons;  // CCW [TL, BL, BR, TR]
+  std::vector<wired_detail::CellRegion> regions;
+  std::vector<double> xs;                 // size C + 1 in bgrIn coordinates
+  std::vector<double> ys;                 // size R + 1 in bgrIn coordinates
+};
+
+inline ExtractedWiredGrid extractCellGridDetailed(const cv::Mat& bgrIn, bool colorRules,
+                                                  GridSensitivity sensitivity,
+                                                  bool allowBottomEdgeExtend = true) {
   if (bgrIn.empty() || bgrIn.rows < 20 || bgrIn.cols < 20) return {};
-  constexpr int kGridWorkTrigger = 4000;
-  constexpr int kGridWorkMaxSide = 1600;
-  const int fullLong = std::max(bgrIn.rows, bgrIn.cols);
-  const double workScale =
-      fullLong > kGridWorkTrigger ? (double)kGridWorkMaxSide / (double)fullLong : 1.0;
+  const double workScale = wired_detail::computeGridWorkScale(bgrIn.rows, bgrIn.cols);
   cv::Mat bgr = bgrIn;
-  if (workScale < 1.0) {
+  if (workScale < 0.999) {
     cv::resize(bgrIn, bgr,
                cv::Size(std::max(1, (int)std::lround(bgrIn.cols * workScale)),
                         std::max(1, (int)std::lround(bgrIn.rows * workScale))),
@@ -394,9 +477,10 @@ inline std::vector<mineru::Poly4x2> extractCellPolygons(const cv::Mat& bgrIn, bo
   }
   const int h = bgr.rows, w = bgr.cols;
 
-  auto tryTier = [&](wired_detail::MaskTier tier) -> std::vector<mineru::Poly4x2> {
+  auto tryTier = [&](wired_detail::MaskTier tier) -> ExtractedWiredGrid {
     cv::Mat hMask, vMask;
-    wired_detail::extractGridLineMasksAdaptive(bgr, &hMask, &vMask, colorRules, tier, nullptr);
+    wired_detail::GridContrastProfile prof;
+    wired_detail::extractGridLineMasksAdaptive(bgr, &hMask, &vMask, colorRules, tier, &prof);
     std::vector<int> rowProj((size_t)h, 0), colProj((size_t)w, 0);
     for (int y = 0; y < h; ++y) rowProj[(size_t)y] = cv::countNonZero(hMask.row(y));
     for (int x = 0; x < w; ++x) colProj[(size_t)x] = cv::countNonZero(vMask.col(x));
@@ -435,8 +519,8 @@ inline std::vector<mineru::Poly4x2> extractCellPolygons(const cv::Mat& bgrIn, bo
     for (size_t ci = 0; ci + 1 < xs.size(); ++ci) {
       const int x0 = xs[ci], x1 = xs[ci + 1];
       const int bandW = x1 - x0;
-      if (bandW < 24) continue;
-      const int need = static_cast<int>(bandW * 0.9);
+      if (bandW < 20) continue;
+      const int need = static_cast<int>(bandW * 0.86);
       for (int y = yFirst; y <= yLast; ++y) {
         const uchar* p = hMask.ptr<uchar>(y);
         int count = 0;
@@ -455,7 +539,7 @@ inline std::vector<mineru::Poly4x2> extractCellPolygons(const cv::Mat& bgrIn, bo
     }
     std::vector<int> ys = wired_detail::clusterProjectionPeaks(rowProjForCluster, rowKeepAll, 6);
     if (ys.size() < 3) return {};
-    {
+    if (allowBottomEdgeExtend) {
       std::vector<int> gaps;
       for (size_t i = 1; i < ys.size(); ++i) gaps.push_back(ys[i] - ys[i - 1]);
       std::sort(gaps.begin(), gaps.end());
@@ -471,8 +555,8 @@ inline std::vector<mineru::Poly4x2> extractCellPolygons(const cv::Mat& bgrIn, bo
     for (size_t ri = 0; ri + 1 < ys.size(); ++ri) {
       const int y0 = ys[ri], y1 = ys[ri + 1];
       const int bandH = y1 - y0;
-      if (bandH < 24) continue;
-      const int need = static_cast<int>(bandH * 0.9);
+      if (bandH < 18) continue;
+      const int need = static_cast<int>(bandH * 0.85);
       std::fill(colBandCount.begin() + xFirst, colBandCount.begin() + xLast + 1, 0);
       for (int y = y0; y < y1; ++y) {
         const uchar* p = vMask.ptr<uchar>(y);
@@ -491,10 +575,182 @@ inline std::vector<mineru::Poly4x2> extractCellPolygons(const cv::Mat& bgrIn, bo
     xs = wired_detail::clusterProjectionPeaks(colProjForCluster, colKeepAll, 8);
     if (xs.size() < 3) return {};
 
+    cv::Mat gray;
+    cv::cvtColor(bgr, gray, cv::COLOR_BGR2GRAY);
+    std::vector<wired_detail::CellRegion> valid;
+    const WiredGridConfig tierCfg = wired_detail::makeAdaptiveConfig(WiredGridConfig{}, prof, tier);
+    if (!wired_detail::buildMergedCellsFromMasks(hMask, vMask, gray, xs, ys, tierCfg, &valid, &bgr))
+      return {};
+    std::sort(valid.begin(), valid.end(), [](const wired_detail::CellRegion& a,
+                                             const wired_detail::CellRegion& b) {
+      if (a.r0 != b.r0) return a.r0 < b.r0;
+      return a.c0 < b.c0;
+    });
+
+    ExtractedWiredGrid gridOut;
+    gridOut.polygons.reserve(valid.size());
+    const double invScale = workScale < 0.999 ? (1.0 / workScale) : 1.0;
+    gridOut.xs.reserve(xs.size());
+    gridOut.ys.reserve(ys.size());
+    for (int x : xs) {
+      gridOut.xs.push_back(std::clamp(static_cast<double>(x) * invScale, 0.0,
+                                      static_cast<double>(bgrIn.cols - 1)));
+    }
+    for (int y : ys) {
+      gridOut.ys.push_back(std::clamp(static_cast<double>(y) * invScale, 0.0,
+                                      static_cast<double>(bgrIn.rows - 1)));
+    }
+    for (const auto& rg : valid) {
+      const double x0 = gridOut.xs[(size_t)rg.c0];
+      const double y0 = gridOut.ys[(size_t)rg.r0];
+      const double x1 = gridOut.xs[(size_t)rg.c1 + 1];
+      const double y1 = gridOut.ys[(size_t)rg.r1 + 1];
+      gridOut.polygons.push_back({{{x0, y0}, {x0, y1}, {x1, y1}, {x1, y0}}});
+    }
+    gridOut.regions = std::move(valid);
+    return gridOut;
+  };
+
+  if (sensitivity == GridSensitivity::Standard) return tryTier(wired_detail::MaskTier::Standard);
+  if (sensitivity == GridSensitivity::Adaptive) return tryTier(wired_detail::MaskTier::Adaptive);
+  if (sensitivity == GridSensitivity::High) return tryTier(wired_detail::MaskTier::High);
+
+  auto p = tryTier(wired_detail::MaskTier::Standard);
+  if (p.polygons.size() >= 4) return p;
+  p = tryTier(wired_detail::MaskTier::Adaptive);
+  if (p.polygons.size() >= 4) return p;
+  return tryTier(wired_detail::MaskTier::High);
+}
+
+inline std::vector<mineru::Poly4x2> extractCellPolygons(const cv::Mat& bgrIn, bool colorRules,
+                                                        GridSensitivity sensitivity) {
+  auto detailed =
+      extractCellGridDetailed(bgrIn, colorRules, sensitivity, /*allowBottomEdgeExtend=*/true);
+  if (detailed.polygons.size() >= 4) return detailed.polygons;
+
+  // Fallback for large sparse high-cell-count scans (e.g. A3 31-day checkbox trackers) where
+  // full-mask detailed merge validation returns empty due to minor scan-border discontinuities.
+  if (bgrIn.empty() || bgrIn.rows < 20 || bgrIn.cols < 20) return {};
+  constexpr int kGridWorkTrigger = 4000;
+  constexpr int kGridWorkMaxSide = 1600;
+  const int fullLong = std::max(bgrIn.rows, bgrIn.cols);
+  const double workScale =
+      fullLong > kGridWorkTrigger ? static_cast<double>(kGridWorkMaxSide) / static_cast<double>(fullLong) : 1.0;
+  cv::Mat bgr = bgrIn;
+  if (workScale < 1.0) {
+    cv::resize(bgrIn, bgr,
+               cv::Size(std::max(1, static_cast<int>(std::lround(bgrIn.cols * workScale))),
+                        std::max(1, static_cast<int>(std::lround(bgrIn.rows * workScale)))),
+               0, 0, cv::INTER_AREA);
+  }
+  const int h = bgr.rows, w = bgr.cols;
+
+  auto tryLegacyTier = [&](wired_detail::MaskTier tier) -> std::vector<mineru::Poly4x2> {
+    cv::Mat hMask, vMask;
+    wired_detail::extractGridLineMasksAdaptive(bgr, &hMask, &vMask, colorRules, tier, nullptr);
+    std::vector<int> rowProj(static_cast<size_t>(h), 0), colProj(static_cast<size_t>(w), 0);
+    for (int y = 0; y < h; ++y) rowProj[static_cast<size_t>(y)] = cv::countNonZero(hMask.row(y));
+    for (int x = 0; x < w; ++x) colProj[static_cast<size_t>(x)] = cv::countNonZero(vMask.col(x));
+
+    int yFirst = -1, yLast = -1, xFirst = -1, xLast = -1;
+    for (int y = 0; y < h; ++y) {
+      if (rowProj[static_cast<size_t>(y)] >= w / 4) {
+        if (yFirst < 0) yFirst = y;
+        yLast = y;
+      }
+    }
+    for (int x = 0; x < w; ++x) {
+      if (colProj[static_cast<size_t>(x)] >= h / 4) {
+        if (xFirst < 0) xFirst = x;
+        xLast = x;
+      }
+    }
+    if (yFirst < 0 || xFirst < 0) return {};
+
+    const int effW = xLast - xFirst + 1;
+    const int effH = yLast - yFirst + 1;
+    const int rowThresh = std::max(3, static_cast<int>(effW * 0.30));
+    const int colThresh = std::max(3, static_cast<int>(effH * 0.30));
+    std::vector<char> rowKeep(static_cast<size_t>(h), 0), colKeep(static_cast<size_t>(w), 0);
+    for (int y = yFirst; y <= yLast; ++y)
+      rowKeep[static_cast<size_t>(y)] = rowProj[static_cast<size_t>(y)] >= rowThresh;
+    for (int x = xFirst; x <= xLast; ++x)
+      colKeep[static_cast<size_t>(x)] = colProj[static_cast<size_t>(x)] >= colThresh;
+
+    std::vector<int> xs = wired_detail::clusterProjectionPeaks(colProj, colKeep, 8);
+    if (xs.size() < 3) return {};
+
+    std::vector<int> rowProjForCluster = rowProj;
+    std::vector<char> rowKeepAll = rowKeep;
+    std::vector<int> bandCount(static_cast<size_t>(h), 0);
+    for (size_t ci = 0; ci + 1 < xs.size(); ++ci) {
+      const int x0 = xs[ci], x1 = xs[ci + 1];
+      const int bandW = x1 - x0;
+      if (bandW < 24) continue;
+      const int need = static_cast<int>(bandW * 0.9);
+      for (int y = yFirst; y <= yLast; ++y) {
+        const uchar* p = hMask.ptr<uchar>(y);
+        int count = 0;
+        for (int x = x0; x < x1; ++x) count += p[x] ? 1 : 0;
+        bandCount[static_cast<size_t>(y)] = count;
+      }
+      for (int y = yFirst; y <= yLast; ++y) {
+        const int best = std::max({bandCount[static_cast<size_t>(y)],
+                                   y > yFirst ? bandCount[static_cast<size_t>(y - 1)] : 0,
+                                   y < yLast ? bandCount[static_cast<size_t>(y + 1)] : 0});
+        if (best >= need) {
+          rowKeepAll[static_cast<size_t>(y)] = 1;
+          if (rowProjForCluster[static_cast<size_t>(y)] < 1)
+            rowProjForCluster[static_cast<size_t>(y)] = 1;
+        }
+      }
+    }
+    std::vector<int> ys = wired_detail::clusterProjectionPeaks(rowProjForCluster, rowKeepAll, 6);
+    if (ys.size() < 3) return {};
+    {
+      std::vector<int> gaps;
+      for (size_t i = 1; i < ys.size(); ++i) gaps.push_back(ys[i] - ys[i - 1]);
+      std::sort(gaps.begin(), gaps.end());
+      const int medGap = gaps.empty() ? 0 : gaps[gaps.size() / 2];
+      if (ys.back() < h - 1 && h - 1 - ys.back() <= std::max(8, medGap)) ys.push_back(h - 1);
+    }
+
+    std::vector<int> colProjForCluster = colProj;
+    std::vector<char> colKeepAll = colKeep;
+    std::vector<int> colBandCount(static_cast<size_t>(w), 0);
+    for (size_t ri = 0; ri + 1 < ys.size(); ++ri) {
+      const int y0 = ys[ri], y1 = ys[ri + 1];
+      const int bandH = y1 - y0;
+      if (bandH < 24) continue;
+      const int need = static_cast<int>(bandH * 0.9);
+      std::fill(colBandCount.begin() + xFirst, colBandCount.begin() + xLast + 1, 0);
+      for (int y = y0; y < y1; ++y) {
+        const uchar* p = vMask.ptr<uchar>(y);
+        for (int x = xFirst; x <= xLast; ++x) colBandCount[static_cast<size_t>(x)] += p[x] ? 1 : 0;
+      }
+      for (int x = xFirst; x <= xLast; ++x) {
+        const int best = std::max({colBandCount[static_cast<size_t>(x)],
+                                   x > xFirst ? colBandCount[static_cast<size_t>(x - 1)] : 0,
+                                   x < xLast ? colBandCount[static_cast<size_t>(x + 1)] : 0});
+        if (best >= need) {
+          colKeepAll[static_cast<size_t>(x)] = 1;
+          if (colProjForCluster[static_cast<size_t>(x)] < 1)
+            colProjForCluster[static_cast<size_t>(x)] = 1;
+        }
+      }
+    }
+    xs = wired_detail::clusterProjectionPeaks(colProjForCluster, colKeepAll, 8);
+    if (xs.size() < 3) return {};
+
     const int R = static_cast<int>(ys.size()) - 1;
     const int C = static_cast<int>(xs.size()) - 1;
     cv::Mat gray;
-    cv::cvtColor(bgr, gray, cv::COLOR_BGR2GRAY);
+    if (bgr.channels() == 3)
+      cv::cvtColor(bgr, gray, cv::COLOR_BGR2GRAY);
+    else if (bgr.channels() == 4)
+      cv::cvtColor(bgr, gray, cv::COLOR_BGRA2GRAY);
+    else
+      gray = bgr;
     wired_detail::Dsu dsu(R * C);
     constexpr double kMergeEdgeThresh = 0.45;
     constexpr int kEdgeGrad = 22;
@@ -502,13 +758,13 @@ inline std::vector<mineru::Poly4x2> extractCellPolygons(const cv::Mat& bgrIn, bo
       for (int c = 0; c < C; ++c) {
         if (c + 1 < C) {
           const double cov = wired_detail::borderCoverage(
-              vMask, gray, true, xs[(size_t)c + 1], ys[(size_t)r],
-              ys[(size_t)r + 1] - ys[(size_t)r], kEdgeGrad);
+              vMask, gray, true, xs[static_cast<size_t>(c) + 1], ys[static_cast<size_t>(r)],
+              ys[static_cast<size_t>(r) + 1] - ys[static_cast<size_t>(r)], kEdgeGrad);
           if (cov < kMergeEdgeThresh) dsu.unite(r * C + c, r * C + (c + 1));
         }
         if (r + 1 < R) {
-          const int y = ys[(size_t)r + 1];
-          const int x0 = xs[(size_t)c], x1 = xs[(size_t)c + 1];
+          const int y = ys[static_cast<size_t>(r) + 1];
+          const int x0 = xs[static_cast<size_t>(c)], x1 = xs[static_cast<size_t>(c) + 1];
           const int need = std::max(3, static_cast<int>((x1 - x0) * 0.6));
           bool line = false;
           for (int yy = std::max(0, y - 1); yy <= std::min(h - 1, y + 1) && !line; ++yy) {
@@ -522,15 +778,15 @@ inline std::vector<mineru::Poly4x2> extractCellPolygons(const cv::Mat& bgrIn, bo
       }
     }
 
-    std::vector<wired_detail::CellRegion> regs((size_t)(R * C));
-    std::vector<char> hasReg((size_t)(R * C), 0);
+    std::vector<wired_detail::CellRegion> regs(static_cast<size_t>(R * C));
+    std::vector<char> hasReg(static_cast<size_t>(R * C), 0);
     for (int r = 0; r < R; ++r) {
       for (int c = 0; c < C; ++c) {
         const int root = dsu.find(r * C + c);
-        auto& rg = regs[(size_t)root];
-        if (!hasReg[(size_t)root]) {
+        auto& rg = regs[static_cast<size_t>(root)];
+        if (!hasReg[static_cast<size_t>(root)]) {
           rg = {r, c, r, c, 1};
-          hasReg[(size_t)root] = 1;
+          hasReg[static_cast<size_t>(root)] = 1;
         } else {
           rg.r0 = std::min(rg.r0, r);
           rg.c0 = std::min(rg.c0, c);
@@ -543,43 +799,335 @@ inline std::vector<mineru::Poly4x2> extractCellPolygons(const cv::Mat& bgrIn, bo
 
     std::vector<wired_detail::CellRegion> valid;
     for (int i = 0; i < R * C; ++i) {
-      if (!hasReg[(size_t)i]) continue;
-      const auto& rg = regs[(size_t)i];
+      if (!hasReg[static_cast<size_t>(i)]) continue;
+      const auto& rg = regs[static_cast<size_t>(i)];
       if (rg.count != (rg.r1 - rg.r0 + 1) * (rg.c1 - rg.c0 + 1)) return {};
       valid.push_back(rg);
     }
-    std::sort(valid.begin(), valid.end(), [](const wired_detail::CellRegion& a,
-                                             const wired_detail::CellRegion& b) {
-      if (a.r0 != b.r0) return a.r0 < b.r0;
-      return a.c0 < b.c0;
-    });
+    std::sort(valid.begin(), valid.end(),
+              [](const wired_detail::CellRegion& a, const wired_detail::CellRegion& b) {
+                if (a.r0 != b.r0) return a.r0 < b.r0;
+                return a.c0 < b.c0;
+              });
 
     std::vector<mineru::Poly4x2> polys;
     polys.reserve(valid.size());
     const double invScale = workScale < 1.0 ? (1.0 / workScale) : 1.0;
     for (const auto& rg : valid) {
-      const double x0 = std::clamp(static_cast<double>(xs[(size_t)rg.c0]) * invScale, 0.0,
-                                   static_cast<double>(bgrIn.cols - 1));
-      const double y0 = std::clamp(static_cast<double>(ys[(size_t)rg.r0]) * invScale, 0.0,
-                                   static_cast<double>(bgrIn.rows - 1));
-      const double x1 = std::clamp(static_cast<double>(xs[(size_t)rg.c1 + 1]) * invScale, 0.0,
-                                   static_cast<double>(bgrIn.cols - 1));
-      const double y1 = std::clamp(static_cast<double>(ys[(size_t)rg.r1 + 1]) * invScale, 0.0,
-                                   static_cast<double>(bgrIn.rows - 1));
+      const double x0 = std::clamp(static_cast<double>(xs[static_cast<size_t>(rg.c0)]) * invScale,
+                                   0.0, static_cast<double>(bgrIn.cols - 1));
+      const double y0 = std::clamp(static_cast<double>(ys[static_cast<size_t>(rg.r0)]) * invScale,
+                                   0.0, static_cast<double>(bgrIn.rows - 1));
+      const double x1 =
+          std::clamp(static_cast<double>(xs[static_cast<size_t>(rg.c1) + 1]) * invScale, 0.0,
+                     static_cast<double>(bgrIn.cols - 1));
+      const double y1 =
+          std::clamp(static_cast<double>(ys[static_cast<size_t>(rg.r1) + 1]) * invScale, 0.0,
+                     static_cast<double>(bgrIn.rows - 1));
       polys.push_back({{{x0, y0}, {x0, y1}, {x1, y1}, {x1, y0}}});
     }
     return polys;
   };
 
-  if (sensitivity == GridSensitivity::Standard) return tryTier(wired_detail::MaskTier::Standard);
-  if (sensitivity == GridSensitivity::Adaptive) return tryTier(wired_detail::MaskTier::Adaptive);
-  if (sensitivity == GridSensitivity::High) return tryTier(wired_detail::MaskTier::High);
+  if (sensitivity == GridSensitivity::Standard)
+    return tryLegacyTier(wired_detail::MaskTier::Standard);
+  if (sensitivity == GridSensitivity::Adaptive)
+    return tryLegacyTier(wired_detail::MaskTier::Adaptive);
+  if (sensitivity == GridSensitivity::High) return tryLegacyTier(wired_detail::MaskTier::High);
 
-  auto p = tryTier(wired_detail::MaskTier::Standard);
+  auto p = tryLegacyTier(wired_detail::MaskTier::Standard);
   if (p.size() >= 4) return p;
-  p = tryTier(wired_detail::MaskTier::Adaptive);
+  p = tryLegacyTier(wired_detail::MaskTier::Adaptive);
   if (p.size() >= 4) return p;
-  return tryTier(wired_detail::MaskTier::High);
+  return tryLegacyTier(wired_detail::MaskTier::High);
+}
+
+// Detects 2+ vertically separated closed wired sub-tables in tall scrolling captures
+// (e.g. multi-table government/financial pages where distinct bordered tables with
+// different nested sub-column subdivisions are separated by inter-table whitespace gaps
+// where even the outer left/right vertical borders break cleanly).
+inline bool extractStackedSubtableCells(const cv::Mat& bgrIn, bool colorRules,
+                                        GridSensitivity sensitivity,
+                                        std::vector<mineru::Poly4x2>* outPolys,
+                                        std::vector<mineru::LogicPoint>* outLogic) {
+  if (!outPolys || !outLogic || bgrIn.empty() || bgrIn.rows < 480 || bgrIn.cols < 80) {
+    return false;
+  }
+  const int H = bgrIn.rows, W = bgrIn.cols;
+  // Fast O(H*W) grayscale pre-screen before allocating full-image morphological masks:
+  // locate outer left/right table borders and verify at least one >= 16-row interior
+  // horizontal whitespace break exists where both outer borders are genuinely absent.
+  cv::Mat grayIn;
+  if (bgrIn.channels() == 3)
+    cv::cvtColor(bgrIn, grayIn, cv::COLOR_BGR2GRAY);
+  else if (bgrIn.channels() == 4)
+    cv::cvtColor(bgrIn, grayIn, cv::COLOR_BGRA2GRAY);
+  else
+    grayIn = bgrIn;
+  int xOuterL = -1, xOuterR = -1;
+  const int minBorderRows = H / 4;
+  for (int x = 0; x < W; ++x) {
+    int cnt = 0;
+    for (int y = 0; y < H; ++y) {
+      if (grayIn.ptr<uchar>(y)[x] < 220) ++cnt;
+    }
+    if (cnt >= minBorderRows) {
+      if (xOuterL < 0) xOuterL = x;
+      xOuterR = x;
+    }
+  }
+  if (xOuterL < 0 || xOuterR - xOuterL < 40) return false;
+  {
+    int firstBorderY = -1, lastBorderY = -1;
+    std::vector<uint8_t> rowHasOuter((size_t)H, 0);
+    for (int y = 0; y < H; ++y) {
+      const uchar* gp = grayIn.ptr<uchar>(y);
+      bool hb = false;
+      for (int dx = -2; dx <= 2 && !hb; ++dx) {
+        const int xl = std::clamp(xOuterL + dx, 0, W - 1);
+        const int xr = std::clamp(xOuterR + dx, 0, W - 1);
+        if (gp[xl] < 220 || gp[xr] < 220) hb = true;
+      }
+      if (hb) {
+        rowHasOuter[(size_t)y] = 1;
+        if (firstBorderY < 0) firstBorderY = y;
+        lastBorderY = y;
+      }
+    }
+    if (firstBorderY < 0 || lastBorderY - firstBorderY < 96) return false;
+    int curGap = 0, maxInteriorGap = 0;
+    for (int y = firstBorderY + 1; y < lastBorderY; ++y) {
+      if (!rowHasOuter[(size_t)y]) {
+        ++curGap;
+        maxInteriorGap = std::max(maxInteriorGap, curGap);
+      } else {
+        curGap = 0;
+      }
+    }
+    if (maxInteriorGap < 16) return false;
+  }
+
+  cv::Mat hMask, vMask;
+  const wired_detail::MaskTier probeTier =
+      (sensitivity == GridSensitivity::High) ? wired_detail::MaskTier::High
+      : (sensitivity == GridSensitivity::Adaptive) ? wired_detail::MaskTier::Adaptive
+                                                   : wired_detail::MaskTier::Standard;
+  wired_detail::extractGridLineMasksAdaptive(bgrIn, &hMask, &vMask, colorRules, probeTier, nullptr);
+  std::vector<int> vRowCnt((size_t)H, 0), hRowCnt((size_t)H, 0);
+  for (int y = 0; y < H; ++y) {
+    vRowCnt[(size_t)y] = cv::countNonZero(vMask.row(y));
+    hRowCnt[(size_t)y] = cv::countNonZero(hMask.row(y));
+  }
+  // Bridge <= 20 px watermark/rendering breaks along vertical borders, while keeping genuine
+  // >= 24 px inter-table whitespace gaps (where vRowCnt == 0 across the whole width) open.
+  std::vector<char> active((size_t)H, 0);
+  for (int y = 0; y < H; ++y) active[(size_t)y] = (vRowCnt[(size_t)y] >= 2) ? 1 : 0;
+  for (int y = 0; y < H;) {
+    if (active[(size_t)y]) { ++y; continue; }
+    int end = y;
+    while (end < H && !active[(size_t)end]) ++end;
+    if (y > 0 && end < H && (end - y) <= 20) {
+      for (int k = y; k < end; ++k) active[(size_t)k] = 1;
+    }
+    y = end;
+  }
+
+  auto hasHorizontalBorderNear = [&](int yCenter) -> bool {
+    const int y0 = std::max(0, yCenter - 6);
+    const int y1 = std::min(H - 1, yCenter + 6);
+    for (int y = y0; y <= y1; ++y) {
+      if (hRowCnt[(size_t)y] >= W * 2 / 5) return true;
+    }
+    return false;
+  };
+
+  std::vector<std::pair<int, int>> bands;
+  for (int y = 0; y < H;) {
+    if (!active[(size_t)y]) { ++y; continue; }
+    int end = y;
+    while (end < H && active[(size_t)end]) ++end;
+    if (end - y >= 48) {
+      int hRules = 0;
+      for (int k = std::max(0, y - 4); k <= std::min(H - 1, end + 3); ++k) {
+        if (hRowCnt[(size_t)k] >= W / 4) ++hRules;
+      }
+      if (hRules >= 2 && hasHorizontalBorderNear(y) && hasHorizontalBorderNear(end - 1)) {
+        bands.push_back({y, end});
+      }
+    }
+    y = end;
+  }
+  if (bands.size() < 2) return false;
+
+  // Verify each inter-band gap is a genuine inter-table whitespace break rather than a
+  // watermark/morphology break inside a single continuous table: in raw grayscale, both
+  // outer left and right vertical borders must be genuinely absent for >= 16 consecutive rows.
+  for (size_t bi = 0; bi + 1 < bands.size(); ++bi) {
+    const int gStart = std::max(0, bands[bi].second - 6);
+    const int gEnd = std::min(H, bands[bi + 1].first + 6);
+    int curEmpty = 0, maxEmpty = 0;
+    for (int y = gStart; y < gEnd; ++y) {
+      const uchar* gp = grayIn.ptr<uchar>(y);
+      bool hasBorder = false;
+      for (int dx = -2; dx <= 2 && !hasBorder; ++dx) {
+        const int xl = std::clamp(xOuterL + dx, 0, W - 1);
+        const int xr = std::clamp(xOuterR + dx, 0, W - 1);
+        if (gp[xl] < 220 || gp[xr] < 220) hasBorder = true;
+      }
+      if (!hasBorder) { ++curEmpty; maxEmpty = std::max(maxEmpty, curEmpty); }
+      else { curEmpty = 0; }
+    }
+    if (maxEmpty < 16) return false;
+  }
+
+  std::vector<ExtractedWiredGrid> subGrids;
+  std::vector<int> cropOffsets;
+  subGrids.reserve(bands.size());
+  cropOffsets.reserve(bands.size());
+  for (size_t bi = 0; bi < bands.size(); ++bi) {
+    const int prevEnd = (bi > 0) ? bands[bi - 1].second : 0;
+    const int nextStart = (bi + 1 < bands.size()) ? bands[bi + 1].first : H;
+    const int padTop = std::min(4, (bands[bi].first - prevEnd) / 2);
+    const int padBot = std::min(4, (nextStart - bands[bi].second) / 2);
+    const int cy0 = std::max(0, bands[bi].first - padTop);
+    const int cy1 = std::min(H, bands[bi].second + padBot);
+    if (cy1 - cy0 < 40) continue;
+    ExtractedWiredGrid eg = extractCellGridDetailed(
+        bgrIn(cv::Rect(0, cy0, W, cy1 - cy0)), colorRules, sensitivity,
+        /*allowBottomEdgeExtend=*/false);
+    if (eg.polygons.empty() || eg.regions.empty() || eg.xs.size() < 3 || eg.ys.size() < 3) {
+      return false;
+    }
+    for (auto& poly : eg.polygons) {
+      // Convert CCW [TL, BL, BR, TR] directly to [TL, TR, BR, BL] and translate y by cy0.
+      std::swap(poly[1], poly[3]);
+      for (int k = 0; k < 4; ++k) poly[k][1] += static_cast<double>(cy0);
+    }
+    for (double& yv : eg.ys) yv += static_cast<double>(cy0);
+    subGrids.push_back(std::move(eg));
+    cropOffsets.push_back(cy0);
+  }
+  if (subGrids.size() < 2) return false;
+
+  // Verify stacked sub-tables align horizontally (shared left/right outer borders within 28 px).
+  const double refLeft = subGrids[0].xs.front();
+  const double refRight = subGrids[0].xs.back();
+  for (size_t k = 1; k < subGrids.size(); ++k) {
+    if (std::fabs(subGrids[k].xs.front() - refLeft) > 28.0 ||
+        std::fabs(subGrids[k].xs.back() - refRight) > 28.0) {
+      return false;
+    }
+  }
+
+  // Discover shared vertical anchor x-coordinates present across ALL sub-tables (within 12 px).
+  const size_t K = subGrids.size();
+  std::vector<std::vector<int>> anchorIdx(K);
+  for (size_t c0 = 0; c0 < subGrids[0].xs.size(); ++c0) {
+    const double xRef = subGrids[0].xs[c0];
+    std::vector<int> matched(K, -1);
+    matched[0] = static_cast<int>(c0);
+    bool allHave = true;
+    for (size_t k = 1; k < K; ++k) {
+      int bestJ = -1;
+      double bestD = 12.5;
+      const int minJ = anchorIdx[k].empty() ? 0 : (anchorIdx[k].back() + 1);
+      for (int j = minJ; j < static_cast<int>(subGrids[k].xs.size()); ++j) {
+        const double d = std::fabs(subGrids[k].xs[(size_t)j] - xRef);
+        if (d < bestD) { bestD = d; bestJ = j; }
+      }
+      if (bestJ < 0) { allHave = false; break; }
+      matched[k] = bestJ;
+    }
+    if (allHave) {
+      for (size_t k = 0; k < K; ++k) anchorIdx[k].push_back(matched[k]);
+    }
+  }
+  // Ensure outer left (0) and outer right (xs.size()-1) are always anchored.
+  if (anchorIdx[0].empty() || anchorIdx[0].front() != 0) {
+    for (size_t k = 0; k < K; ++k) anchorIdx[k].insert(anchorIdx[k].begin(), 0);
+  }
+  if (anchorIdx[0].back() != static_cast<int>(subGrids[0].xs.size()) - 1) {
+    for (size_t k = 0; k < K; ++k) {
+      const int lastIdx = static_cast<int>(subGrids[k].xs.size()) - 1;
+      if (anchorIdx[k].back() < lastIdx) anchorIdx[k].push_back(lastIdx);
+      else anchorIdx[k].back() = lastIdx;
+    }
+  }
+
+  const size_t nSegs = anchorIdx[0].size() - 1;
+  std::vector<int> segUnifiedSpan(nSegs, 1);
+  int unifiedCols = 0;
+  for (size_t s = 0; s < nSegs; ++s) {
+    int maxSub = 1;
+    for (size_t k = 0; k < K; ++k) {
+      maxSub = std::max(maxSub, anchorIdx[k][s + 1] - anchorIdx[k][s]);
+    }
+    segUnifiedSpan[s] = maxSub;
+    unifiedCols += maxSub;
+  }
+
+  // Build per-subtable boundary index mapping colMap[k][0..C_k] -> [0..unifiedCols].
+  std::vector<std::vector<int>> colMap(K);
+  for (size_t k = 0; k < K; ++k) {
+    colMap[k].assign(subGrids[k].xs.size(), 0);
+    int uBase = 0;
+    for (size_t s = 0; s < nSegs; ++s) {
+      const int cL = anchorIdx[k][s];
+      const int cR = anchorIdx[k][s + 1];
+      const int m = cR - cL;
+      const int M = segUnifiedSpan[s];
+      colMap[k][(size_t)cL] = uBase;
+      colMap[k][(size_t)cR] = uBase + M;
+      if (m == M) {
+        for (int j = 1; j < m; ++j) colMap[k][(size_t)(cL + j)] = uBase + j;
+      } else if (m > 1 && m < M) {
+        double minW = 1e18, maxW = 0.0;
+        for (int j = 0; j < m; ++j) {
+          const double wj = subGrids[k].xs[(size_t)(cL + j + 1)] - subGrids[k].xs[(size_t)(cL + j)];
+          minW = std::min(minW, wj);
+          maxW = std::max(maxW, wj);
+        }
+        const double spanPx = std::max(1.0, subGrids[k].xs[(size_t)cR] - subGrids[k].xs[(size_t)cL]);
+        const double avgW = spanPx / static_cast<double>(m);
+        if (maxW - minW <= std::max(10.0, avgW * 0.12)) {
+          // Equal-width auto-laid-out sub-columns (e.g. hierarchical code | name | description
+          // inside a wider M-column parent table): leading sub-columns take 1 logical column
+          // each and the trailing description sub-column spans the remaining columns.
+          for (int j = 1; j < m; ++j) colMap[k][(size_t)(cL + j)] = uBase + j;
+        } else {
+          const double xL = subGrids[k].xs[(size_t)cL];
+          for (int j = 1; j < m; ++j) {
+            const double frac = (subGrids[k].xs[(size_t)(cL + j)] - xL) / spanPx;
+            int u = uBase + static_cast<int>(std::lround(frac * static_cast<double>(M)));
+            const int lo = colMap[k][(size_t)(cL + j - 1)] + 1;
+            const int hi = uBase + M - (m - j);
+            colMap[k][(size_t)(cL + j)] = std::clamp(u, lo, hi);
+          }
+        }
+      }
+      uBase += M;
+    }
+  }
+
+  outPolys->clear();
+  outLogic->clear();
+  int rowOffset = 0;
+  for (size_t k = 0; k < K; ++k) {
+    const auto& eg = subGrids[k];
+    const int nRows = static_cast<int>(eg.ys.size()) - 1;
+    for (size_t i = 0; i < eg.regions.size(); ++i) {
+      const auto& rg = eg.regions[i];
+      mineru::LogicPoint lp;
+      lp.rowStart = rowOffset + rg.r0;
+      lp.rowEnd = rowOffset + rg.r1;
+      lp.colStart = colMap[k][(size_t)rg.c0];
+      lp.colEnd = std::max(lp.colStart, colMap[k][(size_t)(rg.c1 + 1)] - 1);
+      outPolys->push_back(eg.polygons[i]);
+      outLogic->push_back(lp);
+    }
+    rowOffset += nRows;
+  }
+  return !outPolys->empty() && outPolys->size() == outLogic->size();
 }
 
 // Ink-verified OCR-to-cell matching: prevents DBNet unclip overhangs from chopping edge
@@ -599,6 +1147,51 @@ inline std::map<int, std::vector<mineru::OcrItem>> matchOcrCellWithInk(
     else
       gray = bgr;
   }
+  bool highContrastDarkInkPage = false;
+  if (!gray.empty()) {
+    int validSamples = 0, darkInkSamples = 0;
+    for (const auto& item : dtRecBoxes) {
+      if (item.score < 0.88 || item.text.size() < 6) continue;
+      const mineru::Rect4 r = quadToRect02(item.quad);
+      const int x1 = std::clamp(static_cast<int>(std::ceil(r[0])) + 2, 0, gray.cols);
+      const int x2 = std::clamp(static_cast<int>(std::floor(r[2])) - 2, 0, gray.cols);
+      const int y1 = std::clamp(static_cast<int>(std::ceil(r[1])) + 1, 0, gray.rows);
+      const int y2 = std::clamp(static_cast<int>(std::floor(r[3])) - 1, 0, gray.rows);
+      if (x2 - x1 < 6 || y2 - y1 < 4) continue;
+      const cv::Mat patch = gray(cv::Rect(x1, y1, x2 - x1, y2 - y1));
+      double minV = 0.0, maxV = 0.0;
+      cv::minMaxLoc(patch, &minV, &maxV);
+      const double meanV = cv::mean(patch)[0];
+      if (meanV >= 185.0) {
+        ++validSamples;
+        if (meanV >= 195.0 && minV <= 85.0) ++darkInkSamples;
+        if (validSamples >= 64) break;
+      }
+    }
+    highContrastDarkInkPage = (validSamples >= 12 && darkInkSamples * 10 >= validSamples * 6);
+  }
+  auto isFaintWatermarkGhostInCell = [&](const mineru::OcrItem& item,
+                                         const mineru::Rect4& ocrBox,
+                                         const mineru::Rect4& cellBox) -> bool {
+    if (!highContrastDarkInkPage || gray.empty() || item.score >= 0.96 ||
+        !isShortWatermarkGhostToken(item.text)) {
+      return false;
+    }
+    const int x1 = std::clamp(
+        static_cast<int>(std::ceil(std::max(ocrBox[0], cellBox[0] + 2.0))), 0, gray.cols);
+    const int x2 = std::clamp(
+        static_cast<int>(std::floor(std::min(ocrBox[2], cellBox[2] - 2.0))), 0, gray.cols);
+    const int y1 = std::clamp(
+        static_cast<int>(std::ceil(std::max(ocrBox[1], cellBox[1] + 2.0))), 0, gray.rows);
+    const int y2 = std::clamp(
+        static_cast<int>(std::floor(std::min(ocrBox[3], cellBox[3] - 2.0))), 0, gray.rows);
+    if (x2 - x1 < 2 || y2 - y1 < 2) return true;
+    const cv::Mat patch = gray(cv::Rect(x1, y1, x2 - x1, y2 - y1));
+    double minV = 0.0, maxV = 0.0;
+    cv::minMaxLoc(patch, &minV, &maxV);
+    const double meanV = cv::mean(patch)[0];
+    return meanV >= 195.0 && minV >= 118.0;
+  };
   auto segmentHasTextInk = [&](const mineru::Rect4& ocrBox,
                                const mineru::Rect4& cellBox) -> bool {
     if (gray.empty()) return true;
@@ -641,6 +1234,8 @@ inline std::map<int, std::vector<mineru::OcrItem>> matchOcrCellWithInk(
     std::vector<double> interW(nCells, 0.0);
     std::vector<int> projectionIndices;
     std::vector<int> matchedIndices;
+    int bestAnyIdx = -1;
+    double bestAnyCov = 0.0;
 
     for (size_t ci = 0; ci < nCells; ++ci) {
       const mineru::Rect4& pb = predBoxes[ci];
@@ -660,13 +1255,39 @@ inline std::map<int, std::vector<mineru::OcrItem>> matchOcrCellWithInk(
       const double outsideRatio = ocrArea > 0.0 ? (ocrArea - iArea) / ocrArea : 0.0;
       iou[ci] = (uArea != 0.0) ? (iArea / uArea) : 1.0;
       coverage[ci] = ocrArea > 0.0 ? (iArea / ocrArea) : 0.0;
+      if (coverage[ci] > bestAnyCov) {
+        bestAnyCov = coverage[ci];
+        bestAnyIdx = static_cast<int>(ci);
+      }
       if (outsideRatio < 0.6 || iou[ci] > 0.8) matchedIndices.push_back(static_cast<int>(ci));
 
       const double projYRatio = ocrH > 0.0 ? (ih / ocrH) : 0.0;
       if (projYRatio >= 0.6 && iw > 0.0) projectionIndices.push_back(static_cast<int>(ci));
     }
 
-    if (projectionIndices.size() > 1) {
+    const int bestIdx = matchedIndices.empty()
+                            ? -1
+                            : selectClearBestCell(matchedIndices, coverage, iou, ocrBox, predBoxes);
+
+    // Guard single-cell OCR boxes with minor DBNet unclip overhang (< 16 px or < 25% of
+    // the neighbor cell's width) from being falsely split across an adjacent column that
+    // happens to have its own edge glyph ink near the shared border.
+    bool allowProjSplit = (projectionIndices.size() > 1);
+    if (allowProjSplit && bestIdx >= 0 && coverage[(size_t)bestIdx] >= 0.80) {
+      bool hasSubstantialSecondary = false;
+      for (int idx : projectionIndices) {
+        if (idx == bestIdx) continue;
+        const double cellW = std::max(1.0, predBoxes[(size_t)idx][2] - predBoxes[(size_t)idx][0]);
+        const double minSecondaryW = std::max(16.0, std::min(28.0, cellW * 0.25));
+        if (interW[(size_t)idx] >= minSecondaryW) {
+          hasSubstantialSecondary = true;
+          break;
+        }
+      }
+      if (!hasSubstantialSecondary) allowProjSplit = false;
+    }
+
+    if (allowProjSplit) {
       const double minSegW = minProjectionSegmentWidth(gtBox.text, ocrBox);
       std::vector<int> filteredProj;
       for (int idx : projectionIndices) {
@@ -680,26 +1301,58 @@ inline std::map<int, std::vector<mineru::OcrItem>> matchOcrCellWithInk(
       }
     }
 
-    if (matchedIndices.empty()) continue;
-
-    const int bestIdx = selectClearBestCell(matchedIndices, coverage, iou, ocrBox, predBoxes);
     if (bestIdx >= 0) {
       if (gtBox.score < 0.65 && ocrW <= 12.0 && ocrH <= 12.0 &&
           !segmentHasTextInk(ocrBox, predBoxes[(size_t)bestIdx])) {
+        continue;
+      }
+      if (isFaintWatermarkGhostInCell(gtBox, ocrBox, predBoxes[(size_t)bestIdx])) {
         continue;
       }
       matched[bestIdx].push_back(gtBox);
       continue;
     }
 
-    std::vector<int> inkMatched;
-    for (int idx : matchedIndices) {
-      if (segmentHasTextInk(ocrBox, predBoxes[(size_t)idx])) inkMatched.push_back(idx);
+    if (!matchedIndices.empty()) {
+      std::vector<int> inkMatched;
+      for (int idx : matchedIndices) {
+        if (segmentHasTextInk(ocrBox, predBoxes[(size_t)idx])) inkMatched.push_back(idx);
+      }
+      auto splitRes = splitCrossCellOcrResult(gtBox, ocrBox, predBoxes, inkMatched);
+      if (!splitRes.empty()) {
+        for (auto& kv : splitRes) matched[kv.first].push_back(std::move(kv.second));
+        continue;
+      }
     }
-    auto splitRes = splitCrossCellOcrResult(gtBox, ocrBox, predBoxes, inkMatched);
-    if (!splitRes.empty()) {
-      for (auto& kv : splitRes) matched[kv.first].push_back(std::move(kv.second));
-      continue;
+
+    // Never drop unsplit OCR lines (e.g. text lines straddling a horizontal row boundary
+    // 52%/48% where horizontal column-splitting does not apply): assign by box center
+    // first, falling back to maximum overlap coverage.
+    int fallbackIdx = -1;
+    const double cx = (ocrBox[0] + ocrBox[2]) * 0.5;
+    const double cy = (ocrBox[1] + ocrBox[3]) * 0.5;
+    double bestCenterCov = 0.0;
+    for (size_t ci = 0; ci < nCells; ++ci) {
+      if (coverage[ci] < 0.15) continue;
+      const mineru::Rect4& pb = predBoxes[ci];
+      if (pb[0] <= cx && cx <= pb[2] && pb[1] <= cy && cy <= pb[3] &&
+          coverage[ci] > bestCenterCov) {
+        bestCenterCov = coverage[ci];
+        fallbackIdx = static_cast<int>(ci);
+      }
+    }
+    if (fallbackIdx < 0 && bestAnyIdx >= 0 && bestAnyCov >= 0.20) {
+      fallbackIdx = bestAnyIdx;
+    }
+    if (fallbackIdx >= 0) {
+      if (gtBox.score < 0.65 && ocrW <= 12.0 && ocrH <= 12.0 &&
+          !segmentHasTextInk(ocrBox, predBoxes[(size_t)fallbackIdx])) {
+        continue;
+      }
+      if (isFaintWatermarkGhostInCell(gtBox, ocrBox, predBoxes[(size_t)fallbackIdx])) {
+        continue;
+      }
+      matched[fallbackIdx].push_back(gtBox);
     }
   }
   return matched;
@@ -842,11 +1495,14 @@ inline mineru::WiredTableOutput runWiredTableRecovery(
     const cv::Mat& bgr, const std::vector<mineru::OcrItem>& ocrItems, bool colorRules,
     GridSensitivity sensitivity, const mineru::BlankCellRecFn& recFn = nullptr) {
   mineru::WiredTableOutput out;
-  auto polygons = detail::extractCellPolygons(bgr, colorRules, sensitivity);
-  if (polygons.empty()) return out;
-
-  out.logicPoints = mineru::recoverTableLogicPoints(polygons, 10.0, 15.0);
-  for (auto& poly : polygons) std::swap(poly[1], poly[3]);
+  std::vector<mineru::Poly4x2> polygons;
+  if (!detail::extractStackedSubtableCells(bgr, colorRules, sensitivity, &polygons,
+                                           &out.logicPoints)) {
+    polygons = detail::extractCellPolygons(bgr, colorRules, sensitivity);
+    if (polygons.empty()) return out;
+    out.logicPoints = mineru::recoverTableLogicPoints(polygons, 10.0, 15.0);
+    for (auto& poly : polygons) std::swap(poly[1], poly[3]);
+  }
 
   auto cellBoxMap = detail::matchOcrCellWithInk(ocrItems, polygons, bgr);
   detail::fillBlankRecTight(bgr, polygons, cellBoxMap, recFn);
@@ -872,6 +1528,7 @@ inline mineru::WiredTableOutput runWiredTableRecovery(
     std::vector<std::string> lines;
     lines.reserve(rows.size());
     for (const auto& row : rows) lines.push_back(row.text);
+    detail::normalizeCjkCellParentheses(lines);
     cellTextMap[static_cast<int>(i)] = std::move(lines);
   }
 
@@ -924,7 +1581,9 @@ inline mineru::WiredTableOutput runWiredTableRecovery(
           tp[3] = {tableX0, tr[3]};
           newPolys.push_back(tp);
           newLogic.push_back({r, r, 0, maxCol});
-          newTextMap[r] = {titleRows[(size_t)r].text};
+          std::vector<std::string> tLines{titleRows[(size_t)r].text};
+          detail::normalizeCjkCellParentheses(tLines);
+          newTextMap[r] = std::move(tLines);
         }
         for (size_t i = 0; i < polygons.size(); ++i) {
           newPolys.push_back(polygons[i]);

@@ -21,6 +21,7 @@
 
 #include "pipeline.h"
 #include "recognizer.h"
+#include "table_candidates.h"
 
 namespace tr {
 namespace table_scorer {
@@ -74,9 +75,29 @@ struct TableEvidenceReport {
 
 struct VlmRouteDecision {
   bool shouldEscalate = false;
+  bool banded = false;
   const char* tier = "none";
   std::string reason;
 };
+
+inline table_candidates::CandidateScoreSummary toCandidateSummary(
+    const TableEvidenceReport& ev, bool isPeriodicGrid = false) {
+  table_candidates::CandidateScoreSummary s;
+  s.rows = ev.rows;
+  s.cols = ev.cols;
+  s.nonEmptyRows = ev.nonEmptyRows;
+  s.nonEmptyCells = ev.nonEmptyCells;
+  s.totalChars = ev.totalChars;
+  s.ocrTotalChars = ev.ocrTotalChars;
+  s.totalNonEmptyOcr = ev.totalNonEmptyOcr;
+  s.matchedOcrBoxes = ev.matchedOcrBoxes;
+  s.unmatchedOcrBoxes = ev.unmatchedOcrBoxes;
+  s.crossRuleCellMerges = ev.crossRuleCellMerges;
+  s.spatialOrderViolations = ev.spatialOrderViolations;
+  s.interiorBlankRows = ev.interiorBlankRows;
+  s.isPeriodicGrid = isPeriodicGrid;
+  return s;
+}
 
 namespace detail {
 
@@ -219,14 +240,13 @@ inline std::vector<std::pair<int, int>> alignOcrBoxesToGrid(
     }
   }
 
-  // Second pass: recognize fused multi-column OCR boxes (e.g. "5 6 7" or "16 17 18 19")
+  // Second pass: recognize fused multi-column OCR boxes (e.g. "5 6 7" or CJK/code "0101水田")
   // that were cleanly split across consecutive cells in the same row. Without this,
   // splitting a fused OCR box across physical column rules is falsely penalized as
   // unmatched even though 100% of its characters are preserved in reading order.
   if (allowSplitMultiColBox)
   for (size_t b : order) {
     if (assign[b].first >= 0) continue;
-    if (ocrBoxes[b].text.find(' ') == std::string::npos) continue;
     const std::string t = stripWs(ocrBoxes[b].text);
     if (t.size() < 2) continue;
     const double bx = 0.5 * (ocrBoxes[b].rect.x1 + ocrBoxes[b].rect.x2);
@@ -740,9 +760,16 @@ inline VlmRouteDecision decideVlmEscalation(const TableEvidenceReport& ev, int o
   VlmRouteDecision d;
   if (ev.rows <= 0 || ev.cols <= 0) return d;
 
-  // Context-budget guardrail: 1.2B VLM degrades on giant dense spreadsheets.
-  if (nonEmptyRec > 260 || ev.rows > 45 || std::max(imgW, imgH) > 2600) {
-    return d;
+  // Context-budget guardrail: single-shot 1.2B VLM handles up to 45 rows / 260 boxes / 2600 px;
+  // larger anomalous tables up to 180 rows / 24 cols / 9000 px route through horizontal row-band VLM.
+  const bool exceedsSingleShot =
+      (nonEmptyRec > 260 || ev.rows > 45 || std::max(imgW, imgH) > 2600);
+  if (exceedsSingleShot) {
+    const bool canBandVlm =
+        (ev.rows <= 180 && ev.cols <= 24 && imgW <= 2800 && imgH <= 9000 &&
+         nonEmptyRec <= 1200);
+    if (!canBandVlm) return d;
+    d.banded = true;
   }
 
   // Tier A: Severe OCR recognition degradation (heavy blur, shadow, handwriting).
@@ -781,6 +808,7 @@ inline VlmRouteDecision decideVlmEscalation(const TableEvidenceReport& ev, int o
     return d;
   }
 
+  d.banded = false;
   return d;
 }
 

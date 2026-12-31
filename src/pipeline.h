@@ -959,17 +959,58 @@ class OcrPipeline {
 
       // Optional two-tier high-accuracy recognition escalation: when a stronger rec model
       // (e.g. PP-OCRv6_medium_rec or PP-OCRv5_server_rec) is configured, re-recognize only
-      // genuinely low-confidence crops (< 0.85) using padded + enhanced crops when small/degraded
-      // so highAccRec never overwrites an enhanced small-rec result with a raw tiny-crop read.
+      // low-confidence crops (< 0.86) plus high-risk micro-font / neon-saturated / mixed
+      // alphanumeric part-code crops where small_rec exhibits confident glyph confusion.
       if (!highAccRecDir_.empty() && highAccRecDir_ != recDir_ && total > 0) {
+        auto isHighRiskMicroCrop = [&](int idx) -> bool {
+          const cv::Mat& c = crops[(size_t)idx];
+          const std::string& txt = results[(size_t)idx].text;
+          if (c.empty() || txt.empty() || c.rows > 24) return false;
+          if (results[(size_t)idx].score < 0.91) return true;
+          // Check neon-saturated highlight background (e.g. #FFFF00 industrial schedule cells).
+          if (c.channels() == 3 && c.rows <= 22) {
+            int sat = 0, tot = 0;
+            const int sy = std::max(1, c.rows / 6);
+            const int sx = std::max(1, c.cols / 12);
+            for (int y = 0; y < c.rows; y += sy) {
+              const uchar* p = c.ptr<uchar>(y);
+              for (int x = 0; x < c.cols; x += sx) {
+                const int hi = std::max({(int)p[3 * x], (int)p[3 * x + 1], (int)p[3 * x + 2]});
+                const int lo = std::min({(int)p[3 * x], (int)p[3 * x + 1], (int)p[3 * x + 2]});
+                if (hi >= 175 && hi - lo >= 100) ++sat;
+                ++tot;
+              }
+            }
+            if (tot >= 4 && sat * 10 >= tot * 4) return true;
+          }
+          // Tiny mixed upper-alpha + digit industrial codes (e.g. WPG41/F1, DH23NFMK0050A005).
+          if (c.rows <= 20 && txt.size() >= 6) {
+            bool hasAlpha = false, hasDigit = false;
+            for (unsigned char ch : txt) {
+              if ((ch >= 'A' && ch <= 'Z') || (ch >= 'a' && ch <= 'z')) hasAlpha = true;
+              else if (ch >= '0' && ch <= '9') hasDigit = true;
+            }
+            if (hasAlpha && hasDigit) return true;
+          }
+          return false;
+        };
+
         std::vector<int> escIdx;
+        std::vector<uint8_t> isMicroRisk(polys.size(), 0);
         for (int i = 0; i < (int)polys.size(); ++i) {
-          if (results[(size_t)i].text.empty() || results[(size_t)i].score >= 0.85) continue;
-          if (!crops[(size_t)i].empty()) escIdx.push_back(i);
+          if (results[(size_t)i].text.empty() || crops[(size_t)i].empty()) continue;
+          const bool lowConf = results[(size_t)i].score < 0.86;
+          const bool microRisk = !lowConf && isHighRiskMicroCrop(i);
+          if (lowConf || microRisk) {
+            isMicroRisk[(size_t)i] = microRisk ? 1 : 0;
+            escIdx.push_back(i);
+          }
         }
         if (!escIdx.empty()) {
           // Prioritize lowest-confidence crops and cap at 32 to keep CPU latency bounded.
           std::sort(escIdx.begin(), escIdx.end(), [&](int a, int b) {
+            if (isMicroRisk[(size_t)a] != isMicroRisk[(size_t)b])
+              return isMicroRisk[(size_t)a] < isMicroRisk[(size_t)b];
             return results[(size_t)a].score < results[(size_t)b].score;
           });
           if (escIdx.size() > 32) escIdx.resize(32);
@@ -1013,8 +1054,10 @@ class OcrPipeline {
             if (upgraded.size() == escIdx.size()) {
               for (size_t k = 0; k < escIdx.size(); ++k) {
                 const int idx = escIdx[k];
+                const double minDelta = isMicroRisk[(size_t)idx] ? -0.015 : 0.025;
                 if (!upgraded[k].text.empty() &&
-                    upgraded[k].score > results[(size_t)idx].score + 0.03) {
+                    (!isMicroRisk[(size_t)idx] || upgraded[k].score >= 0.90) &&
+                    upgraded[k].score > results[(size_t)idx].score + minDelta) {
                   results[(size_t)idx] = std::move(upgraded[k]);
                 }
               }
@@ -1046,11 +1089,13 @@ class OcrPipeline {
       b.score = results[i].score;
       const bool slashCandidate =
           b.text.empty() || b.text == "1" || b.text == "l" || b.text == "L" ||
-          b.text == "|" || (cropRotated[(size_t)i] && (b.text == "-" || b.text == "\xE2\x80\x94"));
+          b.text == "7" || b.text == "|" ||
+          (cropRotated[(size_t)i] && (b.text == "-" || b.text == "\xE2\x80\x94"));
       if (slashCandidate) {
         const cv::Rect bb = cv::Rect(x1 - 1, y1 - 1, (x2 - x1) + 2, (y2 - y1) + 2) &
                             cv::Rect(0, 0, bgr.cols, bgr.rows);
-        if (bb.width > 0 && bb.height > 0 && isLoneSlashGlyph(bgr(bb))) {
+        if (bb.width > 0 && bb.height > 0 &&
+            isLoneSlashGlyph(bgr(bb), /*rejectWideTopBar=*/(b.text == "7"))) {
           b.text = "/";
           if (b.score < 0.85) b.score = 0.85;
         }
@@ -1086,20 +1131,22 @@ class OcrPipeline {
 
   // Recognizes pre-cropped BGR text patches directly (used by MinerU fill_blank_rec).
   std::vector<std::pair<std::string, double>> recognizeCrops(
-      const std::vector<cv::Mat>& crops, const std::atomic<bool>* cancel = nullptr) {
+      const std::vector<cv::Mat>& crops, const std::atomic<bool>* cancel = nullptr,
+      bool deferRelease = false) {
     std::vector<std::pair<std::string, double>> out;
     if (crops.empty()) return out;
     preloadRec();
     std::vector<RecModel::Result> res = rec_->recognizeMany(crops, cancel);
-    if (!reuseModels_) rec_.reset();
+    if (!reuseModels_ && !deferRelease) rec_.reset();
     out.reserve(res.size());
     for (size_t i = 0; i < res.size(); ++i) {
       std::string txt = std::move(res[i].text);
       double score = res[i].score;
       const bool slashCandidate =
           txt.empty() || txt == "/" || txt == "1" || txt == "l" ||
-          txt == "L" || txt == "|";
-      if (slashCandidate && i < crops.size() && isLoneSlashGlyph(crops[i])) {
+          txt == "L" || txt == "7" || txt == "|";
+      if (slashCandidate && i < crops.size() &&
+          isLoneSlashGlyph(crops[i], /*rejectWideTopBar=*/(txt == "7"))) {
         txt = "/";
         if (score < 0.85) score = 0.85;
       }
@@ -1112,7 +1159,7 @@ class OcrPipeline {
   // Geometric disambiguation for a lone thin '/' misread as '1'/'I'/'l'/'|':
   // requires a single tall straight diagonal stroke (bottom-left to top-right,
   // dx/dy in [-0.90, -0.28], tight linear fit, monotonic across top/mid/bot thirds).
-  static bool isLoneSlashGlyph(const cv::Mat& uprightBgr) {
+  static bool isLoneSlashGlyph(const cv::Mat& uprightBgr, bool rejectWideTopBar = false) {
     if (uprightBgr.empty() || uprightBgr.rows < 8 || uprightBgr.cols < 4) return false;
     cv::Mat gray;
     if (uprightBgr.channels() == 3)
@@ -1165,6 +1212,23 @@ class OcrPipeline {
     const int bw = stats.at<int>(bestIdx, cv::CC_STAT_WIDTH);
     const int bh = stats.at<int>(bestIdx, cv::CC_STAT_HEIGHT);
     if (bh < 8 || bw < 4 || (double)bh < (double)bw * 1.35) return false;
+
+    if (rejectWideTopBar) {
+      // Disambiguate '/' misread as '7' from a real '7' with a wide top horizontal bar.
+      const int topEnd = by + std::max(2, bh / 4);
+      const int maxTopSpan = std::max(4, (int)std::lround((double)bw * 0.65));
+      for (int y = by; y < topEnd; ++y) {
+        const int* lp = labels.ptr<int>(y);
+        int rowMinX = bx + bw, rowMaxX = bx - 1;
+        for (int x = bx; x < bx + bw; ++x) {
+          if (lp[x] == bestIdx) {
+            rowMinX = std::min(rowMinX, x);
+            rowMaxX = std::max(rowMaxX, x);
+          }
+        }
+        if (rowMaxX >= rowMinX && (rowMaxX - rowMinX + 1) > maxTopSpan) return false;
+      }
+    }
 
     double sumX = 0.0, sumY = 0.0;
     int cnt = 0;
@@ -1948,14 +2012,85 @@ class OcrPipeline {
     det_->config().limitSideLen = tileLimit;
     const int numBands = (H + coreStep - 1) / coreStep;
     const bool useStaticGpuDet = numBands >= 4;
+    const int W = bgr.cols;
+    // Precompute per-row ink density and longest horizontal rule run so band seams snap
+    // onto horizontal table borders (or clean inter-line whitespace valleys) instead of
+    // slicing blindly through multi-line cells and text lines at fixed 768-px multiples.
+    cv::Mat fullGray;
+    cv::cvtColor(bgr, fullGray, cv::COLOR_BGR2GRAY);
+    std::vector<int> rowDark(static_cast<size_t>(H), 0);
+    std::vector<int> rowMaxRun(static_cast<size_t>(H), 0);
+    const int xIn0 = W / 20;
+    const int xIn1 = std::max(xIn0 + 1, W - xIn0);
+    for (int y = 0; y < H; ++y) {
+      const uchar* gp = fullGray.ptr<uchar>(y);
+      int darkCnt = 0;
+      for (int x = xIn0; x < xIn1; ++x) {
+        if (gp[x] < 205) ++darkCnt;
+      }
+      rowDark[static_cast<size_t>(y)] = darkCnt;
+      int curRun = 0, maxRun = 0, gap = 0;
+      for (int x = 0; x < W; ++x) {
+        if (gp[x] < 215) {
+          curRun += 1 + gap;
+          gap = 0;
+          if (curRun > maxRun) maxRun = curRun;
+        } else if (curRun > 0 && gap == 0) {
+          gap = 1;
+        } else {
+          curRun = 0;
+          gap = 0;
+        }
+      }
+      rowMaxRun[static_cast<size_t>(y)] = maxRun;
+    }
+    fullGray.release();
+
     std::vector<std::vector<cv::Point>> out;
     std::vector<cv::Rect> outBbs;
-    for (int coreTop = 0; coreTop < H; coreTop += coreStep) {
+    for (int coreTop = 0, coreBot = 0; coreTop < H; coreTop = coreBot) {
       if (cancel && cancel->load()) {
         det_->config().limitSideLen = savedBandLimit;
         return {};
       }
-      const int coreBot = std::min(H, coreTop + coreStep);
+      if (H - coreTop <= coreStep + coreStep / 3) {
+        coreBot = H;
+      } else {
+        const int targetBot = coreTop + coreStep;
+        const int rLo = std::max(coreTop + coreStep / 2, targetBot - 240);
+        const int rHi = std::min(H - 128, targetBot + 240);
+        int bestRuleY = -1;
+        int bestRuleDist = H;
+        for (int y = rLo; y <= rHi; ++y) {
+          if (rowMaxRun[static_cast<size_t>(y)] >= (W * 2) / 5) {
+            const int d = std::abs(y - targetBot);
+            if (d < bestRuleDist) {
+              bestRuleDist = d;
+              bestRuleY = y;
+            }
+          }
+        }
+        if (bestRuleY >= 0) {
+          coreBot = bestRuleY;
+        } else {
+          const int vLo = std::max(coreTop + coreStep / 2, targetBot - 160);
+          const int vHi = std::min(H - 128, targetBot + 160);
+          int bestValleyY = std::min(H, targetBot);
+          int64_t bestValleyCost = std::numeric_limits<int64_t>::max();
+          for (int y = vLo; y <= vHi; ++y) {
+            const int inkScore = 2 * rowDark[static_cast<size_t>(y)] +
+                                 rowDark[static_cast<size_t>(std::max(0, y - 1))] +
+                                 rowDark[static_cast<size_t>(std::min(H - 1, y + 1))];
+            const int64_t cost = (static_cast<int64_t>(inkScore) << 12) + std::abs(y - targetBot);
+            if (cost < bestValleyCost) {
+              bestValleyCost = cost;
+              bestValleyY = y;
+            }
+          }
+          coreBot = bestValleyY;
+        }
+        if (coreBot <= coreTop) coreBot = std::min(H, coreTop + coreStep);
+      }
       const int bandTop = std::max(0, coreTop - padStep);
       const int bandBot = std::min(H, coreBot + padStep);
       const cv::Mat band = bgr.rowRange(bandTop, bandBot);
@@ -2011,23 +2146,66 @@ class OcrPipeline {
         // Core intervals partition [0,H), so a centre-in-core test assigns every text
         // line to exactly one band and drops duplicate detections from the padded seams.
         const double cy = (double)bandTop + (yMin + yMax) * 0.5;
-        if (cy < (double)coreTop || cy >= (double)coreBot) continue;
+        if (cy >= (double)coreBot) continue;
+        const bool upperSeamCandidate =
+            (coreTop > 0 && cy < (double)coreTop && cy >= (double)coreTop - 32.0);
+        if (cy < (double)coreTop && !upperSeamCandidate) continue;
         for (auto& p : poly) p.y += bandTop;
-        const cv::Rect fullBb = cv::boundingRect(poly);
-        // Guard against 1-px vertical jitter right on a coreTop seam causing the same line
-        // to fall into both band k-1 and band k.
-        bool dup = false;
-        if (coreTop > 0 && cy - (double)coreTop <= 36.0 && fullBb.area() > 0) {
+        cv::Rect fullBb = cv::boundingRect(poly);
+        if (upperSeamCandidate) {
+          // Rescue a split upper-seam line only if the previous band failed to emit any
+          // box covering it (e.g. when band k-1 merged two lines across coreBot and dropped
+          // both because the merged center exceeded coreBot).
+          bool coveredByPrev = false;
           for (size_t oi = outBbs.size(); oi > 0; --oi) {
             const cv::Rect& prev = outBbs[oi - 1];
-            if (prev.y + prev.height < coreTop - 36) continue;
+            if (prev.y + prev.height < coreTop - 56) continue;
             const cv::Rect inter = fullBb & prev;
             if (inter.area() <= 0) continue;
             const double minArea = (double)std::min(fullBb.area(), prev.area());
             const int minH = std::min(fullBb.height, prev.height);
+            const int minW = std::min(fullBb.width, prev.width);
+            if (minArea > 0.0 && minH > 0 && minW > 0 &&
+                ((double)inter.area() >= minArea * 0.25 ||
+                 ((double)inter.height >= (double)minH * 0.45 &&
+                  (double)inter.width >= (double)minW * 0.30))) {
+              coveredByPrev = true;
+              break;
+            }
+          }
+          if (coveredByPrev) continue;
+        }
+        // Guard against 1-px vertical jitter right on a coreTop seam causing the same line
+        // to fall into both band k-1 and band k, while trimming unsplit 2-line seam boxes
+        // instead of discarding their uncovered lower line.
+        bool dup = false;
+        if (!upperSeamCandidate && coreTop > 0 && fullBb.y <= coreTop + 28 && fullBb.area() > 0) {
+          for (size_t oi = outBbs.size(); oi > 0; --oi) {
+            const cv::Rect& prev = outBbs[oi - 1];
+            if (prev.y + prev.height < coreTop - 48) continue;
+            const cv::Rect inter = fullBb & prev;
+            if (inter.area() <= 0) continue;
+            const double minArea = (double)std::min(fullBb.area(), prev.area());
+            const int minH = std::min(fullBb.height, prev.height);
+            const int minW = std::min(fullBb.width, prev.width);
             if (minArea > 0.0 && minH > 0 &&
                 (double)inter.area() >= minArea * 0.50 &&
                 (double)inter.height >= (double)minH * 0.55) {
+              const int uncoveredBot = (fullBb.y + fullBb.height) - (prev.y + prev.height);
+              if (minW > 0 && (double)inter.width >= (double)minW * 0.50 &&
+                  fullBb.height > (int)std::lround((double)prev.height * 1.55) &&
+                  uncoveredBot >= 12 && prev.y <= fullBb.y + prev.height / 2) {
+                const int newTopY = prev.y + prev.height;
+                for (auto& p : poly) {
+                  if (p.y < newTopY) p.y = newTopY;
+                }
+                fullBb = cv::boundingRect(poly);
+                if (fullBb.height < 10 || fullBb.width < 8) {
+                  dup = true;
+                  break;
+                }
+                continue;
+              }
               dup = true;
               break;
             }

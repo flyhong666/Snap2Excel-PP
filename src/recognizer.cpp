@@ -29,6 +29,8 @@
 #include "profile.h"
 #include "runtime_check.h"
 #include "self_wired.h"
+#include "table_candidates.h"
+#include "table_scorer.h"
 #include "tencent_ocr.h"
 #include "win_path.h"
 #include "wired_grid.h"
@@ -3455,7 +3457,7 @@ std::vector<TableResult> Recognizer::run(const std::string& imagePath,
               const int outsideInk = cv::countNonZero(outsideBin);
               const bool hasProseOutside =
                   (probeBoxes.size() > 1) ||
-                  (outsideInk > (int)(unionArea * 0.04) && unionArea < (double)pW * (double)pH * 0.72);
+                  (outsideInk > (int)(unionArea * 0.04) && unionArea < (double)pW * (double)pH * 0.45);
               if (hasProseOutside) {
                 for (const auto& pr : probeBoxes) {
                   const int rx = std::clamp((int)std::floor(pr.x / probeScale), 0, imgW - 1);
@@ -3615,7 +3617,8 @@ struct AppliedPreprocess {
 };
 
 AppliedPreprocess applyConfiguredPreprocessing(const cv::Mat& bgrIn, const EnhanceOptions& enhance,
-                                               bool isPdfPage, const ProgressFn& progress) {
+                                               bool isPdfPage, const ProgressFn& progress,
+                                               bool allowAutoSense = false) {
   AppliedPreprocess out;
   out.image = bgrIn;
   out.resolvedMode = enhance.mode;
@@ -3689,6 +3692,52 @@ AppliedPreprocess applyConfiguredPreprocessing(const cv::Mat& bgrIn, const Enhan
   ppOpt.denoiseSpeckle = enhance.denoiseSpeckle;
   ppOpt.boostFadedInk = enhance.boostFadedInk;
   ppOpt.sharpenBlurry = enhance.sharpenBlurry;
+  if (allowAutoSense && !isPdfPage && !ppOpt.any() && !bgrIn.empty() && bgrIn.type() == CV_8UC3) {
+    // Fast (<0.5 ms) auto-sensing in TableAlgorithm::Auto when no manual flags are set:
+    // invert unambiguous dark-theme screenshots and enable chromatic rules on saturated tables.
+    const int maxSide = std::max(bgrIn.rows, bgrIn.cols);
+    cv::Mat probe = bgrIn;
+    if (maxSide > 256) {
+      const double s = 256.0 / static_cast<double>(maxSide);
+      cv::resize(bgrIn, probe,
+                 cv::Size(std::max(1, static_cast<int>(std::lround(bgrIn.cols * s))),
+                          std::max(1, static_cast<int>(std::lround(bgrIn.rows * s)))),
+                 0, 0, cv::INTER_AREA);
+    }
+    std::vector<int> grays;
+    grays.reserve(static_cast<size_t>(probe.rows * probe.cols));
+    int satPixels = 0;
+    for (int y = 0; y < probe.rows; ++y) {
+      const cv::Vec3b* row = probe.ptr<cv::Vec3b>(y);
+      for (int x = 0; x < probe.cols; ++x) {
+        const int b = row[x][0], g = row[x][1], r = row[x][2];
+        grays.push_back((b * 29 + g * 150 + r * 77) >> 8);
+        const int mx = std::max({b, g, r});
+        const int mn = std::min({b, g, r});
+        if (mx - mn >= 36) ++satPixels;
+      }
+    }
+    if (!grays.empty()) {
+      const size_t i50 = grays.size() / 2;
+      std::nth_element(grays.begin(), grays.begin() + static_cast<std::ptrdiff_t>(i50),
+                       grays.end());
+      const int p50 = grays[i50];
+      const size_t i85 = (grays.size() * 85) / 100;
+      std::nth_element(grays.begin(), grays.begin() + static_cast<std::ptrdiff_t>(i85),
+                       grays.end());
+      const int p85 = grays[i85];
+      if (p50 < 65 && p85 < 95) {
+        ppOpt.invertDarkMode = true;
+        TR_LOG_INFO("preprocess", "auto_sense: dark_mode inverted (p50=%d p85=%d)", p50, p85);
+      }
+      const double satFrac =
+          static_cast<double>(satPixels) / static_cast<double>(grays.size());
+      if (satFrac >= 0.035 && !out.colorRules) {
+        out.colorRules = true;
+        TR_LOG_INFO("preprocess", "auto_sense: chromatic_rules enabled (sat=%.3f)", satFrac);
+      }
+    }
+  }
   if (ppOpt.any()) {
     out.modeLabel = "自定义";
     report(4, L"预处理模式：自定义，正在预处理…");
@@ -4019,9 +4068,11 @@ std::vector<TableResult> Recognizer::Impl::runImage(
   // Prefer PP-LCNet_x1_0_doc_ori (~5 ms) when installed; fall back to the OCR-det probe
   // when docOri is absent. Upright pages pass through untouched so golden parity holds.
   syncNeuralService();
+  const bool autoSensePreprocess = (dirs.tableAlgorithm == TableAlgorithm::Auto);
   cv::Mat orientedIn = bgrIn;
   AppliedPreprocess applied =
-      applyConfiguredPreprocessing(orientedIn, dirs.enhance, isPdfPage, pageProgress);
+      applyConfiguredPreprocessing(orientedIn, dirs.enhance, isPdfPage, pageProgress,
+                                   autoSensePreprocess);
   cv::Mat pageBgr = suppressTableInterference(applied.image, nullptr, applied.info.watermarkRemoved);
 
   std::vector<std::vector<cv::Point>> pageOrientPolys;
@@ -4076,7 +4127,8 @@ std::vector<TableResult> Recognizer::Impl::runImage(
         orientedIn = orientation::rotateMat(bgrIn, cwFix);
         std::wstring msg = L"正在校正页面方向(" + std::to_wstring(cwFix) + L"°)…";
         pageReport(6, msg.c_str());
-        applied = applyConfiguredPreprocessing(orientedIn, dirs.enhance, isPdfPage, pageProgress);
+        applied = applyConfiguredPreprocessing(orientedIn, dirs.enhance, isPdfPage, pageProgress,
+                                               autoSensePreprocess);
         pageBgr = suppressTableInterference(applied.image, nullptr, applied.info.watermarkRemoved);
       }
     } else {
@@ -4101,7 +4153,8 @@ std::vector<TableResult> Recognizer::Impl::runImage(
         orientedIn = orientation::rotateMat(bgrIn, dec.degrees);
         std::wstring msg = L"正在校正页面方向(" + std::to_wstring(dec.degrees) + L"°)…";
         pageReport(6, msg.c_str());
-        applied = applyConfiguredPreprocessing(orientedIn, dirs.enhance, isPdfPage, pageProgress);
+        applied = applyConfiguredPreprocessing(orientedIn, dirs.enhance, isPdfPage, pageProgress,
+                                               autoSensePreprocess);
         pageBgr = suppressTableInterference(applied.image, nullptr, applied.info.watermarkRemoved);
       } else if (!dec.fullPolys.empty()) {
         pageOrientPolys = std::move(dec.fullPolys);
@@ -4288,10 +4341,15 @@ std::vector<TableResult> Recognizer::Impl::runImage(
                                             hwProfile.detHighResLimit, effRefine);
       else
         ocr->setRefine(effRefine);
-      // Only escalate to highAccRec when explicitly configured (--rec-tier hybrid or
-      // --high-acc-rec); auto-enabling medium_rec on CPU multiplies latency 5-10x and
-      // can overwrite clean small_rec reads on tiny low-res crops.
-      ocr->setHighAccRecDir(dirs.highAccRec);
+      std::string effHiRec = dirs.highAccRec;
+      if (effHiRec.empty() && dirs.tableAlgorithm == TableAlgorithm::Auto &&
+          dirs.enhance.mode != PreprocessMode::RawModel) {
+        const std::string autoHiRec = resolveEffectiveDir("", "PP-OCRv6_medium_rec", true);
+        if (!autoHiRec.empty() && autoHiRec != dirs.rec) {
+          effHiRec = autoHiRec;
+        }
+      }
+      ocr->setHighAccRecDir(effHiRec);
       const std::string effTextlineOriDir =
           resolveEffectiveDir(dirs.textlineOri, "PP-LCNet_x1_0_textline_ori", true);
       if (dirs.preferDeepLearning &&
@@ -4660,7 +4718,10 @@ std::vector<TableResult> Recognizer::Impl::runImage(
   // rows or columns recovered, >=95% of the text kept) are what decide.
   if (!result.grid.empty() && !result.grid[0].empty() && ocrRows >= 2) {
     const int outerChars = wired_detail::textCharCount(result.grid);
+    const TableResult baseNeuralRes = result;
     bool improved = false;
+    bool wirelessRefined = false;
+    bool currentIsNeural = true;
     TableResult rebuilt;
     // Wireless tables: recover columns crammed together by the structure model, using the
     // OCR boxes' own horizontal clustering (no gridlines exist to count them).
@@ -4669,11 +4730,122 @@ std::vector<TableResult> Recognizer::Impl::runImage(
       if (refineWirelessColumnsByOcr(bgr, ocrBoxes, result, &wr)) {
         result = std::move(wr);
         improved = true;
+        wirelessRefined = true;
+        currentIsNeural = false;
       }
     }
     int outerDenseRows = 0;
     const bool allowRowReduction = isOverSegmented(result.grid, &outerDenseRows);
     const bool allowCvGridEval = (dirs.enhance.mode != PreprocessMode::RawModel);
+
+    // Lazy physical-evidence tournament evaluator: allows self_wired, full-res CV grid
+    // reconstruction, and multi-strip recoveries to compete on unified violation energy
+    // instead of greedy first-hit short-circuiting.
+    bool evalPrepared = false;
+    cv::Mat evalBgr;
+    cv::Mat evalHMask, evalVMask;
+    std::vector<OcrBox> evalOcrStorage;
+    const std::vector<OcrBox>* evalOcrPtr = &ocrBoxes;
+    auto detectResultPeriodicity = [&](const TableResult& tr) -> bool {
+      const int R = static_cast<int>(tr.grid.size());
+      const int C = R > 0 ? static_cast<int>(tr.grid[0].size()) : 0;
+      if (R < 4 || C < 4) return false;
+      std::vector<int> xs, ys;
+      xs.reserve(static_cast<size_t>(C + 1));
+      ys.reserve(static_cast<size_t>(R + 1));
+      xs.push_back(0);
+      if (static_cast<int>(tr.colPx.size()) == C) {
+        double acc = 0.0;
+        for (double wv : tr.colPx) {
+          acc += std::max(1.0, wv);
+          xs.push_back(static_cast<int>(std::lround(acc)));
+        }
+      } else {
+        for (int c = 1; c <= C; ++c) xs.push_back((c * bgr.cols) / C);
+      }
+      ys.push_back(0);
+      if (static_cast<int>(tr.rowPx.size()) == R) {
+        double acc = 0.0;
+        for (double hv : tr.rowPx) {
+          acc += std::max(1.0, hv);
+          ys.push_back(static_cast<int>(std::lround(acc)));
+        }
+      } else {
+        for (int r = 1; r <= R; ++r) ys.push_back((r * bgr.rows) / R);
+      }
+      return table_candidates::analyzeGridPeriodicity(xs, ys).isPeriodicGrid();
+    };
+    auto evalCandidate = [&](const TableResult& cand,
+                             bool allowSplitMultiCol) -> table_candidates::CandidateScoreSummary {
+      if (!evalPrepared) {
+        const double ws = wired_detail::computeGridWorkScale(bgr.rows, bgr.cols);
+        evalBgr = bgr;
+        if (ws < 1.0) {
+          cv::resize(bgr, evalBgr,
+                     cv::Size(std::max(1, static_cast<int>(std::lround(bgr.cols * ws))),
+                              std::max(1, static_cast<int>(std::lround(bgr.rows * ws)))),
+                     0, 0, cv::INTER_AREA);
+          evalOcrStorage.reserve(ocrBoxes.size());
+          for (const auto& b : ocrBoxes) {
+            OcrBox sb = b;
+            sb.rect.x1 *= ws;
+            sb.rect.y1 *= ws;
+            sb.rect.x2 *= ws;
+            sb.rect.y2 *= ws;
+            evalOcrStorage.push_back(std::move(sb));
+          }
+          evalOcrPtr = &evalOcrStorage;
+        }
+        if (allowCvGridEval && (baseNeuralRes.tableCls == "wired_table" ||
+                                cand.tableCls == "wired_table")) {
+          wired_detail::extractGridLineMasksAdaptive(evalBgr, &evalHMask, &evalVMask,
+                                                     effColorRules,
+                                                     wired_detail::MaskTier::Standard, nullptr,
+                                                     /*suppressDarkHalo=*/true);
+        }
+        evalPrepared = true;
+      }
+      const auto ev = table_scorer::evaluateTableEvidence(
+          cand, *evalOcrPtr, evalHMask, evalVMask, evalBgr.cols, evalBgr.rows, allowSplitMultiCol);
+      return table_scorer::toCandidateSummary(ev, detectResultPeriodicity(cand));
+    };
+    table_candidates::CandidateScoreSummary baseSummary;
+    table_candidates::CandidateScoreSummary bestSummary;
+    bool summariesInitialized = false;
+    auto ensureSummaries = [&]() {
+      if (!summariesInitialized) {
+        baseSummary = evalCandidate(baseNeuralRes, false);
+        bestSummary = currentIsNeural ? baseSummary : evalCandidate(result, true);
+        summariesInitialized = true;
+      }
+    };
+    auto considerCandidate = [&](TableResult&& cand, const char* tag,
+                                 bool allowSplitMultiCol = true) -> bool {
+      if (cand.grid.empty() || cand.grid[0].empty()) return false;
+      ensureSummaries();
+      const auto candSummary = evalCandidate(cand, allowSplitMultiCol);
+      const bool pick = table_candidates::shouldSelectOverCurrentBest(
+          baseSummary, bestSummary, currentIsNeural, candSummary, ocrRows, allowRowReduction,
+          outerDenseRows);
+      TR_LOG_INFO("tournament",
+                  "cand=%s pick=%d best(R=%d,C=%d,ne=%d,ch=%d,m=%d,E=%.1f,per=%d) vs "
+                  "cand(R=%d,C=%d,ne=%d,ch=%d,m=%d,E=%.1f,per=%d)",
+                  tag, pick ? 1 : 0, bestSummary.rows, bestSummary.cols,
+                  bestSummary.nonEmptyCells, bestSummary.totalChars, bestSummary.matchedOcrBoxes,
+                  bestSummary.effectiveEnergy(), bestSummary.isPeriodicGrid ? 1 : 0,
+                  candSummary.rows, candSummary.cols, candSummary.nonEmptyCells,
+                  candSummary.totalChars, candSummary.matchedOcrBoxes,
+                  candSummary.effectiveEnergy(), candSummary.isPeriodicGrid ? 1 : 0);
+      if (pick) {
+        result = std::move(cand);
+        bestSummary = candSummary;
+        currentIsNeural = false;
+        improved = true;
+        return true;
+      }
+      return false;
+    };
+
     auto lazyRecBatch = [&](const std::vector<cv::Mat>& crops) -> std::vector<std::string> {
       if (crops.empty()) return {};
       if (!ocr)
@@ -4682,20 +4854,22 @@ std::vector<TableResult> Recognizer::Impl::runImage(
                                             hwProfile.detHighResLimit, effRefine);
       else
         ocr->setRefine(effRefine);
-      const auto recRes = ocr->recognizeCrops(crops, cancel);
+      const auto recRes = ocr->recognizeCrops(crops, cancel, /*deferRelease=*/true);
       std::vector<std::string> texts;
       texts.reserve(recRes.size());
       for (const auto& r : recRes) texts.push_back(r.first);
       return texts;
     };
-    // Extreme-aspect wired screenshots and large-format wired PDFs (e.g. A3): SLANet (488px)
-    // and RT-DETR (640px, 300-cell cap) lose fine merges or shift columns on dense high-res
-    // grids, whereas full-resolution CV line recovery (self_wired) preserves exact cell
-    // geometry, merges, and blank-cell re-OCR.
+    // Extreme-aspect scrolling wired screenshots (e.g. 1:12 multi-table or watermarked
+    // captures) and large-format wired PDFs (e.g. A3): SLANet (488px) and RT-DETR (640px)
+    // lose fine partial-rule sub-rows or shift columns on dense high-res grids, whereas
+    // self_wired preserves exact stacked sub-tables, partial-rule merges, and cell geometry.
     const bool largeFormatWiredPdf =
         isPdfPage && dirs.enhance.mode != PreprocessMode::RawModel &&
         result.tableCls == "wired_table" && std::max(bgr.rows, bgr.cols) >= 3400;
-    if (!improved && (OcrPipeline::isExtremeTall(bgr.rows, bgr.cols) || largeFormatWiredPdf)) {
+    bool selfWiredAccepted = false;
+    if (!wirelessRefined && allowCvGridEval &&
+        (OcrPipeline::isExtremeTall(bgr.rows, bgr.cols) || largeFormatWiredPdf)) {
       const std::vector<mineru::OcrItem> ocrItems =
           mineru::buildOcrItems(ocrBoxes, bgr.rows, bgr.cols);
       mineru::BlankCellRecFn blankRecFn;
@@ -4709,9 +4883,7 @@ std::vector<TableResult> Recognizer::Impl::runImage(
                                                 effRefine);
           else
             ocr->setRefine(effRefine);
-          auto res = ocr->recognizeCrops(crops, cancel);
-          if (!reuseModels) ocr.reset();
-          return res;
+          return ocr->recognizeCrops(crops, cancel, /*deferRelease=*/true);
         };
       }
       const mineru::WiredTableOutput wiredOut =
@@ -4730,12 +4902,9 @@ std::vector<TableResult> Recognizer::Impl::runImage(
         }
         TableResult recovered = mineru::buildTableResultFromHtml(
             wiredOut.predHtml, wiredOut.logicPoints, rects, "wired_table");
-        const int selfRows = (int)result.grid.size();
-        const int recoveredRows = (int)recovered.grid.size();
+        const int recoveredRows = static_cast<int>(recovered.grid.size());
         const int recoveredCols =
-            recovered.grid.empty() ? 0 : (int)recovered.grid[0].size();
-        const bool groupedRows = recoveredRows > 0 && recoveredRows < selfRows;
-        const bool selfUnderSegmented = selfRows < (int)(ocrRows * 0.85);
+            recovered.grid.empty() ? 0 : static_cast<int>(recovered.grid[0].size());
         int ocrChars = 0;
         for (const auto& b : ocrBoxes) {
           for (char ch : b.text) {
@@ -4746,34 +4915,51 @@ std::vector<TableResult> Recognizer::Impl::runImage(
             std::min(wired_detail::textCharCount(result.grid), ocrChars);
         const bool keepsText =
             wired_detail::textCharCount(recovered.grid) >=
-            (int)(baselineChars * 0.90);
+            static_cast<int>(baselineChars * 0.90);
         const bool acceptLargeWired =
             largeFormatWiredPdf && recoveredRows >= 2 && recoveredCols >= 2 &&
-            recoveredRows >= (int)(ocrRows * 0.80);
-        if (recoveredCols >= 2 && (groupedRows || selfUnderSegmented || acceptLargeWired) &&
-            keepsText) {
+            recoveredRows >= static_cast<int>(ocrRows * 0.80);
+        if (considerCandidate(TableResult(recovered), "self_wired",
+                              /*allowSplitMultiCol=*/true)) {
+          selfWiredAccepted = true;
+        } else if (acceptLargeWired && keepsText) {
           result = std::move(recovered);
+          currentIsNeural = false;
           improved = true;
+          summariesInitialized = false;
+          selfWiredAccepted = true;
         }
       }
     }
     table_scorer::TableEvidenceReport neuralEv, cvEv;
-    if (!improved && allowCvGridEval &&
-        reconstructWiredTableFromGridLines(bgr, ocrBoxes, result, ocrRows, &rebuilt,
+    if (!wirelessRefined && allowCvGridEval && !selfWiredAccepted &&
+        reconstructWiredTableFromGridLines(bgr, ocrBoxes, baseNeuralRes, ocrRows, &rebuilt,
                                            effColorRules, {}, effGridSens,
                                            allowRowReduction, outerDenseRows, lazyRecBatch,
                                            &neuralEv, &cvEv)) {
-      TR_LOG_INFO("scorer",
-                  "neural(R=%d,C=%d,cross=%d,order=%d,unmatched=%d,blank=%d,E=%.1f) vs "
-                  "cv(R=%d,C=%d,cross=%d,order=%d,unmatched=%d,blank=%d,E=%.1f) -> pick=cv",
-                  neuralEv.rows, neuralEv.cols, neuralEv.crossRuleCellMerges,
-                  neuralEv.spatialOrderViolations, neuralEv.unmatchedOcrBoxes,
-                  neuralEv.interiorBlankRows, neuralEv.energy(),
-                  cvEv.rows, cvEv.cols, cvEv.crossRuleCellMerges,
-                  cvEv.spatialOrderViolations, cvEv.unmatchedOcrBoxes,
-                  cvEv.interiorBlankRows, cvEv.energy());
-      result = std::move(rebuilt);
-      improved = true;
+      if (currentIsNeural) {
+        const bool extremeTallPartialRowLoss =
+            OcrPipeline::isExtremeTall(bgr.rows, bgr.cols) &&
+            cvEv.rows < neuralEv.rows &&
+            cvEv.nonEmptyCells < neuralEv.nonEmptyCells;
+        if (!extremeTallPartialRowLoss) {
+          TR_LOG_INFO("scorer",
+                      "neural(R=%d,C=%d,cross=%d,order=%d,unmatched=%d,blank=%d,E=%.1f) vs "
+                      "cv(R=%d,C=%d,cross=%d,order=%d,unmatched=%d,blank=%d,E=%.1f) -> pick=cv",
+                      neuralEv.rows, neuralEv.cols, neuralEv.crossRuleCellMerges,
+                      neuralEv.spatialOrderViolations, neuralEv.unmatchedOcrBoxes,
+                      neuralEv.interiorBlankRows, neuralEv.energy(),
+                      cvEv.rows, cvEv.cols, cvEv.crossRuleCellMerges,
+                      cvEv.spatialOrderViolations, cvEv.unmatchedOcrBoxes,
+                      cvEv.interiorBlankRows, cvEv.energy());
+          result = std::move(rebuilt);
+          currentIsNeural = false;
+          improved = true;
+          summariesInitialized = false;
+        }
+      } else {
+        considerCandidate(std::move(rebuilt), "cv_grid", /*allowSplitMultiCol=*/true);
+      }
     } else if (!improved && allowCvGridEval && neuralEv.rows > 0) {
       TR_LOG_INFO("scorer",
                   "neural(R=%d,C=%d,cross=%d,order=%d,unmatched=%d,blank=%d,m=%d,ch=%d,ne=%d,E=%.1f) vs "
@@ -4787,7 +4973,15 @@ std::vector<TableResult> Recognizer::Impl::runImage(
                   cvEv.interiorBlankRows, cvEv.matchedOcrBoxes, cvEv.totalChars,
                   cvEv.nonEmptyCells, cvEv.energy());
     }
-    if (!improved && result.tableCls == "wired_table" &&
+    auto shouldTryStripRecovery = [&]() -> bool {
+      if (!improved) return true;
+      if (wirelessRefined) return false;
+      ensureSummaries();
+      return !bestSummary.isPeriodicGrid &&
+             bestSummary.rows < static_cast<int>(ocrRows * 0.45) &&
+             bestSummary.effectiveEnergy() >= 30.0;
+    };
+    if (shouldTryStripRecovery() && result.tableCls == "wired_table" &&
                outerRows < (int)(ocrRows * 0.85) && outerCols >= 9) {
       report(94, L"正在重建密集表格网格…");
       const std::vector<int> lines =
@@ -4828,8 +5022,14 @@ std::vector<TableResult> Recognizer::Impl::runImage(
         }
         TableResult stitched;
         if (!chunks.empty() && stitchColumnChunks(chunks, x0, x1, ocrBoxes, outerRows, &stitched)) {
-          result = std::move(stitched);
-          improved = true;
+          if (!improved) {
+            result = std::move(stitched);
+            currentIsNeural = false;
+            improved = true;
+            summariesInitialized = false;
+          } else {
+            considerCandidate(std::move(stitched), "col_strips", /*allowSplitMultiCol=*/false);
+          }
         }
       }
     }
@@ -4838,7 +5038,7 @@ std::vector<TableResult> Recognizer::Impl::runImage(
     // crop at native resolution when whole-image OCR merges adjacent narrow cells into one box.
     // Trigger either on wide images (> 1600 px) or on compact multi-column dense grids
     // (>= 10 detected vertical rules with >= 3 collapsed columns) via 2x upsampling.
-    if (!improved && result.tableCls == "wired_table" && outerCols >= 4) {
+    if (shouldTryStripRecovery() && result.tableCls == "wired_table" && outerCols >= 4) {
       const bool rowsPlausible =
           outerRows < 2 || ocrRows <= outerRows + std::max(2, outerRows / 4);
       const bool neuralHealthy =
@@ -4869,6 +5069,28 @@ std::vector<TableResult> Recognizer::Impl::runImage(
           return texts;
         };
         TableResult wide;
+        auto acceptWideCandidate = [&](TableResult&& cand, const char* tag) {
+          ensureSummaries();
+          const auto wideSummary = evalCandidate(cand, /*allowSplitMultiCol=*/true);
+          // Reject wide re-OCR candidates that drop outer header text or hallucinate hundreds of
+          // characters inside empty checkbox grids.
+          if (baseSummary.matchedOcrBoxes >= 8 &&
+              wideSummary.matchedOcrBoxes < static_cast<int>(baseSummary.matchedOcrBoxes * 0.80)) {
+            return;
+          }
+          if (baseSummary.ocrTotalChars > 0 &&
+              wideSummary.totalChars > baseSummary.ocrTotalChars * 2 + 32) {
+            return;
+          }
+          if (!improved) {
+            result = std::move(cand);
+            bestSummary = wideSummary;
+            currentIsNeural = false;
+            improved = true;
+          } else {
+            considerCandidate(std::move(cand), tag, /*allowSplitMultiCol=*/true);
+          }
+        };
         if (use2xUpsample) {
           cv::Mat upBgr;
           cv::resize(bgr, upBgr, cv::Size(bgr.cols * 2, bgr.rows * 2), 0.0, 0.0, cv::INTER_CUBIC);
@@ -4887,13 +5109,11 @@ std::vector<TableResult> Recognizer::Impl::runImage(
                                       effColorRules, effGridSens, recBatch, &wide)) {
             for (double& v : wide.colPx) v *= 0.5;
             for (double& v : wide.rowPx) v *= 0.5;
-            result = std::move(wide);
-            improved = true;
+            acceptWideCandidate(std::move(wide), "wide_2x");
           }
         } else if (recoverWideTableByRules(bgr, ocrBoxes, outerRows, outerCols, ocrRows,
                                            effColorRules, effGridSens, recBatch, &wide)) {
-          result = std::move(wide);
-          improved = true;
+          acceptWideCandidate(std::move(wide), "wide_rules");
         }
       }
     }
@@ -4902,7 +5122,8 @@ std::vector<TableResult> Recognizer::Impl::runImage(
     // aspect threshold and 20-row trigger; ordinary images keep the 1.8 / 25 defaults.
     const double minAspect = isPdfPage ? 1.15 : 1.8;
     const int minBandTriggerRows = isPdfPage ? 20 : 25;
-    if (!improved && bgr.rows > (int)(bgr.cols * minAspect) && ocrRows >= minBandTriggerRows &&
+    if (shouldTryStripRecovery() && bgr.rows > (int)(bgr.cols * minAspect) &&
+        ocrRows >= minBandTriggerRows &&
         outerRows < (int)(ocrRows * 0.85)) {
       std::vector<double> heights, centers;
       for (const auto& b : ocrBoxes) {
@@ -4951,8 +5172,14 @@ std::vector<TableResult> Recognizer::Impl::runImage(
           }
           TableResult stitched;
           if (!chunks.empty() && stitchRowChunks(chunks, outerRows, &stitched)) {
-            result = std::move(stitched);
-            improved = true;
+            if (!improved) {
+              result = std::move(stitched);
+              currentIsNeural = false;
+              improved = true;
+              summariesInitialized = false;
+            } else {
+              considerCandidate(std::move(stitched), "row_bands", /*allowSplitMultiCol=*/false);
+            }
           }
         }
       }
@@ -5179,9 +5406,10 @@ std::vector<TableResult> Recognizer::Impl::runImage(
         }
         if (canRunAutoVlm) {
           TR_LOG_INFO("vlm_route",
-                      "escalate tier=%s reason=%s mean_rec=%.3f low_conf=%d/%d "
+                      "escalate tier=%s banded=%d reason=%s mean_rec=%.3f low_conf=%d/%d "
                       "self(R=%d,C=%d,E=%.1f,match=%.2f,blank=%.2f,cram=%d)",
-                      route.tier, route.reason.c_str(), effMeanScore, effLowConf, effRecCount,
+                      route.tier, route.banded ? 1 : 0, route.reason.c_str(), effMeanScore,
+                      effLowConf, effRecCount,
                       finalEv.rows, finalEv.cols, finalEv.energy(), finalEv.ocrMatchRatio(),
                       finalEv.blankRowRatio(), finalEv.crammedMultiLineRows);
           report(96, L"检测到复杂/异常表格，启用 VLM 模型复核…");
@@ -5191,14 +5419,76 @@ std::vector<TableResult> Recognizer::Impl::runImage(
             const cv::Mat& vlmInput = (bgr.cols == orientedIn.cols && bgr.rows == orientedIn.rows)
                                           ? orientedIn
                                           : bgr;
+            std::unique_ptr<mineru::VlmEngine> tempVlm;
+            mineru::VlmEngine* activeVlm = nullptr;
             if (reuseModels) {
               if (!vlmEngine) {
                 vlmEngine = std::make_unique<mineru::VlmEngine>(vlmOpts, dirs.modelsRoot, cpuThreads);
               }
-              vlmTables = vlmEngine->recognizeTables(vlmInput, false, result.tableCls, nullptr, cancel);
+              activeVlm = vlmEngine.get();
             } else {
-              mineru::VlmEngine localVlm(vlmOpts, dirs.modelsRoot, cpuThreads);
-              vlmTables = localVlm.recognizeTables(vlmInput, false, result.tableCls, nullptr, cancel);
+              tempVlm = std::make_unique<mineru::VlmEngine>(vlmOpts, dirs.modelsRoot, cpuThreads);
+              activeVlm = tempVlm.get();
+            }
+            if (!route.banded) {
+              vlmTables = activeVlm->recognizeTables(vlmInput, false, result.tableCls, nullptr, cancel);
+            } else {
+              // Horizontal row-band VLM recovery for medium-large tables (46..180 rows):
+              // split at OCR row midpoints into <=28-row overlapping bands and stitch.
+              std::vector<double> heights, centers;
+              for (const auto& b : routeOcrBoxes) {
+                if (b.text.empty()) continue;
+                heights.push_back(b.rect.y2 - b.rect.y1);
+                centers.push_back((b.rect.y1 + b.rect.y2) * 0.5);
+              }
+              if (!heights.empty()) {
+                std::sort(heights.begin(), heights.end());
+                std::sort(centers.begin(), centers.end());
+                const double tol = std::max(4.0, heights[heights.size() / 2] * 0.75);
+                std::vector<double> rowY{centers[0]};
+                for (size_t i = 1; i < centers.size(); ++i) {
+                  if (centers[i] - rowY.back() > tol) rowY.push_back(centers[i]);
+                }
+                const int nRows = static_cast<int>(rowY.size());
+                constexpr int kVlmBandRows = 28;
+                std::vector<std::pair<int, int>> yBands;
+                for (int r0 = 0; r0 < nRows && yBands.size() < 7;) {
+                  int r1 = std::min(nRows - 1, r0 + kVlmBandRows - 1);
+                  if (nRows - 1 - r1 < 6) r1 = nRows - 1;
+                  const int yTop = r0 == 0
+                                       ? 0
+                                       : std::max(0, static_cast<int>(
+                                                         (rowY[(size_t)r0 - 1] + rowY[(size_t)r0]) * 0.5));
+                  const int yBot = r1 == nRows - 1
+                                       ? vlmInput.rows
+                                       : std::min(vlmInput.rows,
+                                                  static_cast<int>(
+                                                      (rowY[(size_t)r1] + rowY[(size_t)r1 + 1]) * 0.5));
+                  if (yBot - yTop >= 48) yBands.push_back({yTop, yBot});
+                  if (r1 == nRows - 1) break;
+                  r0 = std::max(r0 + 1, r1 - 1);  // 2-row overlap for stitching
+                }
+                std::vector<TableResult> bandChunks;
+                for (size_t bi = 0; bi < yBands.size(); ++bi) {
+                  checkCancel(cancel);
+                  const int yt = yBands[bi].first;
+                  const int yb = yBands[bi].second;
+                  auto bandRes = activeVlm->recognizeTables(
+                      vlmInput(cv::Rect(0, yt, vlmInput.cols, yb - yt)), false, result.tableCls,
+                      nullptr, cancel);
+                  if (bandRes.empty() || bandRes[0].grid.empty()) {
+                    bandChunks.clear();
+                    break;
+                  }
+                  bandChunks.push_back(std::move(bandRes[0]));
+                }
+                TableResult stitchedVlm;
+                if (!bandChunks.empty() &&
+                    stitchRowChunks(bandChunks, static_cast<int>(result.grid.size()),
+                                    &stitchedVlm)) {
+                  vlmTables.push_back(std::move(stitchedVlm));
+                }
+              }
             }
             if (!vlmTables.empty() && !vlmTables[0].grid.empty()) {
               const table_scorer::TableEvidenceReport vlmEv = table_scorer::evaluateTableEvidence(
@@ -5206,14 +5496,16 @@ std::vector<TableResult> Recognizer::Impl::runImage(
               const bool acceptVlm =
                   table_scorer::shouldAcceptVlmCandidate(finalEv, vlmEv, route.tier);
               TR_LOG_INFO("vlm_route",
-                          "arbiter tier=%s accept=%d self(R=%d,C=%d,ch=%d,E=%.1f) vs "
+                          "arbiter tier=%s banded=%d accept=%d self(R=%d,C=%d,ch=%d,E=%.1f) vs "
                           "vlm(R=%d,C=%d,ch=%d,E=%.1f)",
-                          route.tier, acceptVlm ? 1 : 0, finalEv.rows, finalEv.cols,
+                          route.tier, route.banded ? 1 : 0, acceptVlm ? 1 : 0, finalEv.rows,
+                          finalEv.cols,
                           finalEv.totalChars, finalEv.energy(), vlmEv.rows, vlmEv.cols,
                           vlmEv.totalChars, vlmEv.energy());
               if (acceptVlm) {
                 result = std::move(vlmTables[0]);
-                result.engineUsed = "自动 → MinerU2.5-Pro VLM";
+                result.engineUsed = route.banded ? "自动 → MinerU2.5-Pro VLM (分段)"
+                                                 : "自动 → MinerU2.5-Pro VLM";
               }
             }
           } catch (const Cancelled&) {

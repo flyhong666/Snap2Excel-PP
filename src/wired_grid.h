@@ -25,6 +25,7 @@
 #include "dl_models.h"
 #include "pipeline.h"
 #include "recognizer.h"
+#include "table_candidates.h"
 #include "table_scorer.h"
 
 namespace tr {
@@ -102,6 +103,33 @@ inline double medianOr(std::vector<double> values, double fallback) {
   if (values.empty()) return fallback;
   std::sort(values.begin(), values.end());
   return values[values.size() / 2];
+}
+
+// Area- and short-side-aware working scale for morphological rule extraction.
+// Prevents 1D extreme-aspect scrolling captures (e.g. 844x10130 = 8.55 MP) from
+// having their short side crushed to ~130 px (which obliterates 1-px borders and
+// sub-columns), while normalizing huge 2D high-DPI scans (e.g. 4800x3400 = 16.3 MP)
+// so fixed-pixel morphological kernels stay scale-invariant.
+inline double computeGridWorkScale(int rows, int cols) {
+  const int fullLong = std::max(rows, cols);
+  const int fullShort = std::min(rows, cols);
+  if (fullLong <= 4000 || fullShort <= 0) return 1.0;
+  const double area = static_cast<double>(rows) * static_cast<double>(cols);
+  // Native-DPI 1D desktop scrolling screenshots (e.g. 844x10130 or 1657x11857, short side
+  // <= 1800 px and area <= 24 MP) have 1-px screen gridlines: keep 1:1 pixel coordinates
+  // without downscale blur or inverse-scale rounding drift, while normalizing huge 2D
+  // high-DPI scans (e.g. 300-DPI A3 pages with short side > 1800 px).
+  if (rows >= cols * 3 && fullShort <= 1800 && area <= 36000000.0) return 1.0;
+  constexpr double kMaxWorkArea = 13500000.0;
+  if (area <= kMaxWorkArea && fullShort <= 1400) return 1.0;
+  double s = (area > kMaxWorkArea)
+                 ? std::sqrt(kMaxWorkArea / area)
+                 : (2400.0 / static_cast<double>(fullLong));
+  const double minAllowedShort = std::min(static_cast<double>(fullShort), 1100.0);
+  if (static_cast<double>(fullShort) * s < minAllowedShort) {
+    s = minAllowedShort / static_cast<double>(fullShort);
+  }
+  return std::clamp(s, 0.25, 1.0);
 }
 
 inline int percentileInt(std::vector<int>& v, double pct, int fallback) {
@@ -245,15 +273,12 @@ inline void extractGridLineMasksAdaptive(const cv::Mat& bgr, cv::Mat* hMask, cv:
     }
   }
 
-  constexpr int kMaskWorkTrigger = 4000;
-  constexpr int kMaskWorkMaxSide = 1600;
-  const int fullLong = std::max(bgr.rows, bgr.cols);
-  if (fullLong > kMaskWorkTrigger) {
-    const double s = (double)kMaskWorkMaxSide / (double)fullLong;
+  const double maskWorkScale = computeGridWorkScale(bgr.rows, bgr.cols);
+  if (maskWorkScale < 0.999) {
     cv::Mat smallBgr;
     cv::resize(bgr, smallBgr,
-               cv::Size(std::max(1, (int)std::lround(bgr.cols * s)),
-                        std::max(1, (int)std::lround(bgr.rows * s))),
+               cv::Size(std::max(1, (int)std::lround(bgr.cols * maskWorkScale)),
+                        std::max(1, (int)std::lround(bgr.rows * maskWorkScale))),
                0, 0, cv::INTER_AREA);
     cv::Mat smallH, smallV;
     extractGridLineMasksAdaptive(smallBgr, &smallH, &smallV, colorRules, tier, profileOut,
@@ -735,11 +760,16 @@ inline bool detectGridCoordinates(const cv::Mat& hMask, const cv::Mat& vMask,
   // A grid with far fewer columns than the structure model cannot be trusted
   // (a three-line table has no internal vertical rules at all, so C <= 1). Two-column
   // wired forms have 3 vertical rules (left border, divider, right border -> C == 2).
+  // Lift the upper `outerCols * 2 + 6` ceiling when physical rules form a verified
+  // periodic closed-cell matrix (e.g. a 31-day monthly Habit Tracker where SLANet 488px
+  // collapsed dozens of blank day columns).
   const int C = (int)xs->size() - 1;
   if (C < 2) return false;
   if (C == 2 && outerCols > 3) return false;
-  // outerCols <= 0 means "no structure-model hint": trust a self-consistent rule grid.
-  if (outerCols > 0 && (C < outerCols / 2 || C > outerCols * 2 + 6)) return false;
+  const bool isPeriodic = table_candidates::analyzeGridPeriodicity(*xs, *ys).isPeriodicGrid();
+  if (outerCols > 0 && (C < outerCols / 2 || (!isPeriodic && C > outerCols * 2 + 6))) {
+    return false;
+  }
   return true;
 }
 
@@ -1014,8 +1044,9 @@ inline std::vector<std::vector<cv::Point>> splitPolygonsAtGridRules(
     for (int x = 0; x < w; ++x) colProj[(size_t)x] = cv::countNonZero(vMaskOut->col(x));
     std::vector<char> keep((size_t)w, 0);
     for (int x = 0; x < w; ++x) keep[(size_t)x] = colProj[(size_t)x] >= thresh;
-    const int peakGap = (longSide > 4000)
-        ? std::max(8, (int)std::lround(8.0 * (double)longSide / 1600.0))
+    const double maskScale = computeGridWorkScale(h, w);
+    const int peakGap = (maskScale < 0.999)
+        ? std::max(8, (int)std::lround(8.0 / maskScale))
         : 8;
     return clusterProjectionPeaks(colProj, keep, peakGap);
   };
@@ -1561,10 +1592,7 @@ inline bool reconstructWiredTableFromGridLines(
   // fixed-pixel kernels (thick-rule cap, adaptive window, flank offsets) remain scale-
   // invariant. Images <= 2000 px run 1:1 untouched for exact Golden parity; OCR box
   // mapping and blank-cell re-OCR always run at full resolution.
-  constexpr int kGridWorkMaxSide = 1600;
-  const int fullLong = std::max(bgr.rows, bgr.cols);
-  const double workScale =
-      fullLong > 4000 ? (double)kGridWorkMaxSide / (double)fullLong : 1.0;
+  const double workScale = wired_detail::computeGridWorkScale(bgr.rows, bgr.cols);
   cv::Mat workBgr = bgr;
   std::vector<OcrBox> workOcrBoxes;
   const std::vector<OcrBox>* ocrForWork = &ocrBoxes;
@@ -1600,19 +1628,25 @@ inline bool reconstructWiredTableFromGridLines(
         neuralRes, *ocrForWork, hMask, vMask, workBgr.cols, workBgr.rows);
     if (neuralEvOut) *neuralEvOut = neuralEv;
 
+    std::vector<int> workXs, workYs;
+    const bool hasCoords = wired_detail::detectGridCoordinates(
+        hMask, vMask, *ocrForWork, outerCols, &workXs, &workYs, tierCfg);
+    const bool periodicExpansion =
+        hasCoords &&
+        (static_cast<int>(workXs.size()) - 1 >= outerCols + 6 ||
+         static_cast<int>(workYs.size()) - 1 >= neuralEv.rows + 6) &&
+        table_candidates::analyzeGridPeriodicity(workXs, workYs).isPeriodicGrid();
+
     // Model-first fast exit: when the neural grid has zero physical defects (no cross-rule
     // merges, no spatial inversions, no dropped OCR boxes, no interior blank rows) and
-    // matches the OCR row count, preserve it directly without escalating CV sensitivity.
+    // matches the OCR row count (and is not a collapsed periodic blank grid), preserve it.
     const bool rowsCollapsed = static_cast<double>(neuralEv.rows) < static_cast<double>(ocrRows) * 0.85;
-    if (!neuralEv.hasPhysicalDefect() && !allowRowReduction && !rowsCollapsed) {
+    if (!neuralEv.hasPhysicalDefect() && !allowRowReduction && !rowsCollapsed &&
+        !periodicExpansion) {
       if (tier == wired_detail::MaskTier::Standard) neuralHealthyAtStandard = true;
       return false;
     }
-
-    std::vector<int> workXs, workYs;
-    if (!wired_detail::detectGridCoordinates(hMask, vMask, *ocrForWork, outerCols, &workXs, &workYs,
-                                             tierCfg))
-      return false;
+    if (!hasCoords) return false;
 
     std::vector<wired_detail::CellRegion> regions;
     if (!wired_detail::buildMergedCellsFromMasks(hMask, vMask, workGray, workXs, workYs, tierCfg,
@@ -1640,8 +1674,16 @@ inline bool reconstructWiredTableFromGridLines(
         res, *ocrForWork, hMask, vMask, workBgr.cols, workBgr.rows, /*allowSplitMultiColBox=*/true);
     if (cvEvOut) *cvEvOut = cvEv;
 
+    const bool isPeriodic = table_candidates::analyzeGridPeriodicity(xs, ys).isPeriodicGrid();
+    const auto baseSummary = table_scorer::toCandidateSummary(neuralEv, false);
+    const auto cvSummary = table_scorer::toCandidateSummary(cvEv, isPeriodic);
+
     if (!table_scorer::shouldPreferCvCandidate(neuralEv, cvEv, ocrRows, allowRowReduction,
-                                               outerDenseRows)) {
+                                               outerDenseRows) &&
+        !(isPeriodic &&
+          table_candidates::shouldSelectOverCurrentBest(
+              baseSummary, baseSummary, /*currentIsNeural=*/true, cvSummary, ocrRows,
+              allowRowReduction, outerDenseRows))) {
       return false;
     }
 
