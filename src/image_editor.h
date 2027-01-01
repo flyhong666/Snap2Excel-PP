@@ -3229,6 +3229,25 @@ inline bool detectAndRemovePeriodicWatermark(cv::Mat& img, const cv::Mat& /*bg*/
         continue;
       }
 
+      // Guard against clean low-DPI tables whose own repeating 7-9px anti-aliased gray
+      // numeric glyphs (e.g. "100%", ".984" at regular row/column pitch) form a spurious
+      // 2D lattice when unattended (!userExplicit). Genuine tiled watermarks always have
+      // connected pattern components taller than 9px or multi-pixel stroke interiors.
+      if (!userExplicit) {
+        cv::Mat er2;
+        cv::erode(core2d, er2, cv::getStructuringElement(cv::MORPH_RECT, cv::Size(2, 2)));
+        const double er2Frac = (double)cv::countNonZero(er2) / (double)std::max<size_t>(1, coreCount);
+        if (er2Frac < 0.35) {
+          cv::Mat ccLbl, ccStats, ccCen;
+          const int ncc = cv::connectedComponentsWithStats(core2d, ccLbl, ccStats, ccCen, 8, CV_32S);
+          int maxCcH = 0;
+          for (int ci = 1; ci < ncc; ++ci) {
+            maxCcH = std::max(maxCcH, ccStats.at<int>(ci, cv::CC_STAT_HEIGHT));
+          }
+          if (maxCcH <= 9) continue;
+        }
+      }
+
       {
         int xSectorHits[6] = {0, 0, 0, 0, 0, 0};
         int ySectorHits[6] = {0, 0, 0, 0, 0, 0};

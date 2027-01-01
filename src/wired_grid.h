@@ -224,6 +224,82 @@ inline WiredGridConfig makeAdaptiveConfig(const WiredGridConfig& base,
 //   neutral gating, and directional Lab chroma gradients.
 // - High suppresses thick/tall text strokes before applying directional dash-bridging
 //   closing so dashed and dotted table borders connect without merging text lines.
+// Preserve sharp horizontal luminance step boundaries (e.g. dark/colored header bands
+// meeting white rows) while rejecting dense micro-font text lines whose 1-3px word gaps
+// get bridged by MORPH_CLOSE(5,1): a genuine fill-band step edge is already continuous
+// before closing (rawFrac >= 0.78) and smooth along x on both sides (max(dxUp, dxDn) < 22).
+inline void appendSmoothHorizontalStepEdges(const cv::Mat& gray, int stepLen, int stepThresh,
+                                            cv::Mat* hm) {
+  if (!hm || hm->empty() || gray.empty() || gray.rows < 3 || gray.cols < 40) return;
+  const int h = gray.rows, w = gray.cols;
+  cv::Mat hPos = cv::Mat::zeros(h, w, CV_8UC1);
+  cv::Mat hNeg = cv::Mat::zeros(h, w, CV_8UC1);
+  for (int y = 1; y + 1 < h; ++y) {
+    const uchar* up = gray.ptr<uchar>(y - 1);
+    const uchar* dn = gray.ptr<uchar>(y + 1);
+    uchar* pDst = hPos.ptr<uchar>(y);
+    uchar* nDst = hNeg.ptr<uchar>(y);
+    for (int x = 0; x < w; ++x) {
+      const int diff = (int)dn[x] - (int)up[x];
+      if (diff >= stepThresh) pDst[x] = 255;
+      else if (diff <= -stepThresh) nDst[x] = 255;
+    }
+  }
+  cv::Mat kClose = cv::getStructuringElement(cv::MORPH_RECT, cv::Size(5, 1));
+  cv::Mat kH = cv::getStructuringElement(cv::MORPH_RECT, cv::Size(stepLen, 1));
+  cv::Mat pClosed, nClosed, pOpen, nOpen;
+  cv::morphologyEx(hPos, pClosed, cv::MORPH_CLOSE, kClose);
+  cv::morphologyEx(hNeg, nClosed, cv::MORPH_CLOSE, kClose);
+  cv::morphologyEx(pClosed, pOpen, cv::MORPH_OPEN, kH);
+  cv::morphologyEx(nClosed, nOpen, cv::MORPH_OPEN, kH);
+
+  auto rowMaskedDx = [&](int yy, const uchar* op) -> double {
+    if (yy < 0 || yy >= h) return 999.0;
+    const uchar* rp = gray.ptr<uchar>(yy);
+    long long sumDx = 0;
+    int dxCnt = 0;
+    for (int x = 0; x + 1 < w; ++x) {
+      if (!op[x]) continue;
+      sumDx += std::abs((int)rp[x + 1] - (int)rp[x]);
+      ++dxCnt;
+    }
+    return dxCnt > 0 ? ((double)sumDx / (double)dxCnt) : 999.0;
+  };
+
+  auto filterAndOr = [&](const cv::Mat& raw, const cv::Mat& opened) {
+    for (int y = 1; y + 1 < h; ++y) {
+      const uchar* op = opened.ptr<uchar>(y);
+      const uchar* rp = raw.ptr<uchar>(y);
+      int cnt = 0, rawHits = 0;
+      for (int x = 0; x < w; ++x) {
+        if (!op[x]) continue;
+        ++cnt;
+        if (rp[x]) ++rawHits;
+      }
+      if (cnt == 0) continue;
+      const double rawFrac = (double)rawHits / (double)cnt;
+      const double dxUp = rowMaskedDx(y - 1, op);
+      const double dxDn = rowMaskedDx(y + 1, op);
+      const bool isSmoothStep = (rawFrac >= 0.78 && std::max(dxUp, dxDn) < 22.0);
+      // Thin 1-2px dotted/dashed horizontal borders have periodic steps (rawFrac >= 0.25)
+      // sandwiched between smooth background rows on both sides (whereas >=4px text lines
+      // stay high-oscillation across y+2/y+3 or y-2/y-3).
+      const bool isThinDotted =
+          (rawFrac >= 0.25 &&
+           ((dxUp < 12.0 && std::min(rowMaskedDx(y + 2, op), rowMaskedDx(y + 3, op)) < 12.0) ||
+            (dxDn < 12.0 && std::min(rowMaskedDx(y - 2, op), rowMaskedDx(y - 3, op)) < 12.0)));
+      if (isSmoothStep || isThinDotted) {
+        uchar* dst = hm->ptr<uchar>(y);
+        for (int x = 0; x < w; ++x) {
+          if (op[x]) dst[x] = 255;
+        }
+      }
+    }
+  };
+  filterAndOr(hPos, pOpen);
+  filterAndOr(hNeg, nOpen);
+}
+
 inline void extractGridLineMasksAdaptive(const cv::Mat& bgr, cv::Mat* hMask, cv::Mat* vMask,
                                          bool colorRules, MaskTier tier,
                                          GridContrastProfile* profileOut = nullptr,
@@ -246,28 +322,7 @@ inline void extractGridLineMasksAdaptive(const cv::Mat& bgr, cv::Mat* hMask, cv:
         cv::cvtColor(bgr, grayS, cv::COLOR_BGR2GRAY);
         const int hLenS = std::clamp(bgr.cols / 40, 15, 45);
         const int stepLenS = std::max(hLenS * 3, bgr.cols / 5);
-        cv::Mat hPos = cv::Mat::zeros(bgr.rows, bgr.cols, CV_8UC1);
-        cv::Mat hNeg = cv::Mat::zeros(bgr.rows, bgr.cols, CV_8UC1);
-        for (int y = 1; y + 1 < bgr.rows; ++y) {
-          const uchar* up = grayS.ptr<uchar>(y - 1);
-          const uchar* dn = grayS.ptr<uchar>(y + 1);
-          uchar* pDst = hPos.ptr<uchar>(y);
-          uchar* nDst = hNeg.ptr<uchar>(y);
-          for (int x = 0; x < bgr.cols; ++x) {
-            const int diff = (int)dn[x] - (int)up[x];
-            if (diff >= 42) pDst[x] = 255;
-            else if (diff <= -42) nDst[x] = 255;
-          }
-        }
-        cv::Mat kClose = cv::getStructuringElement(cv::MORPH_RECT, cv::Size(5, 1));
-        cv::Mat kH = cv::getStructuringElement(cv::MORPH_RECT, cv::Size(stepLenS, 1));
-        cv::Mat pClosed, nClosed, pOpen, nOpen;
-        cv::morphologyEx(hPos, pClosed, cv::MORPH_CLOSE, kClose);
-        cv::morphologyEx(hNeg, nClosed, cv::MORPH_CLOSE, kClose);
-        cv::morphologyEx(pClosed, pOpen, cv::MORPH_OPEN, kH);
-        cv::morphologyEx(nClosed, nOpen, cv::MORPH_OPEN, kH);
-        cv::bitwise_or(*hMask, pOpen, *hMask);
-        cv::bitwise_or(*hMask, nOpen, *hMask);
+        appendSmoothHorizontalStepEdges(grayS, stepLenS, 42, hMask);
       }
       return;
     }
@@ -296,36 +351,9 @@ inline void extractGridLineMasksAdaptive(const cv::Mat& bgr, cv::Mat* hMask, cv:
   // tall enough, so vertically aligned CJK strokes never fabricate spurious column rules.
   const int vLen = (h >= 240) ? std::clamp(h / 22, 24, 48) : std::clamp(h / 40, 15, 45);
 
-  // Preserve sharp horizontal luminance step boundaries (e.g. dark/colored header bands
-  // meeting white rows) that adaptiveThreshold turns into >= 7-px blobs and the thick
-  // filter drops. Use separate signed steps and a wide kernel (>= w/5) so text strokes
-  // and narrow UI elements never trigger.
   auto addStepEdges = [&](cv::Mat* hm) {
-    constexpr int kStepThresh = 38;
-    if (h < 3 || w < 40) return;
     const int stepLen = std::max(hLen * 3, w / 5);
-    cv::Mat hPos = cv::Mat::zeros(h, w, CV_8UC1);
-    cv::Mat hNeg = cv::Mat::zeros(h, w, CV_8UC1);
-    for (int y = 1; y + 1 < h; ++y) {
-      const uchar* up = gray.ptr<uchar>(y - 1);
-      const uchar* dn = gray.ptr<uchar>(y + 1);
-      uchar* pDst = hPos.ptr<uchar>(y);
-      uchar* nDst = hNeg.ptr<uchar>(y);
-      for (int x = 0; x < w; ++x) {
-        const int diff = (int)dn[x] - (int)up[x];
-        if (diff >= kStepThresh) pDst[x] = 255;
-        else if (diff <= -kStepThresh) nDst[x] = 255;
-      }
-    }
-    cv::Mat kClose = cv::getStructuringElement(cv::MORPH_RECT, cv::Size(5, 1));
-    cv::Mat kH = cv::getStructuringElement(cv::MORPH_RECT, cv::Size(stepLen, 1));
-    cv::Mat pClosed, nClosed, pOpen, nOpen;
-    cv::morphologyEx(hPos, pClosed, cv::MORPH_CLOSE, kClose);
-    cv::morphologyEx(hNeg, nClosed, cv::MORPH_CLOSE, kClose);
-    cv::morphologyEx(pClosed, pOpen, cv::MORPH_OPEN, kH);
-    cv::morphologyEx(nClosed, nOpen, cv::MORPH_OPEN, kH);
-    cv::bitwise_or(*hm, pOpen, *hm);
-    cv::bitwise_or(*hm, nOpen, *hm);
+    appendSmoothHorizontalStepEdges(gray, stepLen, 38, hm);
   };
 
   if (tier == MaskTier::Standard) {
@@ -568,6 +596,189 @@ inline void extractGridLineMasksAdaptive(const cv::Mat& bgr, cv::Mat* hMask, cv:
 inline void extractGridLineMasks(const cv::Mat& bgr, cv::Mat* hMask, cv::Mat* vMask,
                                  bool colorRules) {
   extractGridLineMasksAdaptive(bgr, hMask, vMask, colorRules, MaskTier::Standard, nullptr);
+}
+
+// Reject phantom horizontal rules fabricated from dense micro-font text lines (e.g.
+// 6-8 px multi-line paragraphs where hLen=15px or WiredLineUNet merges anti-aliased
+// horizontal glyph strokes into spurious lines across OCR text boxes).
+// Physics invariant: a genuine horizontal table border has smooth along-x grayscale
+// luminance (low mean |gray(y,x+1)-gray(y,x)|, typically 0..18), whereas a row of
+// dense text oscillates sharply every 2-3 px between vertical glyph stems and white
+// gaps (mean |dx| = 65..110) while overlapping OCR text boxes.
+inline void sanitizeHorizontalMaskAgainstOcrText(const cv::Mat& bgr, const cv::Mat& gray,
+                                                 cv::Mat* hMask, const cv::Mat& vMask,
+                                                 const std::vector<OcrBox>& ocrBoxes) {
+  if (!hMask || hMask->empty() || gray.empty() || gray.size() != hMask->size() ||
+      bgr.empty() || bgr.size() != hMask->size() || ocrBoxes.size() < 8) {
+    return;
+  }
+  const int h = hMask->rows, w = hMask->cols;
+  int xFirst = -1, xLast = -1;
+  if (!vMask.empty() && vMask.size() == hMask->size()) {
+    for (int x = 0; x < w; ++x) {
+      if (cv::countNonZero(vMask.col(x)) >= h / 4) {
+        if (xFirst < 0) xFirst = x;
+        xLast = x;
+      }
+    }
+  }
+  if (xFirst < 0 || xLast - xFirst + 1 < 40) {
+    xFirst = 0;
+    xLast = w - 1;
+  }
+  const int effW = xLast - xFirst + 1;
+  const int minRowPx = std::max(6, (int)(effW * 0.05));
+
+  struct TextRect { int x1, x2, y1, y2; };
+  std::vector<TextRect> tRects;
+  tRects.reserve(ocrBoxes.size());
+  for (const auto& b : ocrBoxes) {
+    if (b.text.empty()) continue;
+    const double bh = b.rect.y2 - b.rect.y1;
+    const double bw = b.rect.x2 - b.rect.x1;
+    if (bh < 4.0 || bw < 6.0) continue;
+    const int yr1 = std::clamp((int)std::floor(b.rect.y1), 0, h - 1);
+    const int yr2 = std::clamp((int)std::ceil(b.rect.y2), 0, h - 1);
+    const int xr1 = std::clamp((int)std::floor(b.rect.x1), 0, w - 1);
+    const int xr2 = std::clamp((int)std::ceil(b.rect.x2), 0, w - 1);
+    if (xr2 > xr1 && yr2 >= yr1) tRects.push_back({xr1, xr2, yr1, yr2});
+  }
+  if (tRects.size() < 6) return;
+
+  const int bgLuma = estimateGridContrastProfile(gray).bgLuminance;
+  const double darkRuleMaxMean = (double)std::max(150, bgLuma - 14);
+  std::vector<char> clearRow((size_t)h, static_cast<char>(0));
+  std::vector<char> xText((size_t)w, static_cast<char>(0));
+  auto measureRowStats = [&](int yy, const uchar* mRow, double* outVal, double* outDx,
+                             double* outChroma, double* outNonBgFrac) -> bool {
+    const uchar* gRow = gray.ptr<uchar>(yy);
+    const uchar* bRow = bgr.ptr<uchar>(yy);
+    long long sumDx = 0, sumVal = 0, sumChroma = 0;
+    int cntDx = 0, cntVal = 0, cntNonBg = 0;
+    const int nonBgCut = std::max(160, bgLuma - 12);
+    for (int x = xFirst; x <= xLast; ++x) {
+      if (!mRow[x]) continue;
+      sumVal += gRow[x];
+      const int pb = bRow[3 * x], pg = bRow[3 * x + 1], pr = bRow[3 * x + 2];
+      const int ch = std::max({pb, pg, pr}) - std::min({pb, pg, pr});
+      sumChroma += ch;
+      if ((int)gRow[x] <= nonBgCut || ch >= 12) ++cntNonBg;
+      ++cntVal;
+      if (x < xLast) {
+        sumDx += std::abs((int)gRow[x + 1] - (int)gRow[x]);
+        ++cntDx;
+      }
+    }
+    if (cntVal == 0 || cntDx == 0) return false;
+    *outVal = (double)sumVal / (double)cntVal;
+    *outDx = (double)sumDx / (double)cntDx;
+    *outChroma = (double)sumChroma / (double)cntVal;
+    *outNonBgFrac = (double)cntNonBg / (double)cntVal;
+    return true;
+  };
+  for (int y = 0; y < h; ++y) {
+    const uchar* mRow = hMask->ptr<uchar>(y);
+    int rulePx = 0;
+    for (int x = xFirst; x <= xLast; ++x) {
+      if (mRow[x]) ++rulePx;
+    }
+    if (rulePx < minRowPx) continue;
+
+    // Check whether ANY row in [y-1..y+1] is a genuine horizontal rule:
+    // (a) smooth dark/gray border (continuous along x: high nonBgFrac & low oscillation
+    //     relative to darkness drop — invariant to partial-width text columns),
+    // (b) smooth chromatic border (colored Excel gridline),
+    // (c) thin 1px dotted/dashed border sandwiched between smooth background rows on
+    //     both sides (dx(yy-1) < 12 && dx(yy+1) < 12, unlike >=4px text lines), or
+    // (d) smooth fill step-edge / white border inside a dark or shaded band.
+    bool hasRealRule = false;
+    const int yLo = std::max(0, y - 1);
+    const int yHi = std::min(h - 1, y + 1);
+    for (int yy = yLo; yy <= yHi; ++yy) {
+      double mv = 255.0, mdx = 255.0, mch = 0.0, nbg = 0.0;
+      if (measureRowStats(yy, mRow, &mv, &mdx, &mch, &nbg)) {
+        const double drop = std::max(1.0, (double)bgLuma - mv);
+        const double oscRatio = mdx / drop;
+        const bool isSmoothRule =
+            (mv <= darkRuleMaxMean || mch >= 14.0) && nbg >= 0.58 && mdx < 32.0 &&
+            oscRatio < 0.48;
+        bool isThinDottedRule = false;
+        if (!isSmoothRule && mv <= darkRuleMaxMean && nbg >= 0.25 && yy >= 1 && yy + 1 < h) {
+          double mvU = 255.0, mdxU = 999.0, mchU = 0.0, nbgU = 0.0;
+          double mvD = 255.0, mdxD = 999.0, mchD = 0.0, nbgD = 0.0;
+          if (measureRowStats(yy - 1, mRow, &mvU, &mdxU, &mchU, &nbgU) &&
+              measureRowStats(yy + 1, mRow, &mvD, &mdxD, &mchD, &nbgD) &&
+              mdxU < 12.0 && mdxD < 12.0) {
+            isThinDottedRule = true;
+          }
+        }
+        if (isSmoothRule || isThinDottedRule) {
+          hasRealRule = true;
+          break;
+        }
+      }
+    }
+    if (!hasRealRule && y >= 2 && y + 2 < h) {
+      double mvA = 255.0, mdxA = 255.0, mchA = 0.0, nbgA = 0.0;
+      double mvB = 255.0, mdxB = 255.0, mchB = 0.0, nbgB = 0.0;
+      if (measureRowStats(y - 2, mRow, &mvA, &mdxA, &mchA, &nbgA) &&
+          measureRowStats(y + 2, mRow, &mvB, &mdxB, &mchB, &nbgB)) {
+        const bool smoothA = (mdxA < 22.0) && (mdxA / std::max(1.0, (double)bgLuma - mvA) < 0.45 ||
+                                               mvA > darkRuleMaxMean);
+        const bool smoothB = (mdxB < 22.0) && (mdxB / std::max(1.0, (double)bgLuma - mvB) < 0.45 ||
+                                               mvB > darkRuleMaxMean);
+        if (smoothA && smoothB &&
+            ((std::fabs(mvA - mvB) >= 10.0 && std::max(nbgA, nbgB) >= 0.55) ||
+             (std::min(mvA, mvB) <= (double)(bgLuma - 24) && std::max(nbgA, nbgB) >= 0.60) ||
+             (std::max(mchA, mchB) >= 14.0 && std::max(nbgA, nbgB) >= 0.55))) {
+          hasRealRule = true;
+        }
+      }
+    }
+    if (hasRealRule) continue;
+
+    // Gate strictly on rows that actually overlap or touch (within 2px) OCR text boxes,
+    // so genuine dotted/dashed borders sitting in open inter-row padding (e.g. 1px black/
+    // white alternating borders whose flanks are bright paper) are never disturbed.
+    std::fill(xText.begin() + xFirst, xText.begin() + xLast + 1, static_cast<char>(0));
+    bool anyText = false;
+    for (const auto& tr : tRects) {
+      if (y < tr.y1 - 2 || y > tr.y2 + 2) continue;
+      anyText = true;
+      const int a = std::max(xFirst, tr.x1 - 2);
+      const int b = std::min(xLast, tr.x2 + 2);
+      for (int x = a; x <= b; ++x) xText[(size_t)x] = 1;
+    }
+    if (!anyText) continue;
+
+    const uchar* gRowY = gray.ptr<uchar>(y);
+    const int nonBgCutY = std::max(160, bgLuma - 12);
+    int textHitPx = 0, darkTotPx = 0, darkInTextPx = 0;
+    for (int x = xFirst; x <= xLast; ++x) {
+      if (!mRow[x]) continue;
+      const bool inT = (xText[(size_t)x] != 0);
+      if (inT) ++textHitPx;
+      if ((int)gRowY[x] <= nonBgCutY) {
+        ++darkTotPx;
+        if (inT) ++darkInTextPx;
+      }
+    }
+    const double textOverlapFrac = (double)textHitPx / (double)rulePx;
+    const double darkInTextFrac =
+        darkTotPx > 0 ? ((double)darkInTextPx / (double)darkTotPx) : 0.0;
+    double selfVal = 255.0, selfDx = 0.0, selfChroma = 0.0, selfNbg = 0.0;
+    const bool pureBlankGhost =
+        textOverlapFrac >= 0.25 &&
+        measureRowStats(y, mRow, &selfVal, &selfDx, &selfChroma, &selfNbg) &&
+        selfVal > darkRuleMaxMean && selfChroma < 14.0;
+    if (pureBlankGhost || textOverlapFrac >= 0.30 ||
+        (darkTotPx >= 4 && darkInTextFrac >= 0.65)) {
+      clearRow[(size_t)y] = 1;
+    }
+  }
+  for (int y = 0; y < h; ++y) {
+    if (clearRow[(size_t)y]) hMask->row(y).setTo(0);
+  }
 }
 
 // Rule coordinates of the table. The effective table box is where the projections
@@ -1622,6 +1833,8 @@ inline bool reconstructWiredTableFromGridLines(
     wired_detail::GridContrastProfile prof;
     wired_detail::extractGridLineMasksAdaptive(workBgr, &hMask, &vMask, colorRules, tier, &prof,
                                                /*suppressDarkHalo=*/true);
+    wired_detail::sanitizeHorizontalMaskAgainstOcrText(workBgr, workGray, &hMask, vMask,
+                                                       *ocrForWork);
     const WiredGridConfig tierCfg = wired_detail::makeAdaptiveConfig(cfg, prof, tier);
 
     const table_scorer::TableEvidenceReport neuralEv = table_scorer::evaluateTableEvidence(

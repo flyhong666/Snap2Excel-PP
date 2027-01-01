@@ -175,7 +175,7 @@ inline void writeTablesByExtension(const std::string& path,
     default:
       if (sheets.size() == 1 && sheets[0].rows) {
         writeXlsx(path, *sheets[0].rows, sheets[0].name, sheets[0].spans, sheets[0].layout, opt,
-                  sheets[0].aligns);
+                  sheets[0].aligns, sheets[0].cellStyles, sheets[0].cellConf);
       } else {
         writeXlsxMultiSheet(path, sheets, opt);
       }

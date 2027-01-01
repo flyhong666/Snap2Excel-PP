@@ -288,6 +288,7 @@ constexpr int kSetHitPdfMergePages = 17;
 constexpr int kSetHitPdfStripNoise = 18;
 constexpr int kSetHitOfflineExport = 19;
 constexpr int kSetHitPdfRoiSupersample = 20;
+constexpr int kSetHitXlsxVerifySums = 21;
 constexpr int kSetHitTabBase = 50;          // 50..54: left nav tabs
 constexpr int kSetHitCloseActionBase = 60;  // 60..62: 3-way segmented control
 constexpr int kSetHitThemeModeBase = 70;    // 70..72: 3-way segmented control
@@ -467,6 +468,7 @@ constexpr int kCtrlLayoutDelete = 191;         // delete selected layout box
 constexpr int kCtrlLayoutUndo = 192;           // undo last layout box edit
 constexpr int kCtrlLayoutClear = 193;          // clear layout boxes on current page
 constexpr int kCtrlLayoutExport = 194;         // convert document to Word using curated layout boxes
+constexpr int kCtrlTableNextSuspicious = 195;  // jump to next low-confidence / sum-mismatch cell (F8)
 
 // Unified Fluent UI design tokens
 constexpr float kGridGutterW = 42.0f;
@@ -1360,8 +1362,9 @@ struct AppState {
   tr::TableAlgorithm tableAlgorithm = tr::TableAlgorithm::Auto;  // 0=self, 1=basic, 2=standard, 3=advanced, 4=auto
   tr::VlmDevice vlmDevice = tr::VlmDevice::Auto;                   // 0=auto, 1=gpu, 2=cpu
   tr::OcrDevice ocrDevice = tr::OcrDevice::Auto;                   // 0=auto, 1=gpu, 2=cpu
-  bool xlsxSmartTypes = false;            // write numbers/percentages/amounts as native numbers
-  bool xlsxVisualStyle = false;           // borders, shaded bold header, alignment & wrapping
+  bool xlsxSmartTypes = false;            // write numbers/currencies/dates as native Excel values
+  bool xlsxVisualStyle = false;           // restore source fills/colors/borders/diagonal/freeze/print
+  bool xlsxVerifySums = false;            // verify subtotal/total rows with =SUM() & flag mismatches
   int closeAction = kCloseAsk;            // 0=ask, 1=minimize to tray, 2=exit directly
   int themeMode = kThemeFollowSystem;     // 0=system, 1=light, 2=dark
   int modelCachePolicy = kModelCacheIdle5Min;  // 0=release immediately, 1=5 min, 2=resident
@@ -1446,6 +1449,7 @@ struct AppState {
   D2D1_RECT_F settingsAutoRecognizeRect{};
   D2D1_RECT_F settingsXlsxSmartRect{};
   D2D1_RECT_F settingsXlsxStyleRect{};
+  D2D1_RECT_F settingsXlsxSumsRect{};
   // Tab 1: 图像增强 (scrollable list grouped into 4 categories)
   D2D1_RECT_F settingsEnhanceViewport{};
   D2D1_RECT_F settingsEnhanceGroupRects[kEnhanceGroupCount]{};
@@ -1502,6 +1506,10 @@ struct AppState {
   std::vector<std::vector<std::string>> grid;
   std::vector<std::vector<tr::CellSpan>> spans;  // merged ranges; empty when none
   std::vector<std::vector<tr::CellAlign>> aligns;  // per-cell horizontal alignment overrides
+  std::vector<std::vector<float>> cellConf;        // per-cell min OCR confidence (-1 = empty)
+  std::vector<std::vector<tr::CellNormRect>> cellBoxes;  // per-cell normalized [0..1] source rects
+  std::vector<std::vector<bool>> cellSumMismatch;  // per-cell financial subtotal mismatch flags
+  int suspiciousCellCount = 0;                     // count of low-conf (<0.85) or sum-mismatch cells
   tr::SheetLayout sheetLayout;                   // column/row sizes matching the image
   std::vector<float> rawColPx;                   // exact column widths from structure model
   std::vector<float> rawRowPx;                   // exact row heights from structure model
@@ -3291,9 +3299,11 @@ void initControls() {
   addBtn(kCtrlTableUndo, L"", BtnVariant::Subtle, IconKind::Undo);
   addBtn(kCtrlTableRedo, L"", BtnVariant::Subtle, IconKind::Redo);
   addBtn(kCtrlTableReset, L"", BtnVariant::Subtle, IconKind::Reset);
+  addBtn(kCtrlTableNextSuspicious, L"待核对", BtnVariant::Subtle, IconKind::None);
   setTip(kCtrlTableUndo, L"撤销上一步表格修改 (Ctrl+Z)");
   setTip(kCtrlTableRedo, L"重做表格修改 (Ctrl+Y / Ctrl+Shift+Z)");
   setTip(kCtrlTableReset, L"还原为初始识别结果");
+  setTip(kCtrlTableNextSuspicious, L"跳转下一处低置信度或合计异常单元格 (F8 / Shift+F8)");
 
   // Interactive image cleanup & live preview controls
   addBtn(kCtrlEditToggle, L"清理", BtnVariant::Subtle, IconKind::Sparkles);
@@ -3615,6 +3625,11 @@ void syncControlStates() {
   setState(kCtrlTableUndo, showTableToolbar && !g->tableUndoStack.empty(), showTableToolbar);
   setState(kCtrlTableRedo, showTableToolbar && !g->tableRedoStack.empty(), showTableToolbar);
   setState(kCtrlTableReset, showTableToolbar && canResetActiveTable(), showTableToolbar);
+  const bool showSuspicious = showTableToolbar && g->suspiciousCellCount > 0;
+  setState(kCtrlTableNextSuspicious, showSuspicious, showSuspicious);
+  if (Ctrl* sc = findCtrl(kCtrlTableNextSuspicious)) {
+    sc->label = L"待核对 " + std::to_wstring(g->suspiciousCellCount) + L" 格";
+  }
   if (Ctrl* u = findCtrl(kCtrlTableUndo)) {
     u->tooltip = g->tableUndoStack.empty()
                      ? L"撤销上一步表格修改 (Ctrl+Z)"
@@ -4450,6 +4465,15 @@ void layoutUI() {
         c->rect = D2D1::RectF(fbx - fbBtnW, fbBtnTop, fbx, fbBtnBot);
         fbx -= (fbBtnW + 6.0f);
       }
+      if (Ctrl* c = findCtrl(kCtrlTableNextSuspicious)) {
+        if (c->visible) {
+          const float sw = std::clamp(textWidth(c->label, g->fmtMicro) + 18.0f, 76.0f, 128.0f);
+          c->rect = D2D1::RectF(fbx - sw, fbBtnTop, fbx, fbBtnBot);
+          fbx -= (sw + 6.0f);
+        } else {
+          c->rect = D2D1::RectF(0, 0, 0, 0);
+        }
+      }
       const float inpLeft = g->layout.tableNameBox.right + 30.0f;
       g->layout.tableFormulaInput =
           D2D1::RectF(inpLeft, fbTop + 4.0f, std::max(inpLeft + 40.0f, fbx), fbBot - 4.0f);
@@ -4825,6 +4849,7 @@ void layoutModals() {
     g->settingsAutoRecognizeRect = D2D1::RectF(contentL, T + 224.0f, contentR, T + 280.0f);
     g->settingsXlsxSmartRect = D2D1::RectF(contentL, T + 318.0f, contentR, T + 374.0f);
     g->settingsXlsxStyleRect = D2D1::RectF(contentL, T + 382.0f, contentR, T + 438.0f);
+    g->settingsXlsxSumsRect = D2D1::RectF(contentL, T + 446.0f, contentR, T + 502.0f);
 
     // Tab 1: 图像增强 (scrollable 4-group list of 14 granular toggle cards)
     {
@@ -6707,6 +6732,10 @@ void clearTableResult() {
   g->grid.clear();
   g->spans.clear();
   g->aligns.clear();
+  g->cellConf.clear();
+  g->cellBoxes.clear();
+  g->cellSumMismatch.clear();
+  g->suspiciousCellCount = 0;
   g->sheetLayout = tr::SheetLayout{};
   g->rawColPx.clear();
   g->rawRowPx.clear();
@@ -6824,6 +6853,43 @@ void clearImage() {
 // selection and clipboard/WPS code keeps operating on a single active grid.
 void commitCellEdit(bool pushUndo = true);
 
+void recomputeProofreadSignals() {
+  if (!g) return;
+  const int R = (int)g->grid.size();
+  int C = 0;
+  for (const auto& row : g->grid) C = std::max(C, (int)row.size());
+  g->cellSumMismatch.assign((size_t)R, std::vector<bool>((size_t)C, false));
+  if (R >= 3 && C >= 2) {
+    const auto audited = tr::xlsx_detail::auditSheetSums(g->grid, &g->spans);
+    for (const auto& a : audited) {
+      if (a.mismatch && a.row >= 0 && a.row < R && a.col >= 0 && a.col < C) {
+        g->cellSumMismatch[(size_t)a.row][(size_t)a.col] = true;
+      }
+    }
+  }
+  int cnt = 0;
+  for (int r = 0; r < R; ++r) {
+    for (int c = 0; c < C; ++c) {
+      if (r < (int)g->spans.size() && c < (int)g->spans[(size_t)r].size() &&
+          g->spans[(size_t)r][(size_t)c].anchorRow >= 0) {
+        continue;
+      }
+      const bool empty = (c >= (int)g->grid[(size_t)r].size() || g->grid[(size_t)r][(size_t)c].empty());
+      if (empty) continue;
+      const float cf =
+          (r < (int)g->cellConf.size() && c < (int)g->cellConf[(size_t)r].size())
+              ? g->cellConf[(size_t)r][(size_t)c]
+              : -1.0f;
+      const bool sumErr =
+          (r < (int)g->cellSumMismatch.size() && c < (int)g->cellSumMismatch[(size_t)r].size())
+              ? g->cellSumMismatch[(size_t)r][(size_t)c]
+              : false;
+      if ((cf >= 0.0f && cf < 0.85f) || sumErr) ++cnt;
+    }
+  }
+  g->suspiciousCellCount = cnt;
+}
+
 void activateTable(int idx) {
   if (idx < 0 || idx >= (int)g->tables.size()) return;
   if (g->cellEditing) {
@@ -6839,6 +6905,9 @@ void activateTable(int idx) {
   g->grid = t.grid;
   g->spans = t.spans;
   g->aligns = t.aligns;
+  g->cellConf = t.cellConf;
+  g->cellBoxes = t.cellBoxes;
+  recomputeProofreadSignals();
   g->rawColPx.clear();
   g->rawColPx.reserve(t.colPx.size());
   for (double v : t.colPx) g->rawColPx.push_back((float)v);
@@ -7063,8 +7132,14 @@ void openImageDialog() {
 // there is only one (keeps the Golden-equivalent output path).
 bool writeAllTablesXlsx(const std::wstring& path, bool useDefaultOptions = false) {
   if (g->tables.empty()) return false;
-  const tr::XlsxOptions opt =
-      useDefaultOptions ? tr::XlsxOptions{} : tr::XlsxOptions{g->xlsxSmartTypes, g->xlsxVisualStyle};
+  tr::XlsxOptions opt;
+  if (!useDefaultOptions) {
+    opt.smartTypes = g->xlsxSmartTypes || g->xlsxVerifySums;
+    opt.visualStyle = g->xlsxVisualStyle;
+    opt.verifySums = g->xlsxVerifySums;
+    opt.freezeHeader = g->xlsxVisualStyle;
+    opt.printFitWidth = g->xlsxVisualStyle;
+  }
   std::vector<tr::SheetLayout> layouts;
   layouts.reserve(g->tables.size());
   std::vector<tr::SheetSpec> sheets;
@@ -7077,8 +7152,19 @@ bool writeAllTablesXlsx(const std::wstring& path, bool useDefaultOptions = false
         !g->tables[i].sheetName.empty()
             ? g->tables[i].sheetName
             : (g->tables.size() == 1 ? std::string("Sheet1") : "Sheet" + std::to_string(i + 1));
-    sheets.push_back(
-        {name, &g->tables[i].grid, &g->tables[i].spans, &layouts[i], &g->tables[i].aligns});
+    tr::SheetSpec spec;
+    spec.name = name;
+    spec.rows = &g->tables[i].grid;
+    spec.spans = &g->tables[i].spans;
+    spec.layout = &layouts[i];
+    spec.aligns = g->tables[i].aligns.empty() ? nullptr : &g->tables[i].aligns;
+    if (opt.visualStyle && !g->tables[i].cellStyles.empty()) {
+      spec.cellStyles = &g->tables[i].cellStyles;
+    }
+    if (opt.highlightLowConf && !g->tables[i].cellConf.empty()) {
+      spec.cellConf = &g->tables[i].cellConf;
+    }
+    sheets.push_back(spec);
   }
   tr::writeTablesByExtension(wideToUtf8(path), sheets, opt);
   return true;
@@ -8845,6 +8931,57 @@ void paintPreviewCard() {
       }
     }
 
+    // P2: Live source-image sync highlight box for the currently selected table cell
+    if (!g->layoutBarOpen && !g->editBarOpen && !g->busy && !g->grid.empty() &&
+        g->selRow >= 0 && g->selCol >= 0 && dw > 4.0f && dh > 4.0f) {
+      int ar = g->selRow, ac = g->selCol;
+      tr::table_edit::resolveAnchor(g->spans, ar, ac);
+      if (ar >= 0 && ar < (int)g->cellBoxes.size() && ac >= 0 &&
+          ac < (int)g->cellBoxes[(size_t)ar].size()) {
+        const tr::CellNormRect& nb = g->cellBoxes[(size_t)ar][(size_t)ac];
+        if (nb.valid()) {
+          const float bx0 = dst.left + nb.x0 * dw;
+          const float by0 = dst.top + nb.y0 * dh;
+          const float bx1 = dst.left + nb.x1 * dw;
+          const float by1 = dst.top + nb.y1 * dh;
+          const float cf =
+              (ar < (int)g->cellConf.size() && ac < (int)g->cellConf[(size_t)ar].size())
+                  ? g->cellConf[(size_t)ar][(size_t)ac]
+                  : -1.0f;
+          const bool sumErr =
+              (ar < (int)g->cellSumMismatch.size() &&
+               ac < (int)g->cellSumMismatch[(size_t)ar].size())
+                  ? g->cellSumMismatch[(size_t)ar][(size_t)ac]
+                  : false;
+          const bool isLow = (cf >= 0.0f && cf < 0.85f);
+          const D2D1_COLOR_F strokeCol =
+              sumErr ? rgba(220, 38, 38, 0.96f)
+                     : (isLow ? (cf < 0.72f ? rgba(220, 38, 38, 0.95f) : rgba(217, 119, 6, 0.95f))
+                              : g->theme.accent);
+          const D2D1_COLOR_F fillCol =
+              sumErr ? rgba(239, 68, 68, 0.20f)
+                     : (isLow ? rgba(245, 158, 11, 0.18f) : rgba(37, 99, 235, 0.14f));
+          const D2D1_RECT_F rc = D2D1::RectF(bx0, by0, bx1, by1);
+          setBrush(fillCol);
+          g->dc->FillRectangle(rc, g->brush);
+          setBrush(strokeCol);
+          g->dc->DrawRectangle(rc, g->brush, 2.2f);
+          std::wstring tag = utf8ToWide(tr::ooxml::colName(ac)) + std::to_wstring(ar + 1);
+          if (sumErr) {
+            tag += L" · 合计异常";
+          } else if (isLow) {
+            tag += L" · " + std::to_wstring((int)std::lround(cf * 100.0f)) + L"%";
+          }
+          const float tw = std::max(34.0f, textWidth(tag, g->fmtMicro) + 10.0f);
+          const float th = 17.0f;
+          const float topY = (by0 - th - 2.0f >= canvas.top + 2.0f) ? (by0 - th - 2.0f) : (by1 + 2.0f);
+          const D2D1_RECT_F pill = D2D1::RectF(bx0, topY, bx0 + tw, topY + th);
+          fillRound(pill, 4.0f, strokeCol);
+          drawText(tag, g->fmtMicro, pill, rgba(255, 255, 255, 0.98f));
+        }
+      }
+    }
+
     // Subtle top-center badge while rendering a new PDF page asynchronously.
     if (g->pdfLoadingPage >= 0) {
       const std::wstring loadTxt =
@@ -9405,6 +9542,25 @@ void paintTableCard() {
 
     std::wstring coord = formatSelectionCoord();
     if (!coord.empty()) {
+      if (g->selRow >= 0 && g->selCol >= 0) {
+        int ar = g->selRow, ac = g->selCol;
+        tr::table_edit::resolveAnchor(g->spans, ar, ac);
+        const bool sumErr =
+            (ar >= 0 && ar < (int)g->cellSumMismatch.size() && ac >= 0 &&
+             ac < (int)g->cellSumMismatch[(size_t)ar].size())
+                ? g->cellSumMismatch[(size_t)ar][(size_t)ac]
+                : false;
+        const float cf =
+            (ar >= 0 && ar < (int)g->cellConf.size() && ac >= 0 &&
+             ac < (int)g->cellConf[(size_t)ar].size())
+                ? g->cellConf[(size_t)ar][(size_t)ac]
+                : -1.0f;
+        if (sumErr) {
+          coord += L" · 合计异常";
+        } else if (cf >= 0.0f && cf < 0.85f) {
+          coord += L" · 置信度 " + std::to_wstring((int)std::lround(cf * 100.0f)) + L"%";
+        }
+      }
       float cw = textWidth(coord, g->fmtMicro) + 14.0f;
       if (nextX + cw <= toolbarLeft) {
         D2D1_RECT_F cBadge = D2D1::RectF(nextX, midY - 10.0f, nextX + cw, midY + 10.0f);
@@ -9604,12 +9760,39 @@ void paintTableCard() {
       const bool inSelRange = hasSelection && (row <= selR2 && rEnd - 1 >= selR1 &&
                                                c <= selC2 && cEnd - 1 >= selC1);
       const bool isHovered = (row == g->hoverRow && c == g->hoverCol);
+      const bool hasCellText = (c < (int)g->grid[row].size() && !g->grid[row][c].empty());
+      const float cellConfVal =
+          (hasCellText && row < (int)g->cellConf.size() && c < (int)g->cellConf[(size_t)row].size())
+              ? g->cellConf[(size_t)row][(size_t)c]
+              : -1.0f;
+      const bool cellSumErr =
+          (hasCellText && row < (int)g->cellSumMismatch.size() &&
+           c < (int)g->cellSumMismatch[(size_t)row].size())
+              ? g->cellSumMismatch[(size_t)row][(size_t)c]
+              : false;
+      const bool cellLowConf = (cellConfVal >= 0.0f && cellConfVal < 0.85f);
       if (inSelRange && (!isActiveCell || !multiCellSel)) {
         setBrush(g->theme.accentSubtle);
         g->dc->FillRectangle(D2D1::RectF(x1, y1, x2, y2), g->brush);
       } else if (isHovered && !g->cellEditing) {
         setBrush(g->theme.gridRowHover);
         g->dc->FillRectangle(D2D1::RectF(x1, y1, x2, y2), g->brush);
+      } else if (cellSumErr) {
+        setBrush(g->dark ? rgba(239, 68, 68, 0.24f) : rgba(239, 68, 68, 0.14f));
+        g->dc->FillRectangle(D2D1::RectF(x1, y1, x2, y2), g->brush);
+      } else if (cellLowConf) {
+        const D2D1_COLOR_F warnTint =
+            (cellConfVal < 0.72f)
+                ? (g->dark ? rgba(239, 68, 68, 0.20f) : rgba(239, 68, 68, 0.11f))
+                : (g->dark ? rgba(245, 158, 11, 0.20f) : rgba(245, 158, 11, 0.12f));
+        setBrush(warnTint);
+        g->dc->FillRectangle(D2D1::RectF(x1, y1, x2, y2), g->brush);
+      }
+      if (cellSumErr || cellLowConf) {
+        const float ms = std::clamp(6.0f * tm.zoom, 4.0f, 8.0f);
+        setBrush((cellSumErr || cellConfVal < 0.72f) ? rgba(220, 38, 38, 0.92f)
+                                                     : rgba(217, 119, 6, 0.92f));
+        g->dc->FillRectangle(D2D1::RectF(x2 - ms, y1, x2, y1 + ms), g->brush);
       }
 
       if (c < (int)g->grid[row].size() && !g->grid[row][c].empty()) {
@@ -11538,11 +11721,15 @@ void paintSettings() {
 
     drawText(L"XLSX 导出", g->fmtSection,
              D2D1::RectF(contentL, T + 294.0f, contentR, T + 314.0f), g->theme.textPrimary);
-    paintToggleCard(g->settingsXlsxSmartRect, kSetHitXlsxSmartTypes, L"智能识别数值类型",
-                    L"数字、百分比和金额按数值写入，保留前导零编号与长数字为文本",
+    paintToggleCard(g->settingsXlsxSmartRect, kSetHitXlsxSmartTypes, L"智能识别数值与日期类型",
+                    L"自动按数值写入数字/百分比/货币(¥/$/€)/会计负数与日期，保留前导零与长编号",
                     g->xlsxSmartTypes);
-    paintToggleCard(g->settingsXlsxStyleRect, kSetHitXlsxVisualStyle, L"启用表格视觉样式",
-                    L"导出时自动添加细边框、浅灰加粗表头行与对齐换行", g->xlsxVisualStyle);
+    paintToggleCard(g->settingsXlsxStyleRect, kSetHitXlsxVisualStyle, L"还原原图表格视觉样式",
+                    L"采样原图底色、字体色、粗体、三线/斜线边框、对齐换行，并冻结表头与适配打印",
+                    g->xlsxVisualStyle);
+    paintToggleCard(g->settingsXlsxSumsRect, kSetHitXlsxVerifySums, L"财务合计勾稽校验 (=SUM)",
+                    L"合计/小计行自动核验上方数值：一致写入 =SUM 公式，不一致标红提醒人工核对",
+                    g->xlsxVerifySums);
   } else if (g->settingsTab == kSettingsTabEnhance) {
     drawText(L"图像增强", g->fmtDialogTitle,
              D2D1::RectF(contentL, T + 14.0f, R - 48.0f, T + 42.0f), g->theme.textPrimary);
@@ -12192,6 +12379,7 @@ int hitSettingsElement(float x, float y) {
     if (ptInRect(g->settingsAutoRecognizeRect, x, y)) return kSetHitAutoRecognize;
     if (ptInRect(g->settingsXlsxSmartRect, x, y)) return kSetHitXlsxSmartTypes;
     if (ptInRect(g->settingsXlsxStyleRect, x, y)) return kSetHitXlsxVisualStyle;
+    if (ptInRect(g->settingsXlsxSumsRect, x, y)) return kSetHitXlsxVerifySums;
   } else if (g->settingsTab == kSettingsTabEnhance) {
     if (ptInRect(g->settingsEnhanceViewport, x, y)) {
       for (int i = 0; i < kEnhanceItemCount; ++i) {
@@ -12597,6 +12785,7 @@ bool loadHotkeySettings(const std::wstring& configPath = L"") {
   g->pdfOpts = tr::PdfOptions{};
   g->xlsxSmartTypes = false;
   g->xlsxVisualStyle = false;
+  g->xlsxVerifySums = false;
   g->closeAction = kCloseAsk;
   g->themeMode = kThemeFollowSystem;
   g->modelCachePolicy = kModelCacheIdle5Min;
@@ -12720,6 +12909,7 @@ bool loadHotkeySettings(const std::wstring& configPath = L"") {
   }
   readBool("xlsxSmartTypes", g->xlsxSmartTypes);
   readBool("xlsxVisualStyle", g->xlsxVisualStyle);
+  readBool("xlsxVerifySums", g->xlsxVerifySums);
   if (readInt("closeAction", v) && v >= 0 && v <= kCloseExitDirect) g->closeAction = v;
   if (readInt("themeMode", v) && v >= 0 && v <= kThemeDark) {
     g->themeMode = v;
@@ -12869,6 +13059,7 @@ void saveHotkeySettings() {
       {"preprocessMode", static_cast<int>(g->enhance.mode)},
       {"xlsxSmartTypes", g->xlsxSmartTypes},
       {"xlsxVisualStyle", g->xlsxVisualStyle},
+      {"xlsxVerifySums", g->xlsxVerifySums},
       {"closeAction", g->closeAction},
       {"themeMode", g->themeMode},
       {"previewWheelMode", g->previewWheelMode},
@@ -13088,6 +13279,7 @@ void resetCurrentSettingsTab() {
     g->autoRecognize = false;
     g->xlsxSmartTypes = false;
     g->xlsxVisualStyle = false;
+    g->xlsxVerifySums = false;
     saveHotkeySettings();
     syncControlStates();
   } else if (g->settingsTab == kSettingsTabEnhance) {
@@ -14572,11 +14764,13 @@ void syncActiveTableFromWorkingGrid() {
     tbl.grid = g->grid;
     tbl.spans = g->spans;
     tbl.aligns = g->aligns;
+    tbl.cellConf = g->cellConf;
     tbl.colPx.assign(g->rawColPx.begin(), g->rawColPx.end());
     tbl.rowPx.assign(g->rawRowPx.begin(), g->rawRowPx.end());
     g->sheetLayout =
         tr::SheetLayout::autoFit(tbl.grid, &tbl.spans, g->xlsxVisualStyle, &tbl.colPx, &tbl.rowPx);
   }
+  recomputeProofreadSignals();
   recomputeColumnWidths();
 }
 
@@ -14932,8 +15126,12 @@ void commitCellEdit(bool pushUndo) {
       c < (int)g->grid[(size_t)r].size()) {
     if (pushUndo) pushTableUndo();
     g->grid[(size_t)r][(size_t)c] = wideToUtf8(finalText);
+    if (r < (int)g->cellConf.size() && c < (int)g->cellConf[(size_t)r].size()) {
+      g->cellConf[(size_t)r][(size_t)c] = 1.0f;  // human-verified
+    }
     syncActiveTableFromWorkingGrid();
     syncControlStates();
+    layoutUI();
   }
   InvalidateRect(g->hwnd, nullptr, FALSE);
 }
@@ -14994,6 +15192,98 @@ void cellEditMoveCaret(int newPos, bool extendSel) {
   if (!extendSel) g->editSelAnchor = newPos;
   g->caretPhase = true;
   updateImeWindowPosition();
+  InvalidateRect(g->hwnd, nullptr, FALSE);
+}
+
+void jumpToNextSuspiciousCell(bool reverse = false) {
+  if (!g || g->grid.empty()) return;
+  const int R = (int)g->grid.size();
+  int C = 0;
+  for (const auto& row : g->grid) C = std::max(C, (int)row.size());
+  if (R <= 0 || C <= 0) return;
+
+  std::vector<std::pair<int, int>> susp;
+  for (int r = 0; r < R; ++r) {
+    for (int c = 0; c < C; ++c) {
+      if (r < (int)g->spans.size() && c < (int)g->spans[(size_t)r].size() &&
+          g->spans[(size_t)r][(size_t)c].anchorRow >= 0) {
+        continue;
+      }
+      if (c >= (int)g->grid[(size_t)r].size() || g->grid[(size_t)r][(size_t)c].empty()) continue;
+      const float cf =
+          (r < (int)g->cellConf.size() && c < (int)g->cellConf[(size_t)r].size())
+              ? g->cellConf[(size_t)r][(size_t)c]
+              : -1.0f;
+      const bool sumErr =
+          (r < (int)g->cellSumMismatch.size() && c < (int)g->cellSumMismatch[(size_t)r].size())
+              ? g->cellSumMismatch[(size_t)r][(size_t)c]
+              : false;
+      if ((cf >= 0.0f && cf < 0.85f) || sumErr) susp.push_back({r, c});
+    }
+  }
+  if (susp.empty()) {
+    setInfoBar(InfoSeverity::Success, L"当前表格所有单元格置信度良好且合计校验无异常。");
+    return;
+  }
+
+  int curIdx = -1;
+  int ar = g->selRow, ac = g->selCol;
+  if (ar >= 0 && ac >= 0) tr::table_edit::resolveAnchor(g->spans, ar, ac);
+  for (int i = 0; i < (int)susp.size(); ++i) {
+    if (susp[(size_t)i].first == ar && susp[(size_t)i].second == ac) {
+      curIdx = i;
+      break;
+    }
+  }
+  int targetIdx = 0;
+  if (curIdx >= 0) {
+    targetIdx = reverse ? ((curIdx - 1 + (int)susp.size()) % (int)susp.size())
+                        : ((curIdx + 1) % (int)susp.size());
+  } else if (ar >= 0 && ac >= 0) {
+    const int curKey = ar * C + ac;
+    if (!reverse) {
+      targetIdx = 0;
+      for (int i = 0; i < (int)susp.size(); ++i) {
+        if (susp[(size_t)i].first * C + susp[(size_t)i].second > curKey) {
+          targetIdx = i;
+          break;
+        }
+      }
+    } else {
+      targetIdx = (int)susp.size() - 1;
+      for (int i = (int)susp.size() - 1; i >= 0; --i) {
+        if (susp[(size_t)i].first * C + susp[(size_t)i].second < curKey) {
+          targetIdx = i;
+          break;
+        }
+      }
+    }
+  }
+
+  const int trRow = susp[(size_t)targetIdx].first;
+  const int trCol = susp[(size_t)targetIdx].second;
+  g->selRow = g->selEndRow = trRow;
+  g->selCol = g->selEndCol = trCol;
+  ensureCellVisible(trRow, trCol);
+
+  const std::wstring ref = utf8ToWide(tr::ooxml::colName(trCol)) + std::to_wstring(trRow + 1);
+  const bool sumErr =
+      (trRow < (int)g->cellSumMismatch.size() && trCol < (int)g->cellSumMismatch[(size_t)trRow].size())
+          ? g->cellSumMismatch[(size_t)trRow][(size_t)trCol]
+          : false;
+  const float cf =
+      (trRow < (int)g->cellConf.size() && trCol < (int)g->cellConf[(size_t)trRow].size())
+          ? g->cellConf[(size_t)trRow][(size_t)trCol]
+          : -1.0f;
+  std::wstring msg = L"待核对 (" + std::to_wstring(targetIdx + 1) + L"/" +
+                     std::to_wstring(susp.size()) + L") " + ref + L"：";
+  if (sumErr) {
+    msg += L"合计数值与上方明细之和不一致，请对照左侧原图核对（F8 跳转下一处）。";
+  } else {
+    msg += L"OCR 置信度 " + std::to_wstring((int)std::lround(cf * 100.0f)) +
+           L"%，已联动框选左侧原图（直接输入修改即可消除，F8 下一处）。";
+  }
+  setInfoBar(InfoSeverity::Warning, msg);
   InvalidateRect(g->hwnd, nullptr, FALSE);
 }
 
@@ -15933,6 +16223,9 @@ void onCommand(int id) {
       break;
     case kCtrlTableReset:
       resetActiveTableEdits();
+      break;
+    case kCtrlTableNextSuspicious:
+      jumpToNextSuspiciousCell(false);
       break;
     case kCtrlEnhanceAuto:
       toggleAutoPreprocess();
@@ -18121,6 +18414,9 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
           } else if (b == kSetHitXlsxVisualStyle) {
             g->xlsxVisualStyle = !g->xlsxVisualStyle;
             saveHotkeySettings();
+          } else if (b == kSetHitXlsxVerifySums) {
+            g->xlsxVerifySums = !g->xlsxVerifySums;
+            saveHotkeySettings();
           } else if (b == kSetHitAutoCheckUpdate) {
             g->autoCheckUpdate = !g->autoCheckUpdate;
             saveHotkeySettings();
@@ -19275,6 +19571,10 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
           editTableCell(g->selRow, g->selCol);
           return 0;
         }
+        if ((mods == 0 || mods == MOD_SHIFT) && vk == VK_F8) {
+          jumpToNextSuspiciousCell(mods == MOD_SHIFT);
+          return 0;
+        }
         if ((mods == 0 || mods == MOD_SHIFT) && vk == VK_RETURN && g->selRow >= 0 && g->selCol >= 0) {
           moveSelectionBy(mods == MOD_SHIFT ? -1 : 1, 0, false);
           return 0;
@@ -20257,6 +20557,7 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR lpCmdLine, int nCmdSho
   } else if (hasFlag(lpCmdLine, L"--no-styled")) {
     g->xlsxSmartTypes = false;
     g->xlsxVisualStyle = false;
+    g->xlsxVerifySums = false;
   }
 
   // Effective config (downloaded copy next to the exe, else embedded). Must be loaded

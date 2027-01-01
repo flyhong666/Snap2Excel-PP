@@ -182,13 +182,115 @@ void testSmartNumberParsing() {
   CHECK(p6.ok && std::abs(p6.value + 88.50) < 1e-9 && p6.hasCommaOrCurrency);
 
   auto p7 = tryParseExcelNumber("+￥1,000");
-  CHECK(p7.ok && std::abs(p7.value - 1000.0) < 1e-9 && p7.hasCommaOrCurrency);
+  CHECK(p7.ok && std::abs(p7.value - 1000.0) < 1e-9 && p7.hasCommaOrCurrency &&
+        p7.currency == tr::xlsx_detail::CurrencyKind::Cny);
+
+  // Preserved currencies & accounting bracketed negatives.
+  auto pEur = tryParseExcelNumber("€88.50");
+  CHECK(pEur.ok && std::abs(pEur.value - 88.50) < 1e-9 &&
+        pEur.currency == tr::xlsx_detail::CurrencyKind::Eur && pEur.hasDecimals);
+  auto pGbp = tryParseExcelNumber("£42");
+  CHECK(pGbp.ok && std::abs(pGbp.value - 42.0) < 1e-9 &&
+        pGbp.currency == tr::xlsx_detail::CurrencyKind::Gbp && !pGbp.hasDecimals);
+  auto pHkd = tryParseExcelNumber("HK$900.00");
+  CHECK(pHkd.ok && std::abs(pHkd.value - 900.0) < 1e-9 &&
+        pHkd.currency == tr::xlsx_detail::CurrencyKind::Hkd);
+  auto pAcc1 = tryParseExcelNumber("(1,234.50)");
+  CHECK(pAcc1.ok && std::abs(pAcc1.value + 1234.50) < 1e-9 && pAcc1.isAccountingNeg);
+  auto pAcc2 = tryParseExcelNumber("$(500.00)");
+  CHECK(pAcc2.ok && std::abs(pAcc2.value + 500.0) < 1e-9 && pAcc2.isAccountingNeg &&
+        pAcc2.currency == tr::xlsx_detail::CurrencyKind::Usd);
+  auto pAcc3 = tryParseExcelNumber("($250)");
+  CHECK(pAcc3.ok && std::abs(pAcc3.value + 250.0) < 1e-9 && pAcc3.isAccountingNeg &&
+        pAcc3.currency == tr::xlsx_detail::CurrencyKind::Usd);
+
+  // Native Excel dates (ISO / slash / dot / Chinese) with strict calendar validation.
+  auto d1 = tryParseExcelNumber("2026-03-15");
+  CHECK(d1.ok && d1.isDate && std::abs(d1.value - 46096.0) < 1e-9);
+  auto d2 = tryParseExcelNumber("2026/3/15");
+  CHECK(d2.ok && d2.isDate && std::abs(d2.value - 46096.0) < 1e-9);
+  auto d3 = tryParseExcelNumber("2026.03.15");
+  CHECK(d3.ok && d3.isDate && std::abs(d3.value - 46096.0) < 1e-9);
+  auto d4 = tryParseExcelNumber("2026年3月15日");
+  CHECK(d4.ok && d4.isDate && std::abs(d4.value - 46096.0) < 1e-9);
+  auto d1900 = tryParseExcelNumber("1900-01-01");
+  CHECK(d1900.ok && d1900.isDate && std::abs(d1900.value - 1.0) < 1e-9);
+  auto dMar = tryParseExcelNumber("1900-03-01");
+  CHECK(dMar.ok && dMar.isDate && std::abs(dMar.value - 61.0) < 1e-9);
+  auto dLeap = tryParseExcelNumber("2000-02-29");
+  CHECK(dLeap.ok && dLeap.isDate);
+  CHECK(!tryParseExcelNumber("2025-02-29").ok);
+  CHECK(!tryParseExcelNumber("2026-13-01").ok);
 
   // Leading-zero codes and >=12-digit IDs must stay text.
   CHECK(!tryParseExcelNumber("00123").ok);
   CHECK(!tryParseExcelNumber("138001380001").ok);
   CHECK(!tryParseExcelNumber("abc").ok);
   CHECK(!tryParseExcelNumber("").ok);
+}
+
+void testCommercialXlsxStyleAndSumAudit() {
+  std::vector<std::vector<std::string>> rows = {
+      {"项目/日期", "金额(¥)", "支出($)", "增长率", "日期"},
+      {"一月销售", "¥1,000.00", "$(200.00)", "12.5%", "2026-01-31"},
+      {"二月销售", "¥2,500.00", "$(300.00)", "15.0%", "2026-02-28"},
+      {"合计", "¥3,500.00", "$(550.00)", "27.5%", ""},
+  };
+  auto audit = tr::xlsx_detail::auditSheetSums(rows);
+  bool foundExact = false, foundMismatch = false, flaggedRate = false;
+  for (const auto& a : audit) {
+    if (a.row == 3 && a.col == 1) {
+      foundExact = a.exactMatch && !a.mismatch && a.formula == "SUM(B2:B3)";
+    } else if (a.row == 3 && a.col == 2) {
+      foundMismatch = a.mismatch && !a.exactMatch;
+    } else if (a.col == 3) {
+      flaggedRate = true;
+    }
+  }
+  CHECK(foundExact);
+  CHECK(foundMismatch);
+  CHECK(!flaggedRate);
+
+  // Build commercial styled workbook with source colors, diagonal header, freeze, print, and low-conf.
+  std::vector<std::vector<tr::CellVisualStyle>> styles(4, std::vector<tr::CellVisualStyle>(5));
+  for (int c = 0; c < 5; ++c) {
+    styles[0][(size_t)c].hasFill = true;
+    styles[0][(size_t)c].fillRgb = 0x1E3A8Au;
+    styles[0][(size_t)c].hasFontColor = true;
+    styles[0][(size_t)c].fontRgb = 0xFFFFFFu;
+    styles[0][(size_t)c].bold = true;
+    styles[0][(size_t)c].hasExplicitBorders = true;
+    styles[0][(size_t)c].borderMask = (c == 0) ? 0x1Fu : 0x05u;  // diagonalDown on A1, top+bottom on rest
+  }
+  std::vector<std::vector<float>> conf(4, std::vector<float>(5, 0.98f));
+  conf[1][0] = 0.70f;  // low-confidence cell
+
+  tr::XlsxOptions richOpt;
+  richOpt.smartTypes = true;
+  richOpt.visualStyle = true;
+  richOpt.verifySums = true;
+  richOpt.highlightLowConf = true;
+  richOpt.freezeHeader = true;
+  richOpt.printFitWidth = true;
+  const std::string richBytes =
+      tr::buildXlsxBytes(rows, "Finance", nullptr, nullptr, richOpt, nullptr, &styles, &conf);
+  CHECK(richBytes.size() > 800 && richBytes[0] == 'P' && richBytes[1] == 'K');
+  CHECK(richBytes.find("<numFmts") != std::string::npos);
+  CHECK(richBytes.find("yyyy-mm-dd") != std::string::npos);
+  CHECK(richBytes.find("<f>SUM(B2:B3)</f>") != std::string::npos);
+  CHECK(richBytes.find("FF1E3A8A") != std::string::npos);  // source navy fill
+  CHECK(richBytes.find("FFFFFFFF") != std::string::npos);  // white header font
+  CHECK(richBytes.find("FFFEE2E2") != std::string::npos);  // coral sum-mismatch fill
+  CHECK(richBytes.find("FFFDE8E8") != std::string::npos);  // low-conf highlight fill
+  CHECK(richBytes.find("diagonalDown=\"1\"") != std::string::npos);
+  CHECK(richBytes.find("state=\"frozen\"") != std::string::npos);
+  CHECK(richBytes.find("fitToPage=\"1\"") != std::string::npos);
+
+  // Default XlsxOptions{} must remain lean and Golden bit-compatible (no numFmts/pane/formulas).
+  const std::string plainBytes = tr::buildXlsxBytes(rows, "Plain");
+  CHECK(plainBytes.find("<numFmts") == std::string::npos);
+  CHECK(plainBytes.find("state=\"frozen\"") == std::string::npos);
+  CHECK(plainBytes.find("<f>SUM(") == std::string::npos);
 }
 
 void testXlsxGenerationAndSheetNames() {
@@ -961,6 +1063,7 @@ int main(int argc, char** argv) {
   testBinaryDeltaPatcher();
   testYamlLiteParser();
   testSmartNumberParsing();
+  testCommercialXlsxStyleAndSumAudit();
   testXlsxGenerationAndSheetNames();
   testMarkdownAndTextExport();
   testDocxTableAndChartOoxml();

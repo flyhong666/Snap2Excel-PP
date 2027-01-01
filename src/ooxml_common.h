@@ -30,6 +30,29 @@ enum class CellAlign : uint8_t {
   Right = 3,
 };
 
+// Optional per-cell visual styling sampled from the source image (background fill,
+// font color, bold emphasis, per-edge borders, and diagonal slash headers).
+// Default-constructed values preserve legacy/Golden styling cleanly.
+struct CellVisualStyle {
+  uint32_t fillRgb = 0;       // 0xRRGGBB background fill (valid when hasFill)
+  uint32_t fontRgb = 0;       // 0xRRGGBB foreground ink color (valid when hasFontColor)
+  uint8_t borderMask = 0x0F;  // bit0=top, bit1=right, bit2=bottom, bit3=left, bit4=diagDown, bit5=diagUp
+  int8_t fontSizePt = 0;      // 0 = default (11pt)
+  bool hasFill = false;
+  bool hasFontColor = false;
+  bool bold = false;
+  bool hasExplicitBorders = false;  // true => honor borderMask instead of default 4-side box
+};
+
+// Normalized [0..1] bounding box of a recognized table cell on its source image.
+struct CellNormRect {
+  float x0 = 0.0f;
+  float y0 = 0.0f;
+  float x1 = 0.0f;
+  float y1 = 0.0f;
+  bool valid() const { return x1 > x0 && y1 > y0; }
+};
+
 namespace ooxml {
 
 inline uint32_t crc32(const void* data, size_t len) {

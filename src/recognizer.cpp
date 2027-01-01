@@ -872,6 +872,9 @@ void normalizeTableColumns(TableResult& res) {
 
       bool spanBlocked = false;
       int nonEmpty = 0, strictCur = 0, sCount = 0;
+      auto isMisreadDollar = [](const std::string& tok) -> bool {
+        return tok == "S" || tok == "s" || tok == "\xC2\xA7";
+      };
       for (int r = 0; r < R; ++r) {
         const CellSpan sp = getSpan(r, c);
         if (sp.anchorRow >= 0 || sp.colspan > 1) {
@@ -883,7 +886,7 @@ void normalizeTableColumns(TableResult& res) {
         if (t.empty()) continue;
         ++nonEmpty;
         if (isStrictCurrency(t)) ++strictCur;
-        else if (t == "S") ++sCount;
+        else if (isMisreadDollar(t)) ++sCount;
         else {
           spanBlocked = true;
           break;
@@ -891,10 +894,9 @@ void normalizeTableColumns(TableResult& res) {
       }
       if (spanBlocked || nonEmpty == 0) continue;
 
-      if (sCount > 0 && strictCur == 0 && sCount < 2 && !tableHasDollar) continue;
-
       bool targetOk = true;
       int digitHits = 0;
+      int formattedHits = 0;
       for (int r = 0; r < R; ++r) {
         const CellSpan sp = getSpan(r, c);
         if (sp.anchorRow >= 0 || sp.colspan > 1) continue;
@@ -906,8 +908,10 @@ void normalizeTableColumns(TableResult& res) {
           break;
         }
         const std::string rt = trimWs(res.grid[(size_t)r][(size_t)rCol]);
-        if (t == "S") {
-          if (!isFormattedFinancialNum(rt)) {
+        if (isMisreadDollar(t)) {
+          if (isFormattedFinancialNum(rt)) {
+            ++formattedHits;
+          } else if (!(tableHasDollar && isNumericOrDash(rt))) {
             targetOk = false;
             break;
           }
@@ -918,6 +922,9 @@ void normalizeTableColumns(TableResult& res) {
         if (hasDigit(rt)) ++digitHits;
       }
       if (!targetOk || digitHits == 0) continue;
+      if (sCount > 0 && strictCur == 0 && sCount < 2 && !tableHasDollar && formattedHits == 0) {
+        continue;
+      }
 
       // Shift any spanning header anchor at (r, c) one column right to (r, c + 1) so
       // column c becomes completely free to drop in Pass B.
@@ -946,12 +953,80 @@ void normalizeTableColumns(TableResult& res) {
         if (sp.anchorRow >= 0 || sp.colspan > 1) continue;
         const std::string t = trimWs(res.grid[(size_t)r][(size_t)c]);
         if (t.empty()) continue;
-        const std::string sym = (t == "S") ? "$" : t;
+        const std::string sym = isMisreadDollar(t) ? "$" : t;
         const std::string rt = trimWs(res.grid[(size_t)r][(size_t)rCol]);
         if (rt.rfind(sym, 0) != 0) {
           res.grid[(size_t)r][(size_t)rCol] = sym + rt;
         }
         res.grid[(size_t)r][(size_t)c].clear();
+      }
+      emptiedByMerge[(size_t)c] = true;
+      changed = true;
+    }
+  }
+
+  // Pre-Pass B2 (wireless financial tables): Collapse 100%-empty accounting currency-slot
+  // columns that sit immediately left of a numeric data column and are only occupied by
+  // spanning top-header anchors covering both columns (e.g. when a tiny "$" was missed by
+  // OCR on low-res SEC financial tables, leaving a phantom empty slot under colspan=2).
+  if (res.tableCls == "wireless_table" && hasSpans && R >= 4 && C >= 4) {
+    for (int c = 1; c + 1 < C; ++c) {
+      if (emptiedByMerge[(size_t)c] || emptiedByMerge[(size_t)(c + 1)]) continue;
+      bool validSpacer = true;
+      int headerAnchorCount = 0;
+      int emptyBodyRows = 0;
+      int rightBody = 0, rightNum = 0;
+      for (int r = 0; r < R; ++r) {
+        const CellSpan sp = getSpan(r, c);
+        const CellSpan rsp = getSpan(r, c + 1);
+        if (sp.anchorRow < 0 && sp.colspan > 1) {
+          if (r < 3 && sp.rowspan == 1 && c + sp.colspan > c + 1) {
+            ++headerAnchorCount;
+            continue;
+          }
+          validSpacer = false;
+          break;
+        }
+        if (sp.anchorRow >= 0) {
+          if (rsp.anchorRow == sp.anchorRow && rsp.anchorCol == sp.anchorCol) continue;
+          validSpacer = false;
+          break;
+        }
+        if (sp.rowspan > 1) {
+          validSpacer = false;
+          break;
+        }
+        if (!trimWs(res.grid[(size_t)r][(size_t)c]).empty()) {
+          validSpacer = false;
+          break;
+        }
+        ++emptyBodyRows;
+        if (rsp.anchorRow < 0 && rsp.colspan == 1) {
+          const std::string rt = trimWs(res.grid[(size_t)r][(size_t)(c + 1)]);
+          if (!rt.empty()) {
+            ++rightBody;
+            if (isNumericOrDash(rt)) ++rightNum;
+          }
+        }
+      }
+      const bool rightNumOk =
+          (rightBody >= 3 && rightNum * 10 >= rightBody * 7) ||
+          (rightBody >= 1 && rightNum == rightBody && headerAnchorCount == 1);
+      if (!validSpacer || headerAnchorCount < 1 || emptyBodyRows < 3 || !rightNumOk) {
+        continue;
+      }
+      for (int r = 0; r < R; ++r) {
+        const CellSpan sp = getSpan(r, c);
+        if (sp.anchorRow < 0 && sp.colspan > 1 && c + sp.colspan > c + 1) {
+          const int newCs = sp.colspan - 1;
+          res.grid[(size_t)r][(size_t)(c + 1)] = std::move(res.grid[(size_t)r][(size_t)c]);
+          res.grid[(size_t)r][(size_t)c].clear();
+          res.spans[(size_t)r][(size_t)c] = {1, 1, -1, -1};
+          res.spans[(size_t)r][(size_t)(c + 1)] = {1, newCs, -1, -1};
+          for (int dc = 1; dc < newCs; ++dc) {
+            res.spans[(size_t)r][(size_t)(c + 1 + dc)] = {1, 1, r, c + 1};
+          }
+        }
       }
       emptiedByMerge[(size_t)c] = true;
       changed = true;
@@ -1223,6 +1298,7 @@ struct Recognizer::Impl {
       return;
     }
     auto pickDir = [&](const std::string& explicitDir, const char* defSub) -> std::string {
+      if (explicitDir == "__off__") return {};
       if (!explicitDir.empty()) return explicitDir;
       if (dirs.modelsRoot.empty()) return {};
       std::string cand = dirs.modelsRoot;
@@ -1240,6 +1316,7 @@ struct Recognizer::Impl {
 
   std::string resolveEffectiveDir(const std::string& explicitDir, const char* defSub,
                                   bool requireYml = true) const {
+    if (explicitDir == "__off__") return {};
     if (!explicitDir.empty()) return explicitDir;
     if (!dirs.preferDeepLearning || dirs.modelsRoot.empty()) return {};
     std::string cand = dirs.modelsRoot;
@@ -4074,7 +4151,14 @@ std::vector<TableResult> Recognizer::Impl::runImage(
   AppliedPreprocess applied =
       applyConfiguredPreprocessing(orientedIn, dirs.enhance, isPdfPage, pageProgress,
                                    autoSensePreprocess);
-  cv::Mat pageBgr = suppressTableInterference(applied.image, nullptr, applied.info.watermarkRemoved);
+  PreprocessInfo supInfo{};
+  cv::Mat pageBgr =
+      suppressTableInterference(applied.image, &supInfo, applied.info.watermarkRemoved);
+  if (supInfo.watermarkRemoved || supInfo.redStampRemoved) {
+    TR_LOG_INFO("preprocess", "suppress_interference wm=%d stamp=%d %dx%d",
+                supInfo.watermarkRemoved ? 1 : 0, supInfo.redStampRemoved ? 1 : 0, pageBgr.cols,
+                pageBgr.rows);
+  }
 
   std::vector<std::vector<cv::Point>> pageOrientPolys;
   bool pageHasOrientPolys = false;
@@ -4185,6 +4269,7 @@ std::vector<TableResult> Recognizer::Impl::runImage(
   // Splits multi-table pages in neural reading order and trims heavy surrounding
   // margins/photos/prose. Tightly cropped single tables pass through untouched.
   std::vector<cv::Mat> layoutCrops;
+  std::vector<cv::Rect> layoutCropRects;
   const std::string effLayoutDir = !dirs.layoutDet.empty()
                                        ? dirs.layoutDet
                                        : resolveEffectiveDir("", "PP-DocLayoutV4", true);
@@ -4213,19 +4298,25 @@ std::vector<TableResult> Recognizer::Impl::runImage(
       const double frac = pageArea > 0.0 ? (bw * bh) / pageArea : 0.0;
       if (bw >= 40.0 && bh >= 40.0 && frac >= 0.03) validTables.push_back(t);
     }
-    auto cropWithPad = [&](const Box& b, int pad) -> cv::Mat {
+    auto cropWithPad = [&](const Box& b, int pad, cv::Rect* rectOut) -> cv::Mat {
       const int x1 = std::max(0, (int)std::floor(b.x1) - pad);
       const int y1 = std::max(0, (int)std::floor(b.y1) - pad);
       const int x2 = std::min(pageBgr.cols, (int)std::ceil(b.x2) + pad);
       const int y2 = std::min(pageBgr.rows, (int)std::ceil(b.y2) + pad);
       if (x2 - x1 < 16 || y2 - y1 < 16) return {};
-      return pageBgr(cv::Rect(x1, y1, x2 - x1, y2 - y1)).clone();
+      const cv::Rect rc(x1, y1, x2 - x1, y2 - y1);
+      if (rectOut) *rectOut = rc;
+      return pageBgr(rc).clone();
     };
     if (validTables.size() >= 2) {
       TR_LOG_INFO("layout", "detected %zu tables -> multi-table split", validTables.size());
       for (const auto& t : validTables) {
-        cv::Mat c = cropWithPad(t.box, 8);
-        if (!c.empty()) layoutCrops.push_back(std::move(c));
+        cv::Rect rc;
+        cv::Mat c = cropWithPad(t.box, 8, &rc);
+        if (!c.empty()) {
+          layoutCrops.push_back(std::move(c));
+          layoutCropRects.push_back(rc);
+        }
       }
     } else if (validTables.size() == 1) {
       const Box& b = validTables[0].box;
@@ -4253,8 +4344,12 @@ std::vector<TableResult> Recognizer::Impl::runImage(
         TR_LOG_INFO("layout",
                     "detected 1 table area=%.3f score=%.3f (distractor=%d compact=%d) -> cropping",
                     frac, validTables[0].score, (int)hasPageDistractor, (int)highConfCompactTable);
-        cv::Mat c = cropWithPad(b, 8);
-        if (!c.empty()) layoutCrops.push_back(std::move(c));
+        cv::Rect rc;
+        cv::Mat c = cropWithPad(b, 8, &rc);
+        if (!c.empty()) {
+          layoutCrops.push_back(std::move(c));
+          layoutCropRects.push_back(rc);
+        }
       }
     }
   }
@@ -4543,29 +4638,122 @@ std::vector<TableResult> Recognizer::Impl::runImage(
     runOcrBranch(ocrSerialReport);
     checkCancel(cancel);
   }
-  // Tiny-image 2x upsample OCR rescue: when a table crop is very narrow or short
-  // (< 180 px on its shorter edge) and DBNet missed almost all text (< 6 boxes),
-  // retry OCR on a 2x bicubic upsample and map boxes back to original coordinates.
-  if (!dirs.useCloudOcr && !dirs.useTencentOcr && ocr &&
-      std::min(bgr.rows, bgr.cols) < 180 && std::max(bgr.rows, bgr.cols) >= 60) {
-    int nonEmptyTiny = 0, charsTiny = 0;
+  // Low-res / micro-font 2x upsample + ink-contrast OCR rescue:
+  // On compact low-DPI table captures (e.g. PubTabNet/FinTabNet crops, WeChat thumbnails,
+  // 72-96 DPI web/PDF screenshots with 6-11px anti-aliased light-gray glyphs), DBNet and
+  // small_rec drop or garble tiny numbers/symbols. When the initial OCR pass reports
+  // micro-font heights with depressed confidence (or near-empty output on tiny crops),
+  // retry OCR on a 2x bicubic upsample (with gentle gamma ink darkening on bright paper)
+  // and keep it only when score-weighted text fidelity strictly improves.
+  if (!dirs.useCloudOcr && !dirs.useTencentOcr && ocr) {
+    const int minSide = std::min(bgr.rows, bgr.cols);
+    const int maxSide = std::max(bgr.rows, bgr.cols);
+    int nonEmptyBase = 0, charsBase = 0, lowConfBase = 0;
+    double scoreSumBase = 0.0, weightedCharsBase = 0.0;
+    std::vector<double> boxHeights;
+    boxHeights.reserve(ocrBoxes.size());
     for (const auto& b : ocrBoxes) {
+      const double bh = b.rect.y2 - b.rect.y1;
+      if (bh > 1.0) boxHeights.push_back(bh);
       if (!b.text.empty()) {
-        ++nonEmptyTiny;
-        charsTiny += (int)b.text.size();
+        ++nonEmptyBase;
+        charsBase += (int)b.text.size();
+        scoreSumBase += b.score;
+        weightedCharsBase += (double)b.text.size() * std::clamp(b.score, 0.1, 1.0);
+        if (b.score < 0.88) ++lowConfBase;
       }
     }
-    if (nonEmptyTiny < 6) {
+    double medianBoxH = 0.0;
+    if (!boxHeights.empty()) {
+      std::sort(boxHeights.begin(), boxHeights.end());
+      medianBoxH = boxHeights[boxHeights.size() / 2];
+    }
+    const double meanScoreBase = nonEmptyBase > 0 ? (scoreSumBase / (double)nonEmptyBase) : 0.0;
+    const double lowConfRatio = nonEmptyBase > 0 ? ((double)lowConfBase / (double)nonEmptyBase) : 1.0;
+
+    const bool origTiny = (minSide < 180 && maxSide >= 60 && nonEmptyBase < 6);
+    const bool microLowRes =
+        (minSide <= 680 && maxSide <= 1050 && maxSide >= 80 && medianBoxH > 0.0 &&
+         ((medianBoxH <= 14.5 && (meanScoreBase < 0.93 || lowConfRatio >= 0.12 || nonEmptyBase < 6)) ||
+          (medianBoxH <= 16.5 && (meanScoreBase < 0.88 || lowConfRatio >= 0.22))));
+    if (origTiny || microLowRes) {
       cv::Mat up;
-      if (!dirs.preferDeepLearning || !tryNeuralSuperRes(bgr, 2.0, up)) {
+      if (origTiny && dirs.preferDeepLearning && tryNeuralSuperRes(bgr, 2.0, up) && !up.empty()) {
+        // RealESRGAN 2x succeeded for tiny crop.
+      } else {
         cv::resize(bgr, up, cv::Size(bgr.cols * 2, bgr.rows * 2), 0.0, 0.0, cv::INTER_CUBIC);
+        // On light-background low-DPI tables, thin anti-aliased strokes wash out to light
+        // gray (~130-185). Apply gentle gamma ink darkening while preserving white paper.
+        cv::Mat grayProbe;
+        cv::cvtColor(bgr, grayProbe, cv::COLOR_BGR2GRAY);
+        const int bgLuma = wired_detail::estimateGridContrastProfile(grayProbe).bgLuminance;
+        const cv::Scalar bgrMean = cv::mean(bgr);
+        if (bgLuma >= 200) {
+          static const std::array<uchar, 256> kInkLut = []() {
+            std::array<uchar, 256> lut{};
+            for (int v = 0; v < 256; ++v) {
+              const double t = (double)v / 255.0;
+              lut[(size_t)v] = (uchar)std::clamp((int)std::lround(std::pow(t, 2.2) * 255.0), 0, 255);
+            }
+            return lut;
+          }();
+          const int rowBytes = up.cols * up.channels();
+          for (int y = 0; y < up.rows; ++y) {
+            uchar* rowPtr = up.ptr<uchar>(y);
+            for (int i = 0; i < rowBytes; ++i) rowPtr[i] = kInkLut[rowPtr[i]];
+          }
+        }
+        const cv::Scalar upMean = cv::mean(up);
+        TR_LOG_DEBUG("recognizer",
+                     "lowres_up_mat %dx%d bgLuma=%d bgrMean=%.1f upMean=%.1f",
+                     up.cols, up.rows, bgLuma, bgrMean[0], upMean[0]);
       }
       OcrPipeline::RunOptions upOpt;
       upOpt.deferRecRelease = true;
-      auto upBoxes = ocr->run(up, nullptr, cancel, nullptr, upOpt);
-      int charsUp = 0;
-      for (const auto& b : upBoxes) charsUp += (int)b.text.size();
-      if (charsUp >= std::max(charsTiny + 4, (int)(charsTiny * 1.40))) {
+      const bool colorRulesUp = effColorRules;
+      const GridSensitivity gridSensUp = effGridSens;
+      OcrPipeline::PolyRefiner splitAtRulesUp =
+          [colorRulesUp, gridSensUp](const cv::Mat& img,
+                                     const std::vector<std::vector<cv::Point>>& polys) {
+            return wired_detail::splitPolygonsAtGridRules(img, polys, colorRulesUp, gridSensUp);
+          };
+      // Avoid textline_ori flipping symmetric tiny numeric tokens during upright 2x rescue.
+      const std::string savedTlo =
+          resolveEffectiveDir(dirs.textlineOri, "PP-LCNet_x1_0_textline_ori", true);
+      if (microLowRes && !savedTlo.empty()) ocr->setTextlineOriDir("");
+      auto upBoxes = ocr->run(up, nullptr, cancel, origTiny ? nullptr : splitAtRulesUp, upOpt);
+      if (microLowRes && !savedTlo.empty() && dirs.preferDeepLearning &&
+          ensureOptionalModel(savedTlo, "textline_ori", cancel, /*requireYml=*/true)) {
+        ocr->setTextlineOriDir(savedTlo);
+      }
+      int nonEmptyUp = 0, charsUp = 0;
+      double scoreSumUp = 0.0, weightedCharsUp = 0.0;
+      for (const auto& b : upBoxes) {
+        if (!b.text.empty()) {
+          ++nonEmptyUp;
+          charsUp += (int)b.text.size();
+          scoreSumUp += b.score;
+          weightedCharsUp += (double)b.text.size() * std::clamp(b.score, 0.1, 1.0);
+        }
+      }
+      const double meanScoreUp = nonEmptyUp > 0 ? (scoreSumUp / (double)nonEmptyUp) : 0.0;
+      const bool acceptTiny =
+          origTiny && charsUp >= std::max(charsBase + 4, (int)(charsBase * 1.40));
+      // Avoid Simpson's paradox when base OCR dropped hard tiny cells (inflating base
+      // mean score): prefer score-weighted total characters once meanScoreUp is healthy.
+      const bool acceptMicro =
+          microLowRes && nonEmptyUp >= std::max(4, (int)(nonEmptyBase * 0.85)) &&
+          meanScoreUp >= 0.78 &&
+          ((weightedCharsUp >= weightedCharsBase * 1.10) ||
+           (weightedCharsUp >= weightedCharsBase * 1.04 && meanScoreUp >= meanScoreBase - 0.02) ||
+           (meanScoreUp >= meanScoreBase + 0.035 && charsUp >= (int)(charsBase * 0.92)));
+      TR_LOG_DEBUG("recognizer",
+                   "lowres_upsample_probe accept=%d %dx%d medH=%.1f boxes %d->%d chars %d->%d "
+                   "wchars %.1f->%.1f score %.3f->%.3f",
+                   (acceptTiny || acceptMicro) ? 1 : 0, bgr.cols, bgr.rows, medianBoxH,
+                   nonEmptyBase, nonEmptyUp, charsBase, charsUp, weightedCharsBase,
+                   weightedCharsUp, meanScoreBase, meanScoreUp);
+      if (acceptTiny || acceptMicro) {
         for (auto& b : upBoxes) {
           b.rect.x1 *= 0.5;
           b.rect.y1 *= 0.5;
@@ -4576,8 +4764,10 @@ std::vector<TableResult> Recognizer::Impl::runImage(
             pt.y = (int)std::lround(pt.y * 0.5);
           }
         }
-        TR_LOG_INFO("recognizer", "tiny_upsample_ocr: %dx%d boxes %d->%zu chars %d->%d",
-                    bgr.cols, bgr.rows, nonEmptyTiny, upBoxes.size(), charsTiny, charsUp);
+        TR_LOG_INFO("recognizer",
+                    "lowres_upsample_ocr: %dx%d medH=%.1f boxes %d->%d chars %d->%d score %.3f->%.3f",
+                    bgr.cols, bgr.rows, medianBoxH, nonEmptyBase, nonEmptyUp, charsBase, charsUp,
+                    meanScoreBase, meanScoreUp);
         ocrBoxes = std::move(upBoxes);
       }
     }
@@ -4803,6 +4993,10 @@ std::vector<TableResult> Recognizer::Impl::runImage(
                                                      effColorRules,
                                                      wired_detail::MaskTier::Standard, nullptr,
                                                      /*suppressDarkHalo=*/true);
+          cv::Mat evalGray;
+          cv::cvtColor(evalBgr, evalGray, cv::COLOR_BGR2GRAY);
+          wired_detail::sanitizeHorizontalMaskAgainstOcrText(evalBgr, evalGray, &evalHMask,
+                                                             evalVMask, *evalOcrPtr);
         }
         evalPrepared = true;
       }
@@ -5047,7 +5241,7 @@ std::vector<TableResult> Recognizer::Impl::runImage(
           outerRows >= (int)(ocrRows * 0.85);
       bool triggerWide = (!neuralHealthy && outerCols >= 5 && bgr.cols > 1600);
       bool use2xUpsample = false;
-      if (!triggerWide && rowsPlausible && bgr.cols >= 320 && bgr.cols <= 1600) {
+      if (!triggerWide && !neuralHealthy && rowsPlausible && bgr.cols >= 320 && bgr.cols <= 1600) {
         const auto denseVLines = detectVerticalGridLines(bgr, effColorRules, effGridSens);
         const int estCols = (int)denseVLines.size() - 1;
         if (estCols >= 10 && estCols >= outerCols + 3 && (bgr.cols / estCols) < 64) {
@@ -5083,14 +5277,7 @@ std::vector<TableResult> Recognizer::Impl::runImage(
               wideSummary.totalChars > baseSummary.ocrTotalChars * 2 + 32) {
             return;
           }
-          if (!improved) {
-            result = std::move(cand);
-            bestSummary = wideSummary;
-            currentIsNeural = false;
-            improved = true;
-          } else {
-            considerCandidate(std::move(cand), tag, /*allowSplitMultiCol=*/true);
-          }
+          considerCandidate(std::move(cand), tag, /*allowSplitMultiCol=*/true);
         };
         if (use2xUpsample) {
           cv::Mat upBgr;
@@ -5675,6 +5862,339 @@ std::vector<TableResult> Recognizer::Impl::runImage(
   }
   normalizeTableColumns(result);
 
+  // Extract commercial-grade per-cell visual styles (fill/font color, bold, per-edge
+  // borders, diagonal slash header), auto horizontal alignment, minimum OCR confidence,
+  // and normalized source-image cell coordinates for rich Excel export & GUI review.
+  if (!bgr.empty() && bgr.type() == CV_8UC3 && !result.grid.empty() && !result.grid[0].empty()) {
+    const int R = static_cast<int>(result.grid.size());
+    const int C = static_cast<int>(result.grid[0].size());
+    const int imgW = bgr.cols, imgH = bgr.rows;
+    const bool hasSpans = static_cast<int>(result.spans.size()) == R &&
+                          static_cast<int>(result.spans[0].size()) == C;
+
+    std::vector<double> colEdges(static_cast<size_t>(C + 1), 0.0);
+    std::vector<double> rowEdges(static_cast<size_t>(R + 1), 0.0);
+    {
+      double sumW = 0.0;
+      if (static_cast<int>(result.colPx.size()) == C) {
+        for (double v : result.colPx) sumW += std::max(1.0, v);
+      }
+      if (sumW > 0.0) {
+        double acc = 0.0;
+        for (int c = 0; c < C; ++c) {
+          colEdges[static_cast<size_t>(c)] = (acc / sumW) * imgW;
+          acc += std::max(1.0, result.colPx[static_cast<size_t>(c)]);
+        }
+        colEdges[static_cast<size_t>(C)] = static_cast<double>(imgW);
+      } else {
+        for (int c = 0; c <= C; ++c)
+          colEdges[static_cast<size_t>(c)] = (static_cast<double>(c) / C) * imgW;
+      }
+
+      double sumH = 0.0;
+      if (static_cast<int>(result.rowPx.size()) == R) {
+        for (double v : result.rowPx) sumH += std::max(1.0, v);
+      }
+      if (sumH > 0.0) {
+        double acc = 0.0;
+        for (int r = 0; r < R; ++r) {
+          rowEdges[static_cast<size_t>(r)] = (acc / sumH) * imgH;
+          acc += std::max(1.0, result.rowPx[static_cast<size_t>(r)]);
+        }
+        rowEdges[static_cast<size_t>(R)] = static_cast<double>(imgH);
+      } else {
+        for (int r = 0; r <= R; ++r)
+          rowEdges[static_cast<size_t>(r)] = (static_cast<double>(r) / R) * imgH;
+      }
+    }
+
+    result.cellStyles.assign(static_cast<size_t>(R),
+                             std::vector<CellVisualStyle>(static_cast<size_t>(C)));
+    result.cellConf.assign(static_cast<size_t>(R), std::vector<float>(static_cast<size_t>(C), -1.0f));
+    result.cellBoxes.assign(static_cast<size_t>(R),
+                            std::vector<CellNormRect>(static_cast<size_t>(C)));
+    const bool fillAutoAligns = result.aligns.empty();
+    if (fillAutoAligns) {
+      result.aligns.assign(static_cast<size_t>(R),
+                           std::vector<CellAlign>(static_cast<size_t>(C), CellAlign::Default));
+    }
+
+    // Align OCR boxes to cells for per-cell confidence, text bbox, and horizontal alignment.
+    const auto boxAssign = table_scorer::detail::alignOcrBoxesToGrid(
+        result, ocrBoxes, imgW, imgH, /*allowSplitMultiColBox=*/true);
+    std::vector<std::vector<std::vector<int>>> cellOcrIdx(
+        static_cast<size_t>(R), std::vector<std::vector<int>>(static_cast<size_t>(C)));
+    for (size_t bi = 0; bi < boxAssign.size() && bi < ocrBoxes.size(); ++bi) {
+      const int ar = boxAssign[bi].first;
+      const int ac = boxAssign[bi].second;
+      if (ar >= 0 && ar < R && ac >= 0 && ac < C) {
+        cellOcrIdx[static_cast<size_t>(ar)][static_cast<size_t>(ac)].push_back(
+            static_cast<int>(bi));
+      }
+    }
+
+    cv::Mat grayVis;
+    cv::cvtColor(bgr, grayVis, cv::COLOR_BGR2GRAY);
+    const int pageBgLuma = wired_detail::estimateGridContrastProfile(grayVis).bgLuminance;
+    const bool isThreeLineOrWireless = (result.tableCls == "wireless_table");
+
+    // Helper: quantize RGB channels to multiples of 8 so subtle JPEG/anti-alias noise
+    // snaps to clean deduplicated Excel fill/font palette entries.
+    auto quantRgb = [](int r, int g, int b) -> uint32_t {
+      auto q = [](int v) -> uint32_t {
+        return static_cast<uint32_t>(std::clamp(((v + 4) / 8) * 8, 0, 255));
+      };
+      return (q(r) << 16) | (q(g) << 8) | q(b);
+    };
+
+    auto edgeHasRule = [&](int x0, int y0, int x1, int y1, bool horiz) -> bool {
+      if (horiz) {
+        const int len = x1 - x0;
+        if (len < 6) return false;
+        const int yLo = std::clamp(y0 - 2, 0, imgH - 1);
+        const int yHi = std::clamp(y0 + 2, 0, imgH - 1);
+        int bestDark = 0;
+        for (int yy = yLo; yy <= yHi; ++yy) {
+          const uchar* gp = grayVis.ptr<uchar>(yy);
+          int dark = 0;
+          for (int x = x0; x < x1; ++x) {
+            if (gp[x] < std::min(220, pageBgLuma - 24)) ++dark;
+          }
+          if (dark > bestDark) bestDark = dark;
+        }
+        return bestDark * 100 >= len * 55;
+      } else {
+        const int len = y1 - y0;
+        if (len < 6) return false;
+        const int xLo = std::clamp(x0 - 2, 0, imgW - 1);
+        const int xHi = std::clamp(x0 + 2, 0, imgW - 1);
+        int bestDark = 0;
+        for (int xx = xLo; xx <= xHi; ++xx) {
+          int dark = 0;
+          for (int y = y0; y < y1; ++y) {
+            if (grayVis.at<uchar>(y, xx) < std::min(220, pageBgLuma - 24)) ++dark;
+          }
+          if (dark > bestDark) bestDark = dark;
+        }
+        return bestDark * 100 >= len * 55;
+      }
+    };
+
+    std::vector<double> inkDensitySamples;
+    std::vector<std::tuple<int, int, double>> cellInkDensity;
+
+    for (int r = 0; r < R; ++r) {
+      for (int c = 0; c < C; ++c) {
+        const CellSpan sp = hasSpans ? result.spans[static_cast<size_t>(r)][static_cast<size_t>(c)]
+                                     : CellSpan{};
+        if (sp.anchorRow >= 0) continue;
+        const int rs = std::max(1, sp.rowspan);
+        const int cs = std::max(1, sp.colspan);
+        const int rEnd = std::min(R, r + rs);
+        const int cEnd = std::min(C, c + cs);
+        const int cx0 = std::clamp(static_cast<int>(std::lround(colEdges[static_cast<size_t>(c)])),
+                                   0, imgW - 1);
+        const int cx1 = std::clamp(
+            static_cast<int>(std::lround(colEdges[static_cast<size_t>(cEnd)])), cx0 + 1, imgW);
+        const int cy0 = std::clamp(static_cast<int>(std::lround(rowEdges[static_cast<size_t>(r)])),
+                                   0, imgH - 1);
+        const int cy1 = std::clamp(
+            static_cast<int>(std::lround(rowEdges[static_cast<size_t>(rEnd)])), cy0 + 1, imgH);
+
+        CellNormRect nr;
+        nr.x0 = static_cast<float>(cx0) / static_cast<float>(imgW);
+        nr.y0 = static_cast<float>(cy0) / static_cast<float>(imgH);
+        nr.x1 = static_cast<float>(cx1) / static_cast<float>(imgW);
+        nr.y1 = static_cast<float>(cy1) / static_cast<float>(imgH);
+        result.cellBoxes[static_cast<size_t>(r)][static_cast<size_t>(c)] = nr;
+
+        // 1) Per-cell OCR confidence & auto horizontal alignment.
+        const auto& bIdxs = cellOcrIdx[static_cast<size_t>(r)][static_cast<size_t>(c)];
+        double txtMinX = 1e9, txtMaxX = -1e9, txtMinY = 1e9, txtMaxY = -1e9;
+        if (!bIdxs.empty()) {
+          float minConf = 1.0f;
+          for (int bi : bIdxs) {
+            const auto& ob = ocrBoxes[static_cast<size_t>(bi)];
+            minConf = std::min(minConf, static_cast<float>(ob.score));
+            txtMinX = std::min(txtMinX, ob.rect.x1);
+            txtMaxX = std::max(txtMaxX, ob.rect.x2);
+            txtMinY = std::min(txtMinY, ob.rect.y1);
+            txtMaxY = std::max(txtMaxY, ob.rect.y2);
+          }
+          result.cellConf[static_cast<size_t>(r)][static_cast<size_t>(c)] = minConf;
+
+          if (fillAutoAligns && txtMaxX > txtMinX) {
+            const double cellW = static_cast<double>(cx1 - cx0);
+            const double txtW = txtMaxX - txtMinX;
+            if (cellW >= 24.0 && txtW < cellW * 0.78) {
+              const double dl = std::max(0.0, txtMinX - static_cast<double>(cx0));
+              const double dr = std::max(0.0, static_cast<double>(cx1) - txtMaxX);
+              if (std::abs(dl - dr) <= cellW * 0.14 && dl >= cellW * 0.10) {
+                result.aligns[static_cast<size_t>(r)][static_cast<size_t>(c)] = CellAlign::Center;
+              } else if (dr <= cellW * 0.18 && dl > dr * 1.85 && dl >= cellW * 0.18) {
+                result.aligns[static_cast<size_t>(r)][static_cast<size_t>(c)] = CellAlign::Right;
+              } else if (dl <= cellW * 0.18 && dr > dl * 1.85 && dr >= cellW * 0.18) {
+                result.aligns[static_cast<size_t>(r)][static_cast<size_t>(c)] = CellAlign::Left;
+              }
+            }
+          }
+        }
+
+        // 2) Background fill RGB (median of border-inset non-text pixels).
+        CellVisualStyle st;
+        const int cw = cx1 - cx0, ch = cy1 - cy0;
+        const int padX = std::clamp(cw / 10, 2, 8);
+        const int padY = std::clamp(ch / 10, 2, 6);
+        const int ix0 = cx0 + padX, ix1 = cx1 - padX;
+        const int iy0 = cy0 + padY, iy1 = cy1 - padY;
+        int bgR = 255, bgG = 255, bgB = 255;
+        if (ix1 > ix0 + 2 && iy1 > iy0 + 2) {
+          std::vector<int> rsV, gsV, bsV;
+          const int stepY = std::max(1, (iy1 - iy0) / 10);
+          const int stepX = std::max(1, (ix1 - ix0) / 14);
+          for (int y = iy0; y < iy1; y += stepY) {
+            const uchar* rowPtr = bgr.ptr<uchar>(y);
+            for (int x = ix0; x < ix1; x += stepX) {
+              // Skip interior of matched OCR text boxes when enough margin exists.
+              if (txtMaxX > txtMinX && x >= txtMinX && x <= txtMaxX &&
+                  y >= txtMinY && y <= txtMaxY) {
+                continue;
+              }
+              bsV.push_back(rowPtr[3 * x]);
+              gsV.push_back(rowPtr[3 * x + 1]);
+              rsV.push_back(rowPtr[3 * x + 2]);
+            }
+          }
+          if (rsV.size() < 8) {
+            // Fallback: sample border ring around the cell interior.
+            for (int x = ix0; x < ix1; x += stepX) {
+              const uchar* topP = bgr.ptr<uchar>(iy0);
+              const uchar* botP = bgr.ptr<uchar>(iy1 - 1);
+              bsV.push_back(topP[3 * x]); gsV.push_back(topP[3 * x + 1]); rsV.push_back(topP[3 * x + 2]);
+              bsV.push_back(botP[3 * x]); gsV.push_back(botP[3 * x + 1]); rsV.push_back(botP[3 * x + 2]);
+            }
+          }
+          if (rsV.size() >= 6) {
+            std::sort(rsV.begin(), rsV.end());
+            std::sort(gsV.begin(), gsV.end());
+            std::sort(bsV.begin(), bsV.end());
+            bgR = rsV[rsV.size() / 2];
+            bgG = gsV[gsV.size() / 2];
+            bgB = bsV[bsV.size() / 2];
+            const int minC = std::min({bgR, bgG, bgB});
+            const int maxC = std::max({bgR, bgG, bgB});
+            const int sat = maxC - minC;
+            const int distFromWhite = (255 - bgR) + (255 - bgG) + (255 - bgB);
+            if ((distFromWhite >= 36 && minC <= 238) || (sat >= 16 && minC <= 242)) {
+              st.hasFill = true;
+              st.fillRgb = quantRgb(bgR, bgG, bgB);
+            }
+          }
+        }
+
+        // 3) Foreground ink color & stroke density (for colored text & bold inference).
+        if (!result.grid[static_cast<size_t>(r)][static_cast<size_t>(c)].empty() &&
+            txtMaxX > txtMinX && txtMaxY > txtMinY) {
+          const int tx0 = std::clamp(static_cast<int>(std::floor(txtMinX)), cx0, cx1 - 1);
+          const int tx1 = std::clamp(static_cast<int>(std::ceil(txtMaxX)), tx0 + 1, cx1);
+          const int ty0 = std::clamp(static_cast<int>(std::floor(txtMinY)), cy0, cy1 - 1);
+          const int ty1 = std::clamp(static_cast<int>(std::ceil(txtMaxY)), ty0 + 1, cy1);
+          const int bgLuma = (bgR * 299 + bgG * 587 + bgB * 114) / 1000;
+          long long inkR = 0, inkG = 0, inkB = 0;
+          int inkCnt = 0, totCnt = 0;
+          const int stepY = std::max(1, (ty1 - ty0) / 12);
+          const int stepX = std::max(1, (tx1 - tx0) / 24);
+          for (int y = ty0; y < ty1; y += stepY) {
+            const uchar* rowPtr = bgr.ptr<uchar>(y);
+            for (int x = tx0; x < tx1; x += stepX) {
+              ++totCnt;
+              const int pb = rowPtr[3 * x], pg = rowPtr[3 * x + 1], pr = rowPtr[3 * x + 2];
+              const int dist = std::abs(pr - bgR) + std::abs(pg - bgG) + std::abs(pb - bgB);
+              if (dist >= 110) {
+                inkR += pr;
+                inkG += pg;
+                inkB += pb;
+                ++inkCnt;
+              }
+            }
+          }
+          if (inkCnt >= 6 && totCnt > 0) {
+            const int mR = static_cast<int>(inkR / inkCnt);
+            const int mG = static_cast<int>(inkG / inkCnt);
+            const int mB = static_cast<int>(inkB / inkCnt);
+            const int inkLuma = (mR * 299 + mG * 587 + mB * 114) / 1000;
+            const bool lightOnDark = (bgLuma < 125 && inkLuma > 180);
+            const bool redInk = (mR - std::max(mG, mB) >= 48 && mR >= 120);
+            const bool blueInk = (mB - std::max(mR, mG) >= 48 && mB >= 110);
+            const bool greenInk = (mG - std::max(mR, mB) >= 42 && mG >= 95);
+            if (lightOnDark) {
+              st.hasFontColor = true;
+              st.fontRgb = 0xFFFFFFu;
+            } else if (redInk || blueInk || greenInk) {
+              st.hasFontColor = true;
+              st.fontRgb = quantRgb(mR, mG, mB);
+            }
+            const double density = static_cast<double>(inkCnt) / static_cast<double>(totCnt);
+            if (r > 0) inkDensitySamples.push_back(density);
+            cellInkDensity.push_back({r, c, density});
+          }
+        }
+
+        // 4) Per-edge border fidelity (preserves three-line academic / horizontal-only
+        //    tables cleanly) + diagonal slash header probe on cell (0,0).
+        if (isThreeLineOrWireless) {
+          uint8_t bm = 0;
+          if (edgeHasRule(cx0, cy0, cx1, cy0, true)) bm |= 0x01u;  // top
+          if (edgeHasRule(cx0, cy1 - 1, cx1, cy1 - 1, true)) bm |= 0x04u;  // bottom
+          if (edgeHasRule(cx0, cy0, cx0, cy1, false)) bm |= 0x08u;  // left
+          if (edgeHasRule(cx1 - 1, cy0, cx1 - 1, cy1, false)) bm |= 0x02u;  // right
+          st.hasExplicitBorders = true;
+          st.borderMask = bm;
+        } else {
+          st.hasExplicitBorders = true;
+          st.borderMask = 0x0Fu;
+        }
+
+        // Diagonal slash header detection on top-left header cell (0, 0).
+        if (r == 0 && c == 0 && cw >= 32 && ch >= 22) {
+          const int steps = std::min(cw, ch);
+          int diagHits = 0;
+          const int thresh = std::min(190, pageBgLuma - 35);
+          for (int k = 3; k < steps - 3; ++k) {
+            const double t = static_cast<double>(k) / static_cast<double>(steps);
+            const int x = cx0 + static_cast<int>(std::lround(t * (cw - 1)));
+            const int y = cy0 + static_cast<int>(std::lround(t * (ch - 1)));
+            bool dark = false;
+            for (int dy = -1; dy <= 1 && !dark; ++dy) {
+              for (int dx = -1; dx <= 1 && !dark; ++dx) {
+                const int yy = std::clamp(y + dy, 0, imgH - 1);
+                const int xx = std::clamp(x + dx, 0, imgW - 1);
+                if (grayVis.at<uchar>(yy, xx) < thresh) dark = true;
+              }
+            }
+            if (dark) ++diagHits;
+          }
+          if (steps > 8 && diagHits * 100 >= (steps - 6) * 72) {
+            st.borderMask |= 0x10u;  // diagonalDown
+          }
+        }
+
+        result.cellStyles[static_cast<size_t>(r)][static_cast<size_t>(c)] = st;
+      }
+    }
+
+    // Mark bold cells whose ink density significantly exceeds the body median.
+    if (inkDensitySamples.size() >= 6) {
+      std::sort(inkDensitySamples.begin(), inkDensitySamples.end());
+      const double medDens = inkDensitySamples[inkDensitySamples.size() / 2];
+      for (const auto& [rr, cc, dens] : cellInkDensity) {
+        if (rr == 0 || (medDens > 0.05 && dens >= medDens * 1.42 && dens >= 0.24)) {
+          result.cellStyles[static_cast<size_t>(rr)][static_cast<size_t>(cc)].bold = true;
+        }
+      }
+    }
+  }
+
     result.preprocessMode = applied.modeLabel;
     result.preprocessDetail = applied.modeDetail;
     if (result.engineUsed.empty()) {
@@ -5687,6 +6207,23 @@ std::vector<TableResult> Recognizer::Impl::runImage(
       }
     }
     return result;
+  };
+
+  auto remapCellBoxesToPage = [&](TableResult& tr, const cv::Rect& cropRc) {
+    if (pageBgr.cols <= 0 || pageBgr.rows <= 0 || cropRc.width <= 0 || cropRc.height <= 0) return;
+    const float sx = static_cast<float>(cropRc.width) / static_cast<float>(pageBgr.cols);
+    const float sy = static_cast<float>(cropRc.height) / static_cast<float>(pageBgr.rows);
+    const float ox = static_cast<float>(cropRc.x) / static_cast<float>(pageBgr.cols);
+    const float oy = static_cast<float>(cropRc.y) / static_cast<float>(pageBgr.rows);
+    for (auto& row : tr.cellBoxes) {
+      for (auto& nb : row) {
+        if (!nb.valid()) continue;
+        nb.x0 = std::clamp(ox + nb.x0 * sx, 0.0f, 1.0f);
+        nb.y0 = std::clamp(oy + nb.y0 * sy, 0.0f, 1.0f);
+        nb.x1 = std::clamp(ox + nb.x1 * sx, 0.0f, 1.0f);
+        nb.y1 = std::clamp(oy + nb.y1 * sy, 0.0f, 1.0f);
+      }
+    }
   };
 
   std::vector<TableResult> out;
@@ -5704,6 +6241,7 @@ std::vector<TableResult> Recognizer::Impl::runImage(
       };
       TableResult tr = runSingleTable(layoutCrops[(size_t)ti], false, {}, false, subProg);
       if (!tr.grid.empty()) {
+        if ((size_t)ti < layoutCropRects.size()) remapCellBoxesToPage(tr, layoutCropRects[(size_t)ti]);
         tr.sheetName = "Table " + std::to_string((int)out.size() + 1);
         out.push_back(std::move(tr));
       }
@@ -5713,7 +6251,9 @@ std::vector<TableResult> Recognizer::Impl::runImage(
                                    pageHasOrientPolys, pageProgress));
     }
   } else if (layoutCrops.size() == 1) {
-    out.push_back(runSingleTable(layoutCrops[0], false, {}, false, pageProgress));
+    TableResult tr = runSingleTable(layoutCrops[0], false, {}, false, pageProgress);
+    if (!layoutCropRects.empty()) remapCellBoxesToPage(tr, layoutCropRects[0]);
+    out.push_back(std::move(tr));
   } else {
     out.push_back(runSingleTable(pageBgr, pageGeomPreserved, std::move(pageOrientPolys),
                                  pageHasOrientPolys, pageProgress));

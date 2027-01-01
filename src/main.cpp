@@ -49,7 +49,9 @@ struct Args {
   std::string models;
   std::string cloud;    // PP-OCRv6 / PP-OCRv5; empty = local det+rec
   std::string tencent;  // v1 / v2 / v3; empty = not Tencent
-  bool styled = false;          // smart numeric types + borders/header shading
+  bool styled = false;            // smart numeric/date/currency types + source styles + freeze/print
+  bool verifySums = false;        // detect subtotal/total rows, emit =SUM(...) & flag mismatches
+  bool highlightLowConf = false;  // highlight low-confidence (< 0.85) cells in exported .xlsx
   tr::EnhanceOptions enhance;   // granular capture enhancements (all off by default)
   std::string watermarkFilter;  // post-OCR watermark text filter rules
   std::string preprocessMode;   // auto | clean | dark | scan | photo | watermark | color | manual
@@ -100,6 +102,8 @@ Args parseArgs(int argc, char** argv) {
     else if (s == "--cloud" && i + 1 < argc) a.cloud = argv[++i];
     else if (s == "--tencent" && i + 1 < argc) a.tencent = argv[++i];
     else if (s == "--styled") a.styled = true;
+    else if (s == "--verify-sums") a.verifySums = true;
+    else if (s == "--highlight-low-conf") a.highlightLowConf = true;
     else if (s == "--enhance") a.enhance = tr::EnhanceOptions::allEnabled();
     else if (s == "--enhance-crop") a.enhance.cropMargins = true;
     else if (s == "--enhance-chrome") a.enhance.stripWindowChrome = true;
@@ -258,7 +262,7 @@ void printUsage(FILE* stream) {
                "usage: Snap2Excel-PP-cli <image-or-pdf>... [--models <dir>] "
                "[--out out.xlsx | --out-dir <dir>] [--list <file>] [--doc [--no-editable-charts]] "
                "[--cloud PP-OCRv6|PP-OCRv5] [--tencent v1|v2|v3] "
-               "[--algorithm auto|self|mineru|standard|advanced] [--styled] "
+               "[--algorithm auto|self|mineru|standard|advanced] [--styled] [--verify-sums] [--highlight-low-conf] "
                "[--ocr-device auto|gpu|cpu] [--ocr-gpu-id <n>] "
                "[--vlm-device auto|gpu|cpu] [--vlm-model <gguf>] [--vlm-mmproj <gguf>] "
                "[--vlm-gpu-layers <n>] [--vlm-threads <n>] [--vlm-url <url>] [--llama-dir <dir>] "
@@ -528,30 +532,44 @@ int main(int argc, char** argv) {
       if (args.useUvdoc) {
         const std::string p = joinPath(args.models, "UVDoc");
         if (hasModelReady(p)) dirs.uvdoc = p;
+      } else {
+        dirs.uvdoc = "__off__";
       }
       if (args.useTextlineOri) {
         const std::string p = joinPath(args.models, "PP-LCNet_x1_0_textline_ori");
         if (args.autoDownload || hasModelReady(p)) dirs.textlineOri = p;
+      } else {
+        dirs.textlineOri = "__off__";
       }
       if (args.useWiredLineSeg) {
         const std::string p = joinPath(args.models, "WiredLineUNet");
         if (args.autoDownload || hasOnnxOnly(p)) dirs.wiredLineSeg = p;
+      } else {
+        dirs.wiredLineSeg = "__off__";
       }
       if (args.useSuperRes) {
         const std::string p = joinPath(args.models, "RealESRGAN_x4v3");
         if (hasOnnxOnly(p)) dirs.superRes = p;
+      } else {
+        dirs.superRes = "__off__";
       }
       if (args.useWatermarkDet) {
         const std::string p = joinPath(args.models, "WatermarkDet_YOLO11");
         if (hasOnnxOnly(p)) dirs.watermarkDet = p;
+      } else {
+        dirs.watermarkDet = "__off__";
       }
       if (args.useLama) {
         const std::string p = joinPath(args.models, "LaMa");
         if (hasOnnxOnly(p)) dirs.lama = p;
+      } else {
+        dirs.lama = "__off__";
       }
       if (args.useFormulaRec) {
         const std::string p = joinPath(args.models, "PP-FormulaNet_plus-M");
         if (hasModelReady(p)) dirs.formulaRec = p;
+      } else {
+        dirs.formulaRec = "__off__";
       }
     }
     if (!args.highAccRec.empty()) {
@@ -771,7 +789,15 @@ int main(int argc, char** argv) {
       const auto tEnd = std::chrono::steady_clock::now();
       if (results.empty()) throw std::runtime_error("未识别出表格内容");
 
-      const tr::XlsxOptions xlsxOpt{args.styled, args.styled};
+      tr::XlsxOptions xlsxOpt;
+      xlsxOpt.smartTypes = args.styled || args.verifySums;
+      xlsxOpt.visualStyle = args.styled;
+      xlsxOpt.verifySums = args.verifySums;
+      xlsxOpt.highlightLowConf = args.highlightLowConf;
+      xlsxOpt.freezeHeader = args.styled;
+      xlsxOpt.printFitWidth = args.styled;
+      const bool emitRichMeta =
+          xlsxOpt.visualStyle || xlsxOpt.verifySums || xlsxOpt.highlightLowConf;
       std::vector<tr::SheetLayout> layouts;
       layouts.reserve(results.size());
       std::vector<tr::SheetSpec> sheets;
@@ -784,7 +810,17 @@ int main(int argc, char** argv) {
             !results[ti].sheetName.empty()
                 ? results[ti].sheetName
                 : (results.size() == 1 ? std::string("Sheet1") : "Sheet" + std::to_string(ti + 1));
-        sheets.push_back(tr::SheetSpec{name, &results[ti].grid, &results[ti].spans, &layouts[ti]});
+        tr::SheetSpec spec;
+        spec.name = name;
+        spec.rows = &results[ti].grid;
+        spec.spans = &results[ti].spans;
+        spec.layout = &layouts[ti];
+        if (emitRichMeta) {
+          spec.aligns = results[ti].aligns.empty() ? nullptr : &results[ti].aligns;
+          spec.cellStyles = results[ti].cellStyles.empty() ? nullptr : &results[ti].cellStyles;
+          spec.cellConf = results[ti].cellConf.empty() ? nullptr : &results[ti].cellConf;
+        }
+        sheets.push_back(spec);
       }
       tr::writeTablesByExtension(outPath, sheets, xlsxOpt);
 

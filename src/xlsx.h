@@ -310,8 +310,12 @@ struct SheetLayout {
 // Optional formatting upgrades for user-facing exports. Defaults stay false so
 // Golden Test cell-by-cell string comparison remains bit-compatible.
 struct XlsxOptions {
-  bool smartTypes = false;   // write numbers/percentages/amounts as native numeric cells
-  bool visualStyle = false;  // thin borders, shaded bold header row, alignment & wrapping
+  bool smartTypes = false;        // native numbers, preserved currencies, accounting negatives, %, dates
+  bool visualStyle = false;       // source fills/font colors/bold/per-edge & diagonal borders/alignment/wrapping
+  bool verifySums = false;        // detect subtotal/total rows, emit =SUM(...) on exact match, flag mismatches
+  bool highlightLowConf = false;  // softly highlight low-confidence (< 0.85) cells for review
+  bool freezeHeader = false;      // freeze top header row(s) via <pane state="frozen"/>
+  bool printFitWidth = false;     // fit-to-1-page-wide & auto-landscape print setup
 };
 // One worksheet for the multi-sheet writer. Pointers must outlive the call.
 struct SheetSpec {
@@ -320,19 +324,122 @@ struct SheetSpec {
   const std::vector<std::vector<CellSpan>>* spans = nullptr;
   const SheetLayout* layout = nullptr;
   const std::vector<std::vector<CellAlign>>* aligns = nullptr;
+  const std::vector<std::vector<CellVisualStyle>>* cellStyles = nullptr;
+  const std::vector<std::vector<float>>* cellConf = nullptr;
 };
 
 namespace xlsx_detail {
+
+enum class CurrencyKind : uint8_t {
+  None = 0,
+  Cny = 1,  // ¥ / ￥
+  Usd = 2,  // $ / US$
+  Eur = 3,  // €
+  Gbp = 4,  // £
+  Hkd = 5,  // HK$
+};
 
 struct ParsedNumber {
   bool ok = false;
   double value = 0.0;
   bool isPercent = false;
   bool hasCommaOrCurrency = false;
+  bool isDate = false;
+  bool isAccountingNeg = false;
+  bool hasDecimals = false;
+  CurrencyKind currency = CurrencyKind::None;
 };
 
-// Recognizes plain integers, decimals, percentages, and comma/currency amounts while
-// keeping leading-zero codes (e.g. "00123") and >=12-digit IDs as text.
+// Civil date (Y-M-D) -> days since 1970-01-01 (Howard Hinnant algorithm).
+inline int64_t daysFromCivil(int y, int m, int d) {
+  y -= (m <= 2) ? 1 : 0;
+  const int era = (y >= 0 ? y : y - 399) / 400;
+  const unsigned yoe = static_cast<unsigned>(y - era * 400);
+  const unsigned doy = (153u * static_cast<unsigned>(m + (m > 2 ? -3 : 9)) + 2u) / 5u +
+                       static_cast<unsigned>(d) - 1u;
+  const unsigned doe = yoe * 365u + yoe / 4u - yoe / 100u + doy;
+  return static_cast<int64_t>(era) * 146097 + static_cast<int64_t>(doe) - 719468;
+}
+
+inline bool isLeapYear(int y) {
+  return (y % 4 == 0 && y % 100 != 0) || (y % 400 == 0);
+}
+
+inline bool tryParseExcelDate(const std::string& s, double& serialOut) {
+  if (s.size() < 8 || s.size() > 20) return false;
+  int y = 0, m = 0, d = 0;
+  bool parsed = false;
+
+  // Format 1: YYYY-M-D, YYYY/M/D, YYYY.M.D (must have 4-digit year and matching separator).
+  if (s.size() <= 10 && s[0] >= '1' && s[0] <= '2') {
+    char sep = 0;
+    size_t i = 0;
+    int yr = 0, yrDigits = 0;
+    while (i < s.size() && s[i] >= '0' && s[i] <= '9') {
+      yr = yr * 10 + (s[i++] - '0');
+      ++yrDigits;
+    }
+    if (yrDigits == 4 && i < s.size() && (s[i] == '-' || s[i] == '/' || s[i] == '.')) {
+      sep = s[i++];
+      int mo = 0, moDigits = 0;
+      while (i < s.size() && s[i] >= '0' && s[i] <= '9') {
+        mo = mo * 10 + (s[i++] - '0');
+        ++moDigits;
+      }
+      if (moDigits >= 1 && moDigits <= 2 && i < s.size() && s[i] == sep) {
+        ++i;
+        int dy = 0, dyDigits = 0;
+        while (i < s.size() && s[i] >= '0' && s[i] <= '9') {
+          dy = dy * 10 + (s[i++] - '0');
+          ++dyDigits;
+        }
+        if (dyDigits >= 1 && dyDigits <= 2 && i == s.size()) {
+          y = yr;
+          m = mo;
+          d = dy;
+          parsed = true;
+        }
+      }
+    }
+  }
+
+  // Format 2: YYYY年M月D日 (UTF-8: 年=\xE5\xB9\xB4, 月=\xE6\x9C\x88, 日=\xE6\x97\xA5).
+  if (!parsed) {
+    const size_t pY = s.find("\xE5\xB9\xB4");
+    const size_t pM = (pY != std::string::npos) ? s.find("\xE6\x9C\x88", pY + 3) : std::string::npos;
+    const size_t pD = (pM != std::string::npos) ? s.find("\xE6\x97\xA5", pM + 3) : std::string::npos;
+    if (pY == 4 && pM != std::string::npos && pD != std::string::npos && pD + 3 == s.size()) {
+      auto parseUint = [&](size_t a, size_t b, int& val) -> bool {
+        if (a >= b || b - a > 4) return false;
+        val = 0;
+        for (size_t k = a; k < b; ++k) {
+          if (s[k] < '0' || s[k] > '9') return false;
+          val = val * 10 + (s[k] - '0');
+        }
+        return true;
+      };
+      if (parseUint(0, pY, y) && parseUint(pY + 3, pM, m) && parseUint(pM + 3, pD, d)) {
+        parsed = true;
+      }
+    }
+  }
+
+  if (!parsed || y < 1900 || y > 2199 || m < 1 || m > 12) return false;
+  static const int kDaysInMonth[12] = {31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31};
+  const int maxDay = (m == 2 && isLeapYear(y)) ? 29 : kDaysInMonth[m - 1];
+  if (d < 1 || d > maxDay) return false;
+
+  // Excel 1900 date system (includes Lotus 1-2-3 leap-day 1900-02-29 at serial 60).
+  int64_t serial = daysFromCivil(y, m, d) - daysFromCivil(1899, 12, 30);
+  if (y == 1900 && m <= 2) --serial;
+  if (serial < 1) return false;
+  serialOut = static_cast<double>(serial);
+  return true;
+}
+
+// Recognizes plain integers, decimals, percentages, comma/currency amounts (preserving
+// currency symbol), accounting bracketed negatives like "(1,234.50)", and ISO/CN dates,
+// while keeping leading-zero codes (e.g. "00123") and >=12-digit IDs as text.
 inline ParsedNumber tryParseExcelNumber(const std::string& raw) {
   ParsedNumber out;
   size_t b = 0, e = raw.size();
@@ -341,23 +448,89 @@ inline ParsedNumber tryParseExcelNumber(const std::string& raw) {
   if (b >= e) return out;
 
   std::string s = raw.substr(b, e - b);
+
+  // Check ISO/Chinese dates before numeric parsing.
+  double serialDate = 0.0;
+  if (tryParseExcelDate(s, serialDate)) {
+    out.ok = true;
+    out.isDate = true;
+    out.value = serialDate;
+    return out;
+  }
+
+  auto stripLeadingCurrency = [&](std::string& str) -> bool {
+    if (out.currency != CurrencyKind::None) return false;
+    if (str.rfind("US$", 0) == 0 || str.rfind("us$", 0) == 0) {
+      str.erase(0, 3);
+      out.currency = CurrencyKind::Usd;
+      out.hasCommaOrCurrency = true;
+      return true;
+    }
+    if (str.rfind("HK$", 0) == 0 || str.rfind("hk$", 0) == 0) {
+      str.erase(0, 3);
+      out.currency = CurrencyKind::Hkd;
+      out.hasCommaOrCurrency = true;
+      return true;
+    }
+    if (str.rfind("\xC2\xA5", 0) == 0) {  // ¥
+      str.erase(0, 2);
+      out.currency = CurrencyKind::Cny;
+      out.hasCommaOrCurrency = true;
+      return true;
+    }
+    if (str.rfind("\xEF\xBF\xA5", 0) == 0) {  // ￥
+      str.erase(0, 3);
+      out.currency = CurrencyKind::Cny;
+      out.hasCommaOrCurrency = true;
+      return true;
+    }
+    if (str.rfind("\xE2\x82\xAC", 0) == 0) {  // €
+      str.erase(0, 3);
+      out.currency = CurrencyKind::Eur;
+      out.hasCommaOrCurrency = true;
+      return true;
+    }
+    if (str.rfind("\xC2\xA3", 0) == 0) {  // £
+      str.erase(0, 2);
+      out.currency = CurrencyKind::Gbp;
+      out.hasCommaOrCurrency = true;
+      return true;
+    }
+    if (!str.empty() && str[0] == '$') {
+      str.erase(0, 1);
+      out.currency = CurrencyKind::Usd;
+      out.hasCommaOrCurrency = true;
+      return true;
+    }
+    return false;
+  };
+
+  auto trimLeadingSpaces = [](std::string& str) {
+    while (!str.empty() && str[0] == ' ') str.erase(0, 1);
+  };
+
   char leadingSign = 0;
   if (!s.empty() && (s[0] == '+' || s[0] == '-')) {
     leadingSign = s[0];
     s.erase(0, 1);
-    while (!s.empty() && s[0] == ' ') s.erase(0, 1);
+    trimLeadingSpaces(s);
   }
-  if (s.rfind("¥", 0) == 0) {
-    s.erase(0, 2);
-    out.hasCommaOrCurrency = true;
-  } else if (s.rfind("￥", 0) == 0) {
-    s.erase(0, 3);
-    out.hasCommaOrCurrency = true;
-  } else if (!s.empty() && s[0] == '$') {
-    s.erase(0, 1);
-    out.hasCommaOrCurrency = true;
+  stripLeadingCurrency(s);
+  trimLeadingSpaces(s);
+
+  // Accounting bracketed negative: "(1,234.50)", "$(1,234.50)", or "($1,234.50)".
+  if (leadingSign == 0 && s.size() >= 3 && s.front() == '(' && s.back() == ')') {
+    std::string inner = s.substr(1, s.size() - 2);
+    trimLeadingSpaces(inner);
+    while (!inner.empty() && inner.back() == ' ') inner.pop_back();
+    if (!inner.empty() && inner[0] != '+' && inner[0] != '-') {
+      stripLeadingCurrency(inner);
+      trimLeadingSpaces(inner);
+      s = std::move(inner);
+      leadingSign = '-';
+      out.isAccountingNeg = true;
+    }
   }
-  while (!s.empty() && s[0] == ' ') s.erase(0, 1);
   if (s.empty()) return out;
 
   if (s.back() == '%') {
@@ -370,6 +543,7 @@ inline ParsedNumber tryParseExcelNumber(const std::string& raw) {
   std::string clean;
   clean.reserve(s.size() + 1);
   int intDigits = 0;
+  int fracDigits = 0;
   bool seenDot = false;
   size_t startIdx = 0;
   if (leadingSign != 0) {
@@ -388,6 +562,7 @@ inline ParsedNumber tryParseExcelNumber(const std::string& raw) {
     if (ch >= '0' && ch <= '9') {
       clean.push_back(ch);
       if (!seenDot) ++intDigits;
+      else ++fracDigits;
     } else if (ch == '.') {
       if (seenDot) return out;
       seenDot = true;
@@ -406,8 +581,446 @@ inline ParsedNumber tryParseExcelNumber(const std::string& raw) {
   if (!endPtr || *endPtr != '\0' || !std::isfinite(v)) return out;
   if (out.isPercent) v /= 100.0;
   out.ok = true;
+  out.hasDecimals = (fracDigits > 0);
   out.value = v;
   return out;
+}
+
+// ---------------------------------------------------------------------------
+// Financial subtotal / total arithmetic audit (=SUM verification)
+// ---------------------------------------------------------------------------
+struct SumAuditCell {
+  int row = -1;
+  int col = -1;
+  double actual = 0.0;
+  double expected = 0.0;
+  bool exactMatch = false;
+  bool mismatch = false;
+  std::string formula;  // e.g. "SUM(C2:C10)" or "C5+C10" when exactMatch
+};
+
+inline bool isTotalLabel(const std::string& raw, bool* isGrandOut = nullptr) {
+  if (isGrandOut) *isGrandOut = false;
+  std::string s;
+  s.reserve(raw.size());
+  for (unsigned char ch : raw) {
+    if (ch <= ' ' || ch == ':' || ch == '\xEF') {
+      // keep UTF-8 bytes except ASCII space/colon
+      if (ch == '\xEF') s.push_back(static_cast<char>(ch));
+      continue;
+    }
+    if (ch >= 'A' && ch <= 'Z') s.push_back(static_cast<char>(ch - 'A' + 'a'));
+    else s.push_back(static_cast<char>(ch));
+  }
+  // Strip fullwidth colon U+FF1A (\xEF\xBC\x9A) if trailing
+  if (s.size() >= 3 && s.compare(s.size() - 3, 3, "\xEF\xBC\x9A") == 0) {
+    s.erase(s.size() - 3);
+  }
+  if (s.empty()) return false;
+  auto has = [&](const char* tok) { return s.find(tok) != std::string::npos; };
+  if (s == "\xE6\x80\xBB\xE8\xAE\xA1" || s == "\xE5\x90\x88\xE8\xAE\xA1" ||
+      s == "\xE6\x80\xBB\xE5\x92\x8C" || s == "total" || s == "grandtotal" ||
+      s == "nettotal" || s == "sum" ||
+      (s.size() <= 18 && (has("\xE6\x80\xBB\xE8\xAE\xA1") || has("\xE5\x90\x88\xE8\xAE\xA1")))) {
+    if (isGrandOut) *isGrandOut = true;
+    return true;
+  }
+  if (s == "\xE5\xB0\x8F\xE8\xAE\xA1" || s == "subtotal" ||
+      (s.size() <= 18 && has("\xE5\xB0\x8F\xE8\xAE\xA1")) ||
+      (s.size() <= 24 && (s.rfind("total", 0) == 0 || s.rfind("subtotal", 0) == 0))) {
+    return true;
+  }
+  return false;
+}
+
+inline bool isNonAdditiveHeader(const std::string& raw) {
+  std::string s;
+  s.reserve(raw.size());
+  for (unsigned char ch : raw) {
+    if (ch <= ' ') continue;
+    if (ch >= 'A' && ch <= 'Z') s.push_back(static_cast<char>(ch - 'A' + 'a'));
+    else s.push_back(static_cast<char>(ch));
+  }
+  static const char* kTokens[] = {
+      "\xE5\xB9\xB3\xE5\x9D\x87",  // 平均
+      "\xE5\x9D\x87\xE5\x80\xBC",  // 均值
+      "\xE5\x8D\x95\xE4\xBB\xB7",  // 单价
+      "\xE6\xAF\x94\xE7\x8E\x87",  // 比率
+      "\xE6\xAF\x94\xE4\xBE\x8B",  // 比例
+      "\xE5\x8D\xA0\xE6\xAF\x94",  // 占比
+      "\xE5\x90\x8C\xE6\xAF\x94",  // 同比
+      "\xE7\x8E\xAF\xE6\xAF\x94",  // 环比
+      "\xE7\x8E\x87",              // 率
+      "\xE5\xB9\xB4\xE4\xBB\xBD",  // 年份
+      "\xE5\xBA\x8F\xE5\x8F\xB7",  // 序号
+      "\xE7\xBC\x96\xE5\x8F\xB7",  // 编号
+      "%", "avg", "mean", "rate", "ratio", "price", "year", "percent",
+  };
+  for (const char* tok : kTokens) {
+    if (s.find(tok) != std::string::npos) return true;
+  }
+  return false;
+}
+
+inline std::vector<SumAuditCell> auditSheetSums(
+    const std::vector<std::vector<std::string>>& rows,
+    const std::vector<std::vector<CellSpan>>* spans = nullptr) {
+  std::vector<SumAuditCell> out;
+  const int R = static_cast<int>(rows.size());
+  if (R < 3) return out;
+  int maxCols = 0;
+  for (const auto& r : rows) maxCols = std::max(maxCols, static_cast<int>(r.size()));
+  if (maxCols < 2) return out;
+
+  auto isCovered = [&](int r, int c) -> bool {
+    return spans && r < (int)spans->size() && c < (int)(*spans)[(size_t)r].size() &&
+           (*spans)[(size_t)r][(size_t)c].anchorRow >= 0;
+  };
+
+  // Pre-parse every cell numerically and identify summary rows & non-additive columns.
+  std::vector<std::vector<ParsedNumber>> parsed(
+      (size_t)R, std::vector<ParsedNumber>((size_t)maxCols));
+  std::vector<bool> isSummaryRow((size_t)R, false);
+  std::vector<bool> isGrandRow((size_t)R, false);
+  for (int r = 0; r < R; ++r) {
+    int labelHits = 0;
+    for (int c = 0; c < maxCols && c < (int)rows[(size_t)r].size(); ++c) {
+      if (isCovered(r, c)) continue;
+      const std::string& cell = rows[(size_t)r][(size_t)c];
+      if (cell.empty()) continue;
+      parsed[(size_t)r][(size_t)c] = tryParseExcelNumber(cell);
+      if (c <= 2 && labelHits < 2 && !parsed[(size_t)r][(size_t)c].ok) {
+        ++labelHits;
+        bool grand = false;
+        if (isTotalLabel(cell, &grand)) {
+          isSummaryRow[(size_t)r] = true;
+          if (grand) isGrandRow[(size_t)r] = true;
+        }
+      }
+    }
+  }
+
+  std::vector<bool> skipCol((size_t)maxCols, false);
+  const int hdrScan = std::min(R, 3);
+  for (int c = 0; c < maxCols; ++c) {
+    for (int r = 0; r < hdrScan; ++r) {
+      if (c < (int)rows[(size_t)r].size() && isNonAdditiveHeader(rows[(size_t)r][(size_t)c])) {
+        skipCol[(size_t)c] = true;
+        break;
+      }
+    }
+  }
+
+  std::vector<int> prevSubtotals;
+  for (int r = 2; r < R; ++r) {
+    if (!isSummaryRow[(size_t)r]) continue;
+    const bool grand = isGrandRow[(size_t)r];
+    for (int c = 0; c < maxCols; ++c) {
+      if (skipCol[(size_t)c]) continue;
+      const ParsedNumber& cur = parsed[(size_t)r][(size_t)c];
+      if (!cur.ok || cur.isDate || cur.isPercent) continue;
+
+      // Option 1 (grand total): sum preceding subtotal rows if >= 2 exist with values in col c.
+      if (grand && prevSubtotals.size() >= 2) {
+        double subSum = 0.0;
+        std::vector<int> usedRows;
+        for (int sr : prevSubtotals) {
+          const ParsedNumber& sp = parsed[(size_t)sr][(size_t)c];
+          if (sp.ok && !sp.isDate && !sp.isPercent) {
+            subSum += sp.value;
+            usedRows.push_back(sr);
+          }
+        }
+        if (usedRows.size() >= 2) {
+          const double tol = std::max(0.015, std::abs(subSum) * 1e-4);
+          if (std::abs(cur.value - subSum) <= tol) {
+            std::string expr;
+            for (size_t i = 0; i < usedRows.size(); ++i) {
+              if (i > 0) expr.push_back('+');
+              expr += colName(c) + std::to_string(usedRows[i] + 1);
+            }
+            out.push_back({r, c, cur.value, subSum, true, false, expr});
+            continue;
+          }
+        }
+      }
+
+      // Option 2: sum contiguous numeric detail rows directly above row r.
+      double sum = 0.0;
+      int count = 0;
+      int firstNumRow = -1;
+      int lastNumRow = -1;
+      bool contiguous = true;
+      for (int rr = r - 1; rr >= 0; --rr) {
+        if (isSummaryRow[(size_t)rr]) break;
+        const std::string& cell =
+            (c < (int)rows[(size_t)rr].size() && !isCovered(rr, c)) ? rows[(size_t)rr][(size_t)c]
+                                                                    : std::string{};
+        const ParsedNumber& p = parsed[(size_t)rr][(size_t)c];
+        if (p.ok && !p.isDate && !p.isPercent) {
+          sum += p.value;
+          ++count;
+          firstNumRow = rr;
+          if (lastNumRow < 0) lastNumRow = rr;
+        } else if (cell.empty() || cell == "-" || cell == "--" ||
+                   cell == "\xE2\x80\x94" || cell == "\xE2\x80\x93") {
+          // Allow blank/dash cells inside a column; if we've seen >=2 numbers and hit
+          // a non-numeric header row above, break cleanly.
+          if (rr == 0) break;
+        } else {
+          // Hit text (likely header row) -> stop walking upward.
+          if (count > 0) break;
+          contiguous = false;
+          break;
+        }
+      }
+      if (count < 2 || firstNumRow < 0 || lastNumRow < firstNumRow) continue;
+
+      const double tol = std::max(0.015, std::abs(sum) * 1e-4);
+      const bool exact = (std::abs(cur.value - sum) <= tol);
+      if (exact && contiguous) {
+        std::string expr = "SUM(" + colName(c) + std::to_string(firstNumRow + 1) + ":" +
+                           colName(c) + std::to_string(lastNumRow + 1) + ")";
+        out.push_back({r, c, cur.value, sum, true, false, expr});
+      } else if (!exact && std::abs(cur.value) > 1e-6 && std::abs(sum) > 1e-6) {
+        const bool sameSign = (cur.value > 0) == (sum > 0);
+        const double ratio = std::abs(cur.value / sum);
+        if (sameSign && ratio >= 0.20 && ratio <= 5.0) {
+          out.push_back({r, c, cur.value, sum, false, true, ""});
+        }
+      }
+    }
+    if (!grand) prevSubtotals.push_back(r);
+  }
+  return out;
+}
+
+// ---------------------------------------------------------------------------
+// Dynamic OOXML Style Registry (deduplicates numFmts / fonts / fills / borders / cellXfs)
+// ---------------------------------------------------------------------------
+struct StyleRegistry {
+  struct CustomNumFmt {
+    int id = 164;
+    std::string code;
+  };
+  struct FontSpec {
+    bool bold = false;
+    int sizePt = 11;
+    bool hasColor = false;
+    uint32_t rgb = 0;
+    bool operator==(const FontSpec& o) const {
+      return bold == o.bold && sizePt == o.sizePt && hasColor == o.hasColor && rgb == o.rgb;
+    }
+  };
+  struct FillSpec {
+    bool solid = false;
+    uint32_t rgb = 0;
+    bool operator==(const FillSpec& o) const { return solid == o.solid && rgb == o.rgb; }
+  };
+  struct BorderSpec {
+    uint8_t mask = 0;  // bit0=top, bit1=right, bit2=bottom, bit3=left, bit4=diagDown, bit5=diagUp
+    bool operator==(const BorderSpec& o) const { return mask == o.mask; }
+  };
+  struct XfSpec {
+    int numFmtId = 0;
+    int fontId = 0;
+    int fillId = 0;
+    int borderId = 0;
+    CellAlign align = CellAlign::Default;  // Default => no horizontal attr
+    bool wrapText = false;
+    bool operator==(const XfSpec& o) const {
+      return numFmtId == o.numFmtId && fontId == o.fontId && fillId == o.fillId &&
+             borderId == o.borderId && align == o.align && wrapText == o.wrapText;
+    }
+  };
+
+  std::vector<CustomNumFmt> numFmts;
+  std::vector<FontSpec> fonts;
+  std::vector<FillSpec> fills;       // 0=none, 1=gray125 (OOXML required)
+  std::vector<BorderSpec> borders;   // 0=none, 1=all4 thin
+  std::vector<XfSpec> xfs;           // 0=default
+
+  StyleRegistry() {
+    fonts.push_back({false, 11, false, 0});
+    fills.push_back({false, 0});
+    fills.push_back({false, 0xFFFFFFFFu});  // sentinel for gray125
+    borders.push_back({0x00});
+    borders.push_back({0x0F});
+    xfs.push_back({0, 0, 0, 0, CellAlign::Default, false});
+  }
+
+  int internNumFmt(const std::string& code) {
+    for (const auto& nf : numFmts) {
+      if (nf.code == code) return nf.id;
+    }
+    const int id = 164 + static_cast<int>(numFmts.size());
+    numFmts.push_back({id, code});
+    return id;
+  }
+
+  int internFont(bool bold, int sizePt, bool hasColor, uint32_t rgb) {
+    FontSpec fs{bold, sizePt > 0 ? sizePt : 11, hasColor, hasColor ? (rgb & 0xFFFFFFu) : 0u};
+    for (size_t i = 0; i < fonts.size(); ++i) {
+      if (fonts[i] == fs) return static_cast<int>(i);
+    }
+    fonts.push_back(fs);
+    return static_cast<int>(fonts.size() - 1);
+  }
+
+  int internSolidFill(uint32_t rgb) {
+    FillSpec fs{true, rgb & 0xFFFFFFu};
+    for (size_t i = 2; i < fills.size(); ++i) {
+      if (fills[i] == fs) return static_cast<int>(i);
+    }
+    fills.push_back(fs);
+    return static_cast<int>(fills.size() - 1);
+  }
+
+  int internBorder(uint8_t mask) {
+    BorderSpec bs{static_cast<uint8_t>(mask & 0x3Fu)};
+    for (size_t i = 0; i < borders.size(); ++i) {
+      if (borders[i] == bs) return static_cast<int>(i);
+    }
+    borders.push_back(bs);
+    return static_cast<int>(borders.size() - 1);
+  }
+
+  int internXf(int numFmtId, int fontId, int fillId, int borderId, CellAlign align, bool wrapText) {
+    XfSpec xs{numFmtId, fontId, fillId, borderId, align, wrapText};
+    for (size_t i = 0; i < xfs.size(); ++i) {
+      if (xfs[i] == xs) return static_cast<int>(i);
+    }
+    xfs.push_back(xs);
+    return static_cast<int>(xfs.size() - 1);
+  }
+
+  static std::string hexRgb(uint32_t rgb) {
+    char buf[16];
+    std::snprintf(buf, sizeof(buf), "FF%06X", static_cast<unsigned>(rgb & 0xFFFFFFu));
+    return buf;
+  }
+
+  int numFmtForParsed(const ParsedNumber& pn) {
+    if (pn.isDate) return internNumFmt("yyyy-mm-dd");
+    if (pn.isPercent) return pn.hasDecimals ? 10 : 9;
+    if (pn.currency != CurrencyKind::None) {
+      const char* sym = "";
+      switch (pn.currency) {
+        case CurrencyKind::Cny: sym = "\"\xC2\xA5\""; break;
+        case CurrencyKind::Usd: sym = "\"$\""; break;
+        case CurrencyKind::Eur: sym = "\"\xE2\x82\xAC\""; break;
+        case CurrencyKind::Gbp: sym = "\"\xC2\xA3\""; break;
+        case CurrencyKind::Hkd: sym = "\"HK$\""; break;
+        default: break;
+      }
+      const std::string pat = pn.hasDecimals ? "#,##0.00" : "#,##0";
+      if (pn.isAccountingNeg) {
+        return internNumFmt(std::string(sym) + pat + ";(" + sym + pat + ")");
+      }
+      return internNumFmt(std::string(sym) + pat);
+    }
+    if (pn.isAccountingNeg) {
+      return internNumFmt(pn.hasDecimals ? "#,##0.00;(#,##0.00)" : "#,##0;(#,##0)");
+    }
+    if (pn.hasCommaOrCurrency) return pn.hasDecimals ? 4 : 3;
+    return 0;
+  }
+
+  std::string toXml() const {
+    std::string xml =
+        "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n"
+        "<styleSheet xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\">";
+    if (!numFmts.empty()) {
+      xml += "<numFmts count=\"" + std::to_string(numFmts.size()) + "\">";
+      for (const auto& nf : numFmts) {
+        xml += "<numFmt numFmtId=\"" + std::to_string(nf.id) + "\" formatCode=\"" +
+               xmlEscape(nf.code) + "\"/>";
+      }
+      xml += "</numFmts>";
+    }
+    xml += "<fonts count=\"" + std::to_string(fonts.size()) + "\">";
+    for (const auto& f : fonts) {
+      xml += "<font>";
+      if (f.bold) xml += "<b/>";
+      xml += "<sz val=\"" + std::to_string(f.sizePt) + "\"/>";
+      if (f.hasColor) xml += "<color rgb=\"" + hexRgb(f.rgb) + "\"/>";
+      xml += "<name val=\"Calibri\"/></font>";
+    }
+    xml += "</fonts>";
+    xml += "<fills count=\"" + std::to_string(fills.size()) + "\">";
+    xml += "<fill><patternFill patternType=\"none\"/></fill>";
+    xml += "<fill><patternFill patternType=\"gray125\"/></fill>";
+    for (size_t i = 2; i < fills.size(); ++i) {
+      xml += "<fill><patternFill patternType=\"solid\"><fgColor rgb=\"" + hexRgb(fills[i].rgb) +
+             "\"/></patternFill></fill>";
+    }
+    xml += "</fills>";
+    xml += "<borders count=\"" + std::to_string(borders.size()) + "\">";
+    for (const auto& b : borders) {
+      const bool diagDown = (b.mask & 0x10u) != 0;
+      const bool diagUp = (b.mask & 0x20u) != 0;
+      xml += "<border";
+      if (diagDown) xml += " diagonalDown=\"1\"";
+      if (diagUp) xml += " diagonalUp=\"1\"";
+      xml += ">";
+      auto edge = [&](const char* tag, bool on) {
+        if (on) {
+          xml += std::string("<") + tag +
+                 " style=\"thin\"><color rgb=\"FF000000\"/></" + tag + ">";
+        } else {
+          xml += std::string("<") + tag + "/>";
+        }
+      };
+      edge("left", (b.mask & 0x08u) != 0);
+      edge("right", (b.mask & 0x02u) != 0);
+      edge("top", (b.mask & 0x01u) != 0);
+      edge("bottom", (b.mask & 0x04u) != 0);
+      edge("diagonal", diagDown || diagUp);
+      xml += "</border>";
+    }
+    xml += "</borders>";
+    xml += "<cellXfs count=\"" + std::to_string(xfs.size()) + "\">";
+    for (const auto& x : xfs) {
+      xml += "<xf numFmtId=\"" + std::to_string(x.numFmtId) + "\" fontId=\"" +
+             std::to_string(x.fontId) + "\" fillId=\"" + std::to_string(x.fillId) +
+             "\" borderId=\"" + std::to_string(x.borderId) + "\" xfId=\"0\"";
+      if (x.numFmtId != 0) xml += " applyNumberFormat=\"1\"";
+      if (x.fontId != 0) xml += " applyFont=\"1\"";
+      if (x.fillId != 0) xml += " applyFill=\"1\"";
+      if (x.borderId != 0) xml += " applyBorder=\"1\"";
+      xml += " applyAlignment=\"1\"><alignment";
+      if (x.align == CellAlign::Left) xml += " horizontal=\"left\"";
+      else if (x.align == CellAlign::Center) xml += " horizontal=\"center\"";
+      else if (x.align == CellAlign::Right) xml += " horizontal=\"right\"";
+      xml += " vertical=\"center\"";
+      if (x.wrapText) xml += " wrapText=\"1\"";
+      xml += "/></xf>";
+    }
+    xml += "</cellXfs></styleSheet>";
+    return xml;
+  }
+};
+
+inline bool usesRichStyleRegistry(const XlsxOptions& opt,
+                                  const std::vector<std::vector<CellVisualStyle>>* cellStyles,
+                                  const std::vector<std::vector<float>>* cellConf) {
+  return opt.visualStyle || opt.smartTypes || opt.verifySums || opt.highlightLowConf ||
+         (cellStyles && !cellStyles->empty()) || (cellConf && !cellConf->empty());
+}
+
+inline int detectFreezeHeaderRows(const std::vector<std::vector<std::string>>& rows,
+                                  const std::vector<std::vector<CellSpan>>* spans) {
+  if (rows.size() < 4) return 0;
+  int hdrRows = 1;
+  if (spans && !spans->empty()) {
+    // Expand freeze depth if row 0 contains vertical merges spanning rows 0..k-1.
+    for (const auto& sp : (*spans)[0]) {
+      if (sp.anchorRow < 0 && sp.rowspan > hdrRows && sp.rowspan <= 4) {
+        hdrRows = sp.rowspan;
+      }
+    }
+  }
+  return (hdrRows < static_cast<int>(rows.size()) - 1) ? hdrRows : 0;
 }
 
 inline std::string buildStylesXml() {
@@ -496,11 +1109,14 @@ inline std::string buildStylesXml() {
 }
 
 // Builds the <worksheet> XML for one table (shared by the single- and multi-sheet writers).
-inline std::string buildWorksheetXml(const std::vector<std::vector<std::string>>& rows,
-                                     const std::vector<std::vector<CellSpan>>* spans,
-                                     const SheetLayout* layout,
-                                     const XlsxOptions& opt = XlsxOptions{},
-                                     const std::vector<std::vector<CellAlign>>* aligns = nullptr) {
+inline std::string buildWorksheetXml(
+    const std::vector<std::vector<std::string>>& rows,
+    const std::vector<std::vector<CellSpan>>* spans, const SheetLayout* layout,
+    const XlsxOptions& opt = XlsxOptions{},
+    const std::vector<std::vector<CellAlign>>* aligns = nullptr,
+    const std::vector<std::vector<CellVisualStyle>>* cellStyles = nullptr,
+    const std::vector<std::vector<float>>* cellConf = nullptr,
+    StyleRegistry* styleReg = nullptr) {
   int maxCols = 0;
   for (const auto& row : rows) maxCols = std::max(maxCols, (int)row.size());
 
@@ -516,11 +1132,48 @@ inline std::string buildWorksheetXml(const std::vector<std::vector<std::string>>
   if (!hasLayout) computed = SheetLayout::autoFit(rows, spans, opt.visualStyle);
   const SheetLayout& eff = hasLayout ? *layout : computed;
 
+  const bool richMode = (styleReg != nullptr);
+  std::vector<SumAuditCell> sumAudit;
+  if (opt.verifySums) {
+    sumAudit = auditSheetSums(rows, spans);
+  }
+  auto findSumAudit = [&](int r, int c) -> const SumAuditCell* {
+    for (const auto& sa : sumAudit) {
+      if (sa.row == r && sa.col == c) return &sa;
+    }
+    return nullptr;
+  };
+
+  bool hasSourceFills = false;
+  if (opt.visualStyle && cellStyles) {
+    for (const auto& rowS : *cellStyles) {
+      for (const auto& cs : rowS) {
+        if (cs.hasFill) {
+          hasSourceFills = true;
+          break;
+        }
+      }
+      if (hasSourceFills) break;
+    }
+  }
+
   std::string sheet;
   sheet += "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n";
   sheet += "<worksheet xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\">";
+  if (opt.printFitWidth) {
+    sheet += "<sheetPr><pageSetUpPr fitToPage=\"1\"/></sheetPr>";
+  }
   sheet += "<dimension ref=\"A1:" + colName(std::max(0, maxCols - 1)) +
            std::to_string(std::max<size_t>(1, rows.size())) + "\"/>";
+  if (opt.freezeHeader) {
+    const int fRows = detectFreezeHeaderRows(rows, spans);
+    if (fRows > 0) {
+      sheet += "<sheetViews><sheetView tabSelected=\"1\" workbookViewId=\"0\">"
+               "<pane ySplit=\"" + std::to_string(fRows) + "\" topLeftCell=\"A" +
+               std::to_string(fRows + 1) + "\" activePane=\"bottomLeft\" state=\"frozen\"/>"
+               "</sheetView></sheetViews>";
+    }
+  }
   if (maxCols > 0) {
     sheet += "<cols>";
     for (int c = 0; c < maxCols; ++c) {
@@ -544,6 +1197,88 @@ inline std::string buildWorksheetXml(const std::vector<std::vector<std::string>>
         align = (*aligns)[r][c];
       }
       const bool isHeader = (opt.visualStyle && r == 0);
+      const CellVisualStyle* srcStyle =
+          (opt.visualStyle && cellStyles && r < cellStyles->size() && c < (*cellStyles)[r].size())
+              ? &(*cellStyles)[r][c]
+              : nullptr;
+      const float confVal =
+          (cellConf && r < cellConf->size() && c < (*cellConf)[r].size()) ? (*cellConf)[r][c]
+                                                                           : -1.0f;
+      const bool isLowConf =
+          opt.highlightLowConf && confVal >= 0.0f && confVal < 0.85f;
+      const SumAuditCell* sa =
+          opt.verifySums ? findSumAudit(static_cast<int>(r), static_cast<int>(c)) : nullptr;
+
+      const std::string ref = colName((int)c) + std::to_string(r + 1);
+      const bool emptyOrCovered = isCovered(r, c) || c >= rows[r].size() || rows[r][c].empty();
+
+      if (richMode) {
+        bool bold = isHeader || (srcStyle && srcStyle->bold);
+        int fontSz = (srcStyle && srcStyle->fontSizePt > 0) ? static_cast<int>(srcStyle->fontSizePt) : 11;
+        bool hasFontRgb = srcStyle && srcStyle->hasFontColor;
+        uint32_t fontRgb = hasFontRgb ? srcStyle->fontRgb : 0u;
+
+        int fillId = 0;
+        if (sa && sa->mismatch) {
+          fillId = styleReg->internSolidFill(0xFEE2E2u);  // soft coral arithmetic mismatch warning
+          hasFontRgb = true;
+          fontRgb = 0xB91C1Cu;
+          bold = true;
+        } else if (isLowConf && !emptyOrCovered) {
+          fillId = styleReg->internSolidFill(confVal < 0.72f ? 0xFDE8E8u : 0xFEF3C7u);
+        } else if (srcStyle && srcStyle->hasFill) {
+          fillId = styleReg->internSolidFill(srcStyle->fillRgb);
+        } else if (isHeader && !hasSourceFills) {
+          fillId = styleReg->internSolidFill(0xEDF2F7u);
+        }
+
+        const uint8_t bMask =
+            (srcStyle && srcStyle->hasExplicitBorders) ? srcStyle->borderMask : 0x0Fu;
+        const int borderId = styleReg->internBorder(bMask);
+        const int fontId = styleReg->internFont(bold, fontSz, hasFontRgb, fontRgb);
+
+        if (emptyOrCovered) {
+          const CellAlign effAlign =
+              (align != CellAlign::Default) ? align : (isHeader ? CellAlign::Center : CellAlign::Default);
+          const int st = styleReg->internXf(0, fontId, fillId, borderId, effAlign, true);
+          sheet += "<c r=\"" + ref + "\" s=\"" + std::to_string(st) + "\"/>";
+          continue;
+        }
+
+        if (opt.smartTypes || (sa && sa->exactMatch)) {
+          const ParsedNumber pn = tryParseExcelNumber(rows[r][c]);
+          if (pn.ok) {
+            const int nfId = styleReg->numFmtForParsed(pn);
+            const CellAlign effAlign =
+                (align != CellAlign::Default)
+                    ? align
+                    : (isHeader ? CellAlign::Center
+                                : (pn.isDate ? CellAlign::Center : CellAlign::Right));
+            const int st = styleReg->internXf(nfId, fontId, fillId, borderId, effAlign, false);
+            char numBuf[64];
+            std::snprintf(numBuf, sizeof(numBuf), "%.15g", pn.value);
+            if (sa && sa->exactMatch && !sa->formula.empty()) {
+              sheet += "<c r=\"" + ref + "\" s=\"" + std::to_string(st) + "\"><f>" +
+                       xmlEscape(sa->formula) + "</f><v>" + numBuf + "</v></c>";
+            } else {
+              sheet += "<c r=\"" + ref + "\" s=\"" + std::to_string(st) + "\"><v>" + numBuf +
+                       "</v></c>";
+            }
+            continue;
+          }
+        }
+
+        const CellAlign effAlign =
+            (align != CellAlign::Default) ? align : (isHeader ? CellAlign::Center : CellAlign::Default);
+        const int st = styleReg->internXf(0, fontId, fillId, borderId, effAlign, true);
+        sheet += "<c r=\"" + ref + "\" s=\"" + std::to_string(st) +
+                 "\" t=\"inlineStr\"><is><t xml:space=\"preserve\">";
+        sheet += xmlEscape(rows[r][c]);
+        sheet += "</t></is></c>";
+        continue;
+      }
+
+      // Legacy minimal path (default XlsxOptions{} — 100% Golden bit-compatible).
       int baseSt = isHeader ? 3 : 2;
       if (align != CellAlign::Default) {
         if (isHeader) {
@@ -552,29 +1287,9 @@ inline std::string buildWorksheetXml(const std::vector<std::vector<std::string>>
           baseSt = (align == CellAlign::Left) ? 10 : (align == CellAlign::Center ? 11 : 12);
         }
       }
-      const std::string ref = colName((int)c) + std::to_string(r + 1);
-      if (isCovered(r, c) || c >= rows[r].size() || rows[r][c].empty()) {
+      if (emptyOrCovered) {
         sheet += "<c r=\"" + ref + "\" s=\"" + std::to_string(baseSt) + "\"/>";
         continue;
-      }
-      if (opt.smartTypes) {
-        const ParsedNumber pn = tryParseExcelNumber(rows[r][c]);
-        if (pn.ok) {
-          int baseNumSt = isHeader ? 7 : 4;
-          if (isHeader) {
-            if (align == CellAlign::Left) baseNumSt = 21;
-            else if (align == CellAlign::Right) baseNumSt = 24;
-          } else {
-            if (align == CellAlign::Center) baseNumSt = 15;
-            else if (align == CellAlign::Left) baseNumSt = 18;
-          }
-          const int st = baseNumSt + (pn.isPercent ? 1 : (pn.hasCommaOrCurrency ? 2 : 0));
-          char numBuf[64];
-          std::snprintf(numBuf, sizeof(numBuf), "%.15g", pn.value);
-          sheet += "<c r=\"" + ref + "\" s=\"" + std::to_string(st) + "\"><v>" + numBuf +
-                   "</v></c>";
-          continue;
-        }
       }
       sheet += "<c r=\"" + ref + "\" s=\"" + std::to_string(baseSt) +
                "\" t=\"inlineStr\"><is><t xml:space=\"preserve\">";
@@ -603,6 +1318,15 @@ inline std::string buildWorksheetXml(const std::vector<std::vector<std::string>>
       sheet += "<mergeCells count=\"" + std::to_string(mergeCount) + "\">" + merges +
                "</mergeCells>";
   }
+  if (opt.printFitWidth) {
+    double totalW = 0.0;
+    for (double w : eff.colWidth) totalW += w;
+    const bool landscape = (maxCols >= 8 || totalW > 85.0);
+    sheet += "<pageMargins left=\"0.5\" right=\"0.5\" top=\"0.6\" bottom=\"0.6\" "
+             "header=\"0.3\" footer=\"0.3\"/>";
+    sheet += std::string("<pageSetup orientation=\"") + (landscape ? "landscape" : "portrait") +
+             "\" fitToWidth=\"1\" fitToHeight=\"0\"/>";
+  }
   sheet += "</worksheet>";
   return sheet;
 }
@@ -610,14 +1334,19 @@ inline std::string buildWorksheetXml(const std::vector<std::vector<std::string>>
 
 // Builds a single-sheet XLSX workbook in memory (used both by writeXlsx and by DOCX
 // editable chart embedding).
-inline std::string buildXlsxBytes(const std::vector<std::vector<std::string>>& rows,
-                                  const std::string& sheetName = "Sheet1",
-                                  const std::vector<std::vector<CellSpan>>* spans = nullptr,
-                                  const SheetLayout* layout = nullptr,
-                                  const XlsxOptions& opt = XlsxOptions{},
-                                  const std::vector<std::vector<CellAlign>>* aligns = nullptr) {
+inline std::string buildXlsxBytes(
+    const std::vector<std::vector<std::string>>& rows, const std::string& sheetName = "Sheet1",
+    const std::vector<std::vector<CellSpan>>* spans = nullptr,
+    const SheetLayout* layout = nullptr, const XlsxOptions& opt = XlsxOptions{},
+    const std::vector<std::vector<CellAlign>>* aligns = nullptr,
+    const std::vector<std::vector<CellVisualStyle>>* cellStyles = nullptr,
+    const std::vector<std::vector<float>>* cellConf = nullptr) {
   using namespace xlsx_detail;
-  std::string sheet = buildWorksheetXml(rows, spans, layout, opt, aligns);
+  const bool rich = usesRichStyleRegistry(opt, cellStyles, cellConf);
+  StyleRegistry reg;
+  std::string sheet =
+      buildWorksheetXml(rows, spans, layout, opt, aligns, cellStyles, cellConf,
+                        rich ? &reg : nullptr);
 
   std::string contentTypes =
       "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n"
@@ -648,7 +1377,7 @@ inline std::string buildXlsxBytes(const std::vector<std::vector<std::string>>& r
       "<Relationship Id=\"rId2\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/styles\" Target=\"styles.xml\"/>"
       "</Relationships>";
 
-  std::string styles = buildStylesXml();
+  std::string styles = rich ? reg.toXml() : buildStylesXml();
 
   std::vector<ZipEntry> entries = {
       {"[Content_Types].xml", contentTypes},
@@ -669,8 +1398,11 @@ inline void writeXlsx(const std::string& path, const std::vector<std::vector<std
                       const std::vector<std::vector<CellSpan>>* spans = nullptr,
                       const SheetLayout* layout = nullptr,
                       const XlsxOptions& opt = XlsxOptions{},
-                      const std::vector<std::vector<CellAlign>>* aligns = nullptr) {
-  std::string bytes = buildXlsxBytes(rows, sheetName, spans, layout, opt, aligns);
+                      const std::vector<std::vector<CellAlign>>* aligns = nullptr,
+                      const std::vector<std::vector<CellVisualStyle>>* cellStyles = nullptr,
+                      const std::vector<std::vector<float>>* cellConf = nullptr) {
+  std::string bytes =
+      buildXlsxBytes(rows, sheetName, spans, layout, opt, aligns, cellStyles, cellConf);
   std::wstring why;
   if (!writeFileBytes(path, bytes.data(), bytes.size(), &why))
     throw std::runtime_error("无法写入 xlsx：" + path + "（" +
@@ -681,6 +1413,15 @@ inline void writeXlsxMultiSheet(const std::string& path, const std::vector<Sheet
                                 const XlsxOptions& opt = XlsxOptions{}) {
   using namespace xlsx_detail;
   if (sheets.empty()) throw std::runtime_error("没有可写入的工作表");
+
+  bool rich = usesRichStyleRegistry(opt, nullptr, nullptr);
+  for (const auto& sp : sheets) {
+    if ((sp.cellStyles && !sp.cellStyles->empty()) || (sp.cellConf && !sp.cellConf->empty())) {
+      rich = true;
+      break;
+    }
+  }
+  StyleRegistry reg;
 
   auto lower = [](std::wstring s) {
     for (wchar_t& c : s) c = (wchar_t)towlower(c);
@@ -747,7 +1488,8 @@ inline void writeXlsxMultiSheet(const std::string& path, const std::vector<Sheet
     contentTypes += "<Override PartName=\"/xl/" + target +
                     "\" ContentType=\"application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml\"/>";
     sheetEntries.push_back(
-        {"xl/" + target, buildWorksheetXml(*spec.rows, spec.spans, spec.layout, opt, spec.aligns)});
+        {"xl/" + target, buildWorksheetXml(*spec.rows, spec.spans, spec.layout, opt, spec.aligns,
+                                           spec.cellStyles, spec.cellConf, rich ? &reg : nullptr)});
   }
 
   workbook += "</sheets></workbook>";
@@ -761,7 +1503,7 @@ inline void writeXlsxMultiSheet(const std::string& path, const std::vector<Sheet
       "<Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\">"
       "<Relationship Id=\"rId1\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument\" Target=\"xl/workbook.xml\"/>"
       "</Relationships>";
-  const std::string styles = buildStylesXml();
+  const std::string styles = rich ? reg.toXml() : buildStylesXml();
 
   std::vector<ZipEntry> entries = {
       {"[Content_Types].xml", contentTypes},
