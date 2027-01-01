@@ -1793,15 +1793,20 @@ bool VlmEngine::extractChart(const cv::Mat& chartBgr, DocChart& outChart,
   if (chartBgr.empty()) return false;
   checkCancel(cancel);
 
-  const cv::Mat resized = resizeForVlm(chartBgr, 1024 * 1024);
+  const cv::Mat resized = resizeForVlm(chartBgr, 560 * 560);
+  const int savedMaxTok = impl_->opts.maxNewTokens;
+  impl_->opts.maxNewTokens = std::min(savedMaxTok > 0 ? savedMaxTok : 512, 512);
   std::string raw;
   try {
     raw = impl_->runPrompt(resized, kTablePrompt, true, nullptr, cancel);
   } catch (const Cancelled&) {
+    impl_->opts.maxNewTokens = savedMaxTok;
     throw;
   } catch (...) {
+    impl_->opts.maxNewTokens = savedMaxTok;
     return false;
   }
+  impl_->opts.maxNewTokens = savedMaxTok;
   const std::string html = convertOtslToHtml(raw);
   if (html.empty()) return false;
   TableResult trRes =
@@ -1912,15 +1917,22 @@ bool VlmEngine::recognizeFormula(const cv::Mat& formulaBgr, std::string& outLate
   if (formulaBgr.empty()) return false;
   checkCancel(cancel);
 
-  const cv::Mat resized = resizeForVlm(formulaBgr, 640 * 640);
+  // Tighter pixel & token budget (360x360, max 256 tokens): cuts ViT tokens ~3x and prevents
+  // CPU runaway repetition loops while preserving crisp display-formula superscripts/fractions.
+  const cv::Mat resized = resizeForVlm(formulaBgr, 360 * 360);
+  const int savedMaxTok = impl_->opts.maxNewTokens;
+  impl_->opts.maxNewTokens = std::min(savedMaxTok > 0 ? savedMaxTok : 256, 256);
   std::string raw;
   try {
     raw = impl_->runPrompt(resized, kFormulaPrompt, false, nullptr, cancel);
   } catch (const Cancelled&) {
+    impl_->opts.maxNewTokens = savedMaxTok;
     throw;
   } catch (...) {
+    impl_->opts.maxNewTokens = savedMaxTok;
     return false;
   }
+  impl_->opts.maxNewTokens = savedMaxTok;
   std::string s = stripCodeFences(raw);
   // Strip outer LaTeX math delimiters ($$...$$, \[...\], \(...\), $...$)
   auto stripPair = [&](const std::string& l, const std::string& r) {
@@ -1946,15 +1958,20 @@ bool VlmEngine::recognizeTextBlock(const cv::Mat& textBgr, std::string& outText,
   if (textBgr.empty()) return false;
   checkCancel(cancel);
 
-  const cv::Mat resized = resizeForVlm(textBgr, 560 * 560);
+  const cv::Mat resized = resizeForVlm(textBgr, 448 * 448);
+  const int savedMaxTok = impl_->opts.maxNewTokens;
+  impl_->opts.maxNewTokens = std::min(savedMaxTok > 0 ? savedMaxTok : 512, 512);
   std::string raw;
   try {
     raw = impl_->runPrompt(resized, kTextPrompt, false, nullptr, cancel);
   } catch (const Cancelled&) {
+    impl_->opts.maxNewTokens = savedMaxTok;
     throw;
   } catch (...) {
+    impl_->opts.maxNewTokens = savedMaxTok;
     return false;
   }
+  impl_->opts.maxNewTokens = savedMaxTok;
   std::string s = stripCodeFences(raw);
   if (s.empty()) return false;
   outText = std::move(s);

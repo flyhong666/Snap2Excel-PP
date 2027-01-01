@@ -335,13 +335,87 @@ DocChart tryExtractEditableChart(const RectD& region, const std::vector<TextLine
           area / std::max(1.0, static_cast<double>(rc.width) * static_cast<double>(rc.height));
       if (fillRatio < 0.68) continue;
       const cv::Scalar meanBgr = cv::mean(cropBgr(rc), solidMask(rc));
-      VectorBar vb;
-      vb.box = {region.x0 + rc.x * sx, region.y0 + rc.y * sy,
-                region.x0 + (rc.x + rc.width) * sx, region.y0 + (rc.y + rc.height) * sy};
-      vb.b = static_cast<unsigned int>(std::clamp(std::round(meanBgr[0]), 0.0, 255.0));
-      vb.g = static_cast<unsigned int>(std::clamp(std::round(meanBgr[1]), 0.0, 255.0));
-      vb.r = static_cast<unsigned int>(std::clamp(std::round(meanBgr[2]), 0.0, 255.0));
-      rawBars.push_back(vb);
+      // Check if a tall saturated bar is actually vertically stacked solid-colored segments
+      // touching with zero white gap (e.g., raster/scanned stacked bar charts). Split along
+      // sharp horizontal RGB transitions separating smooth segments >= 8 px tall.
+      bool splitStacked = false;
+      if (rc.height >= 26 && rc.width >= 8 && rc.height <= cropBgr.rows * 0.85) {
+        const int xL = rc.x + rc.width / 4;
+        const int xR = std::max(xL + 1, rc.x + (rc.width * 3) / 4);
+        std::vector<cv::Vec3d> rowRgb(static_cast<size_t>(rc.height), cv::Vec3d(0, 0, 0));
+        for (int dy = 0; dy < rc.height; ++dy) {
+          const uchar* rp = cropBgr.ptr<uchar>(rc.y + dy);
+          double sb = 0.0, sg = 0.0, sr = 0.0;
+          int pxCnt = 0;
+          for (int x = xL; x < xR; ++x) {
+            sb += rp[3 * x];
+            sg += rp[3 * x + 1];
+            sr += rp[3 * x + 2];
+            ++pxCnt;
+          }
+          if (pxCnt > 0) {
+            rowRgb[static_cast<size_t>(dy)] = cv::Vec3d(sb / pxCnt, sg / pxCnt, sr / pxCnt);
+          }
+        }
+        std::vector<int> cuts;
+        cuts.push_back(0);
+        int segStart = 0;
+        for (int dy = 6; dy + 6 < rc.height; ++dy) {
+          if (dy - segStart < 8) continue;
+          // Compare 3-row average above vs 3-row average below (ignoring 1-2px AA boundary)
+          cv::Vec3d above = (rowRgb[static_cast<size_t>(dy - 3)] +
+                             rowRgb[static_cast<size_t>(dy - 2)] +
+                             rowRgb[static_cast<size_t>(dy - 1)]) / 3.0;
+          cv::Vec3d below = (rowRgb[static_cast<size_t>(dy + 1)] +
+                             rowRgb[static_cast<size_t>(dy + 2)] +
+                             rowRgb[static_cast<size_t>(dy + 3)]) / 3.0;
+          const double jump = std::fabs(above[0] - below[0]) + std::fabs(above[1] - below[1]) +
+                              std::fabs(above[2] - below[2]);
+          if (jump >= 60.0) {
+            // Confirm local uniformity on both sides so gradients aren't falsely split
+            const double inA = std::fabs(rowRgb[static_cast<size_t>(dy - 3)][0] - rowRgb[static_cast<size_t>(dy - 1)][0]) +
+                               std::fabs(rowRgb[static_cast<size_t>(dy - 3)][1] - rowRgb[static_cast<size_t>(dy - 1)][1]) +
+                               std::fabs(rowRgb[static_cast<size_t>(dy - 3)][2] - rowRgb[static_cast<size_t>(dy - 1)][2]);
+            const double inB = std::fabs(rowRgb[static_cast<size_t>(dy + 1)][0] - rowRgb[static_cast<size_t>(dy + 3)][0]) +
+                               std::fabs(rowRgb[static_cast<size_t>(dy + 1)][1] - rowRgb[static_cast<size_t>(dy + 3)][1]) +
+                               std::fabs(rowRgb[static_cast<size_t>(dy + 1)][2] - rowRgb[static_cast<size_t>(dy + 3)][2]);
+            if (inA < 26.0 && inB < 26.0) {
+              cuts.push_back(dy);
+              segStart = dy;
+              dy += 4;
+            }
+          }
+        }
+        cuts.push_back(rc.height);
+        if (cuts.size() >= 3) {
+          for (size_t ci = 0; ci + 1 < cuts.size(); ++ci) {
+            const int yA = cuts[ci];
+            const int yB = cuts[ci + 1];
+            if (yB - yA < 6) continue;
+            const int mY0 = std::min(yB - 1, yA + std::min(2, (yB - yA) / 4));
+            const int mY1 = std::max(mY0 + 1, yB - std::min(2, (yB - yA) / 4));
+            const cv::Rect subRc(rc.x, rc.y + mY0, rc.width, mY1 - mY0);
+            const cv::Scalar segBgr = cv::mean(cropBgr(subRc));
+            VectorBar vb;
+            vb.box = {region.x0 + rc.x * sx, region.y0 + (rc.y + yA) * sy,
+                      region.x0 + (rc.x + rc.width) * sx, region.y0 + (rc.y + yB) * sy};
+            vb.b = static_cast<unsigned int>(std::clamp(std::round(segBgr[0]), 0.0, 255.0));
+            vb.g = static_cast<unsigned int>(std::clamp(std::round(segBgr[1]), 0.0, 255.0));
+            vb.r = static_cast<unsigned int>(std::clamp(std::round(segBgr[2]), 0.0, 255.0));
+            rawBars.push_back(vb);
+          }
+          splitStacked = true;
+        }
+      }
+      if (!splitStacked) {
+        VectorBar vb;
+        vb.box = {region.x0 + rc.x * sx, region.y0 + rc.y * sy,
+                  region.x0 + (rc.x + rc.width) * sx, region.y0 + (rc.y + rc.height) * sy};
+        vb.b = static_cast<unsigned int>(std::clamp(std::round(meanBgr[0]), 0.0, 255.0));
+        vb.g = static_cast<unsigned int>(std::clamp(std::round(meanBgr[1]), 0.0, 255.0));
+        vb.r = static_cast<unsigned int>(std::clamp(std::round(meanBgr[2]), 0.0, 255.0));
+        rawBars.push_back(vb);
+      }
     }
 
     // Also extract thin colored horizontal line-chart legend swatches (e.g. "— 2025") that
@@ -1659,9 +1733,10 @@ bool isCaptionLine(const std::string& raw) {
   return false;
 }
 
-// Band-wise XY-cut reading-order sort: keeps full-width spanning elements in top-to-bottom
-// order while emitting side-by-side multi-column bands strictly column-by-column (left col
-// then right col), preventing PP-DocLayoutV4 D^2RO from zig-zagging across a clean column gutter.
+// Recursive band-wise N-column XY-cut reading-order sort: keeps full-width & standalone
+// centered header/author elements in top-to-bottom order while emitting side-by-side 2-, 3-,
+// or 4-column bands strictly column-by-column (left to right), preventing PP-DocLayoutV4
+// D^2RO from zig-zagging across clean column gutters.
 void sortPageItemsReadingOrder(std::vector<PageBlockItem>& items, double pageW) {
   if (items.size() <= 1) return;
   auto cmpYX = [](const PageBlockItem& a, const PageBlockItem& b) {
@@ -1678,106 +1753,142 @@ void sortPageItemsReadingOrder(std::vector<PageBlockItem>& items, double pageW) 
   std::sort(items.begin(), items.end(), cmpYX);
   if (pageW <= 1.0) return;
 
-  auto isFullWidthSpan = [&](const PageBlockItem& it) -> bool {
+  // An item is a horizontal band barrier if it spans >52% across the center OR if it is a
+  // standalone centered line (e.g. IEEE author line / short title) crossing the center with
+  // zero side-by-side horizontal peers on its vertical row.
+  std::vector<char> isBarrier(items.size(), 0);
+  for (size_t i = 0; i < items.size(); ++i) {
+    const auto& it = items[i];
     const double w = it.box.w();
-    if (w <= 0.0) return true;
-    return (w >= pageW * 0.52 && it.box.x0 < pageW * 0.44 && it.box.x1 > pageW * 0.56);
-  };
+    if (w <= 0.0 || (w >= pageW * 0.52 && it.box.x0 < pageW * 0.44 && it.box.x1 > pageW * 0.56)) {
+      isBarrier[i] = 1;
+      continue;
+    }
+    if (it.box.x0 < pageW * 0.45 && it.box.x1 > pageW * 0.55) {
+      bool hasPeer = false;
+      for (size_t j = 0; j < items.size(); ++j) {
+        if (j == i) continue;
+        const auto& ot = items[j];
+        const double ovY = std::min(it.box.y1, ot.box.y1) - std::max(it.box.y0, ot.box.y0);
+        const double minH = std::max(8.0, std::min(it.box.h(), ot.box.h()));
+        if (ovY > minH * 0.25 &&
+            (ot.box.x1 <= it.box.x0 + 4.0 || ot.box.x0 >= it.box.x1 - 4.0)) {
+          hasPeer = true;
+          break;
+        }
+      }
+      if (!hasPeer) isBarrier[i] = 1;
+    }
+  }
 
   std::vector<PageBlockItem> result;
   result.reserve(items.size());
 
-  auto flushBand = [&](std::vector<PageBlockItem>& band) {
-    if (band.size() <= 1) {
-      for (auto& b : band) result.push_back(std::move(b));
-      band.clear();
-      return;
-    }
-    std::vector<double> edges;
-    for (const auto& it : band) {
-      edges.push_back(it.box.x0);
-      edges.push_back(it.box.x1);
-    }
-    std::sort(edges.begin(), edges.end());
-    double bestSplit = -1.0;
-    double bestGutter = 0.0;
-    for (size_t i = 0; i + 1 < edges.size(); ++i) {
-      const double mid = 0.5 * (edges[i] + edges[i + 1]);
-      if (mid < pageW * 0.34 || mid > pageW * 0.66) continue;
-      bool crosses = false;
-      int leftCnt = 0, rightCnt = 0;
-      double maxLeftX = -1e18, minRightX = 1e18;
-      for (const auto& it : band) {
-        if (it.box.x0 < mid - 2.0 && it.box.x1 > mid + 2.0) {
-          crosses = true;
-          break;
+  std::function<void(std::vector<PageBlockItem>&, double, double, int)> sortSlice =
+      [&](std::vector<PageBlockItem>& slice, double sX0, double sX1, int depth) {
+        if (slice.size() <= 1) {
+          for (auto& b : slice) result.push_back(std::move(b));
+          slice.clear();
+          return;
         }
-        if (it.box.cx() < mid) {
-          ++leftCnt;
-          maxLeftX = std::max(maxLeftX, it.box.x1);
-        } else {
-          ++rightCnt;
-          minRightX = std::min(minRightX, it.box.x0);
-        }
-      }
-      if (!crosses && leftCnt >= 1 && rightCnt >= 1 && (leftCnt + rightCnt) >= 3) {
-        const double gutter = minRightX - maxLeftX;
-        if (gutter >= std::max(10.0, pageW * 0.015) && gutter > bestGutter) {
-          bestGutter = gutter;
-          bestSplit = mid;
-        }
-      }
-    }
-
-    if (bestSplit > 0.0) {
-      std::vector<PageBlockItem> leftCol, rightCol;
-      for (auto& it : band) {
-        if (it.box.cx() < bestSplit) {
-          leftCol.push_back(std::move(it));
-        } else {
-          rightCol.push_back(std::move(it));
-        }
-      }
-      std::sort(leftCol.begin(), leftCol.end(), cmpWithinCol);
-      std::sort(rightCol.begin(), rightCol.end(), cmpWithinCol);
-      for (auto& it : leftCol) result.push_back(std::move(it));
-      for (auto& it : rightCol) result.push_back(std::move(it));
-    } else {
-      size_t orderedCnt = 0;
-      for (const auto& it : band) {
-        if (it.readingOrder >= 0) ++orderedCnt;
-      }
-      if (orderedCnt >= band.size() * 2 / 3 && orderedCnt >= 2) {
-        std::stable_sort(band.begin(), band.end(), [&](const PageBlockItem& a, const PageBlockItem& b) {
-          if (a.readingOrder >= 0 && b.readingOrder >= 0 && a.readingOrder != b.readingOrder) {
-            return a.readingOrder < b.readingOrder;
+        const double sW = std::max(1.0, sX1 - sX0);
+        double bestSplit = -1.0;
+        double bestGutter = 0.0;
+        if (depth < 4 && slice.size() >= 3 && sW >= pageW * 0.30) {
+          std::vector<double> edges;
+          edges.reserve(slice.size() * 2);
+          for (const auto& it : slice) {
+            edges.push_back(it.box.x0);
+            edges.push_back(it.box.x1);
           }
-          return cmpYX(a, b);
-        });
-      } else {
-        std::sort(band.begin(), band.end(), cmpYX);
-      }
-      for (auto& it : band) result.push_back(std::move(it));
-    }
-    band.clear();
-  };
+          std::sort(edges.begin(), edges.end());
+          const double minMid = sX0 + sW * 0.16;
+          const double maxMid = sX1 - sW * 0.16;
+          for (size_t i = 0; i + 1 < edges.size(); ++i) {
+            const double mid = 0.5 * (edges[i] + edges[i + 1]);
+            if (mid < minMid || mid > maxMid) continue;
+            bool crosses = false;
+            int leftCnt = 0, rightCnt = 0;
+            double maxLeftX = -1e18, minRightX = 1e18;
+            for (const auto& it : slice) {
+              if (it.box.x0 < mid - 2.0 && it.box.x1 > mid + 2.0) {
+                crosses = true;
+                break;
+              }
+              if (it.box.cx() < mid) {
+                ++leftCnt;
+                maxLeftX = std::max(maxLeftX, it.box.x1);
+              } else {
+                ++rightCnt;
+                minRightX = std::min(minRightX, it.box.x0);
+              }
+            }
+            if (!crosses && leftCnt >= 1 && rightCnt >= 1 && (leftCnt + rightCnt) >= 3) {
+              const double gutter = minRightX - maxLeftX;
+              const double minG = (leftCnt >= 4 && rightCnt >= 4)
+                                      ? std::max(3.0, pageW * 0.002)
+                                      : std::max(10.0, pageW * 0.010);
+              if (gutter >= minG && gutter > bestGutter) {
+                bestGutter = gutter;
+                bestSplit = mid;
+              }
+            }
+          }
+        }
+
+        if (bestSplit > 0.0) {
+          std::vector<PageBlockItem> leftCol, rightCol;
+          for (auto& it : slice) {
+            if (it.box.cx() < bestSplit) leftCol.push_back(std::move(it));
+            else rightCol.push_back(std::move(it));
+          }
+          slice.clear();
+          sortSlice(leftCol, sX0, bestSplit, depth + 1);
+          sortSlice(rightCol, bestSplit, sX1, depth + 1);
+          return;
+        }
+
+        if (depth > 0) {
+          std::sort(slice.begin(), slice.end(), cmpWithinCol);
+        } else {
+          size_t orderedCnt = 0;
+          for (const auto& it : slice) {
+            if (it.readingOrder >= 0) ++orderedCnt;
+          }
+          if (orderedCnt >= slice.size() * 2 / 3 && orderedCnt >= 2) {
+            std::stable_sort(slice.begin(), slice.end(),
+                             [&](const PageBlockItem& a, const PageBlockItem& b) {
+                               if (a.readingOrder >= 0 && b.readingOrder >= 0 &&
+                                   a.readingOrder != b.readingOrder) {
+                                 return a.readingOrder < b.readingOrder;
+                               }
+                               return cmpYX(a, b);
+                             });
+          } else {
+            std::sort(slice.begin(), slice.end(), cmpYX);
+          }
+        }
+        for (auto& it : slice) result.push_back(std::move(it));
+        slice.clear();
+      };
 
   std::vector<PageBlockItem> curBand;
-  for (auto& it : items) {
-    if (isFullWidthSpan(it)) {
-      flushBand(curBand);
-      result.push_back(std::move(it));
+  for (size_t i = 0; i < items.size(); ++i) {
+    if (isBarrier[i]) {
+      sortSlice(curBand, 0.0, pageW, 0);
+      result.push_back(std::move(items[i]));
     } else {
-      curBand.push_back(std::move(it));
+      curBand.push_back(std::move(items[i]));
     }
   }
-  flushBand(curBand);
+  sortSlice(curBand, 0.0, pageW, 0);
   items = std::move(result);
 }
 
 // Emits a page's sorted items into `outBlocks`, inserting genuine continuous 2-column Word
-// sections (<w:cols w:num="2"/> + column break) ONLY when a clean multi-block two-column prose
-// band is present (e.g. academic journals / newsletters).
+// sections (<w:cols w:num="2"/> + column break) ONLY when a clean balanced 2-column prose
+// band is present (e.g. academic journals / newsletters). 3+ column bands stay cleanly sorted
+// in exact column-major reading order without mis-forcing a 2-column Word section.
 void emitPageItemsWithColumns(std::vector<PageBlockItem>& items, double pageW, double pageH,
                               bool enableTrueTwoCol, std::vector<DocBlock>& outBlocks) {
   sortPageItemsReadingOrder(items, pageW);
@@ -1786,11 +1897,30 @@ void emitPageItemsWithColumns(std::vector<PageBlockItem>& items, double pageW, d
     return;
   }
 
-  auto isFullWidthSpan = [&](const PageBlockItem& it) -> bool {
+  std::vector<char> isBarrier(items.size(), 0);
+  for (size_t i = 0; i < items.size(); ++i) {
+    const auto& it = items[i];
     const double w = it.box.w();
-    if (w <= 0.0) return true;
-    return (w >= pageW * 0.52 && it.box.x0 < pageW * 0.44 && it.box.x1 > pageW * 0.56);
-  };
+    if (w <= 0.0 || (w >= pageW * 0.52 && it.box.x0 < pageW * 0.44 && it.box.x1 > pageW * 0.56)) {
+      isBarrier[i] = 1;
+      continue;
+    }
+    if (it.box.x0 < pageW * 0.45 && it.box.x1 > pageW * 0.55) {
+      bool hasPeer = false;
+      for (size_t j = 0; j < items.size(); ++j) {
+        if (j == i) continue;
+        const auto& ot = items[j];
+        const double ovY = std::min(it.box.y1, ot.box.y1) - std::max(it.box.y0, ot.box.y0);
+        const double minH = std::max(8.0, std::min(it.box.h(), ot.box.h()));
+        if (ovY > minH * 0.25 &&
+            (ot.box.x1 <= it.box.x0 + 4.0 || ot.box.x0 >= it.box.x1 - 4.0)) {
+          hasPeer = true;
+          break;
+        }
+      }
+      if (!hasPeer) isBarrier[i] = 1;
+    }
+  }
   auto cmpWithinCol = [](const PageBlockItem& a, const PageBlockItem& b) {
     if (std::fabs(a.sortY - b.sortY) > 8.0) return a.sortY < b.sortY;
     return a.sortX < b.sortX;
@@ -1829,7 +1959,7 @@ void emitPageItemsWithColumns(std::vector<PageBlockItem>& items, double pageW, d
     double bestGutter = 0.0;
     for (size_t i = 0; i + 1 < edges.size(); ++i) {
       const double mid = 0.5 * (edges[i] + edges[i + 1]);
-      if (mid < pageW * 0.36 || mid > pageW * 0.64) continue;
+      if (mid < pageW * 0.40 || mid > pageW * 0.60) continue;
       bool crosses = false;
       int leftCnt = 0, rightCnt = 0;
       double maxLeftX = -1e18, minRightX = 1e18;
@@ -1912,13 +2042,13 @@ void emitPageItemsWithColumns(std::vector<PageBlockItem>& items, double pageW, d
   };
 
   std::vector<PageBlockItem> curBand;
-  for (auto& it : items) {
-    if (isFullWidthSpan(it)) {
+  for (size_t i = 0; i < items.size(); ++i) {
+    if (isBarrier[i]) {
       flushBand(curBand);
       switchCols(1, 425);
-      outBlocks.push_back(std::move(it.block));
+      outBlocks.push_back(std::move(items[i].block));
     } else {
-      curBand.push_back(std::move(it));
+      curBand.push_back(std::move(items[i]));
     }
   }
   flushBand(curBand);
@@ -2791,9 +2921,7 @@ std::string sanitizeFormulaLatex(const std::string& raw, bool* outSuspicious) {
          stripOuter("$", "$")) {
   }
   if (s.find("\\frac{1}{\\int") != std::string::npos ||
-      s.find("\\frac{1}{\\sum") != std::string::npos ||
-      s.find("\\begin{array}") != std::string::npos ||
-      s.find("\\begin{aligned}") != std::string::npos) {
+      s.find("\\frac{1}{\\sum") != std::string::npos) {
     if (outSuspicious) *outSuspicious = true;
   }
   // Deduplicate identical rows inside \begin{aligned}...\end{aligned} or \begin{array}...\end{array}.
@@ -2954,11 +3082,17 @@ cv::Mat maybeSuppressBleedThrough(const cv::Mat& bgr, const std::vector<RectD>& 
 // Detects and splits scanned landscape two-page book spreads along a clean center gutter or
 // dark binding spine valley (rejecting wide single-page landscape tables/slides whose rules
 // or text lines cross the page center).
-std::vector<cv::Mat> detectAndSplitBookSpread(const cv::Mat& pageBgr, DocSpreadSplitMode mode) {
-  if (pageBgr.empty() || mode == DocSpreadSplitMode::Off) return {pageBgr};
+std::vector<cv::Mat> detectAndSplitBookSpread(const cv::Mat& pageBgrIn, DocSpreadSplitMode mode) {
+  if (pageBgrIn.empty() || mode == DocSpreadSplitMode::Off) return {pageBgrIn};
+  const int H0 = pageBgrIn.rows;
+  const int W0 = pageBgrIn.cols;
+  if (W0 < static_cast<int>(H0 * 1.24) || W0 < 1200 || H0 < 800) return {pageBgrIn};
+
+  // Pre-deskew landscape spreads before projecting the vertical center gutter / dark spine
+  // valley so mild 1-4 deg scan tilt does not smear or occlude the binding crease.
+  cv::Mat pageBgr = preprocess_detail::maybeDeskew(pageBgrIn, nullptr);
   const int H = pageBgr.rows;
   const int W = pageBgr.cols;
-  if (W < static_cast<int>(H * 1.24) || W < 1200 || H < 800) return {pageBgr};
 
   if (mode == DocSpreadSplitMode::Always) {
     const int mid = W / 2;
@@ -3011,12 +3145,12 @@ std::vector<cv::Mat> detectAndSplitBookSpread(const cv::Mat& pageBgr, DocSpreadS
   // Confirm substantive content on BOTH left half and right half.
   int leftActiveCols = 0, rightActiveCols = 0;
   for (int x = W / 20; x < static_cast<int>(W * 0.42); ++x) {
-    if (colInkFrac[static_cast<size_t>(x)] >= 0.025) ++leftActiveCols;
+    if (colInkFrac[static_cast<size_t>(x)] >= 0.012) ++leftActiveCols;
   }
   for (int x = static_cast<int>(W * 0.58); x < W - W / 20; ++x) {
-    if (colInkFrac[static_cast<size_t>(x)] >= 0.025) ++rightActiveCols;
+    if (colInkFrac[static_cast<size_t>(x)] >= 0.012) ++rightActiveCols;
   }
-  if (leftActiveCols < W * 0.14 || rightActiveCols < W * 0.14) return {pageBgr};
+  if (leftActiveCols < W * 0.08 || rightActiveCols < W * 0.08) return {pageBgr};
 
   // Case 1: Clean blank white center gutter >= 4.2% of page width inside [0.43*W .. 0.57*W].
   int bestBlankX0 = -1, bestBlankX1 = -1;
@@ -3262,7 +3396,7 @@ void analyzeTextLineVisuals(const cv::Mat& ocrBgr, const cv::Mat& visualBgr,
         const double meanS = strokeSum / static_cast<double>(strokeVals.size());
         const double varS = std::max(0.0, strokeSqSum / static_cast<double>(strokeVals.size()) - meanS * meanS);
         const double cvS = (meanS > 0.1) ? (std::sqrt(varS) / meanS) : 0.0;
-        if (meanHBar > 0.5 && (meanVStem / meanHBar) >= 1.38 && cvS >= 0.36) {
+        if (meanHBar > 0.5 && (meanVStem / meanHBar) >= 1.24 && cvS >= 0.28) {
           tl.serifStyle = true;
         }
       }
@@ -3733,12 +3867,16 @@ void detectShadedBannerCards(const cv::Mat& visualBgr,
       }
     }
   }
-  // Remove text/thin lines via heavy morphological opening so ONLY large solid rectangular
-  // filled panels/banners survive!
+  // Seal interior light-colored text strokes inside dark hero banners before heavy opening
+  // so white headlines punched out of dark navy panels do not fracture the banner mask!
+  cv::Mat preClosed;
+  cv::morphologyEx(fillMask, preClosed, cv::MORPH_CLOSE,
+                   cv::getStructuringElement(cv::MORPH_RECT, cv::Size(11, 11)));
+  // Remove thin borders/lines via heavy morphological opening so ONLY solid rectangular panels survive.
   const int kW = std::max(12, sw / 16);
-  const int kH = std::max(8, sh / 28);
+  const int kH = std::max(7, sh / 32);
   cv::Mat opened;
-  cv::morphologyEx(fillMask, opened, cv::MORPH_OPEN,
+  cv::morphologyEx(preClosed, opened, cv::MORPH_OPEN,
                    cv::getStructuringElement(cv::MORPH_RECT, cv::Size(kW, kH)));
   cv::Mat closed;
   cv::morphologyEx(opened, closed, cv::MORPH_CLOSE,
@@ -4626,28 +4764,37 @@ int verifyAndCorrectPageOrientation(cv::Mat& pageBgr, ClsModel* docOriModel,
                                     OcrPipeline* ocrPipe, const std::atomic<bool>* cancel) {
   if (pageBgr.empty()) return 0;
   int cwFix = 0;
+  double docOriZeroScore = 0.0;
   if (docOriModel) {
     try {
       const auto [oriLbl, oriScore] = docOriModel->classifyWithScore(pageBgr);
       const int predAngle = std::atoi(oriLbl.c_str());
+      if (predAngle == 0) docOriZeroScore = oriScore;
       const int candFix = (predAngle == 90 || predAngle == 180 || predAngle == 270)
                               ? ((360 - predAngle) % 360)
                               : 0;
-      if (candFix != 0 && oriScore >= 0.80) {
-        bool confirmed = (oriScore >= 0.96);
+      if (candFix != 0 && oriScore >= 0.55) {
+        bool confirmed = (oriScore >= 0.94);
         if (!confirmed && ocrPipe) {
           const cv::Mat probe = orientation::downscaleToLongSide(pageBgr, 1280);
-          orientation::Config cfg;
-          cfg.recSampleK = 6;
-          auto detFn = [&](const cv::Mat& img, std::vector<double>* sc) {
-            return ocrPipe->detectOnly(img, sc, cancel, /*keepDetLoaded=*/true);
-          };
-          auto recFn = [&](const std::vector<cv::Mat>& crops) {
-            return ocrPipe->recognizeCrops(crops, cancel, /*deferRelease=*/true);
-          };
-          const double cOrig = orientation::recConfidence(probe, 0, detFn, recFn, cfg, cancel);
-          const double cRot = orientation::recConfidence(probe, candFix, detFn, recFn, cfg, cancel);
-          confirmed = (cRot >= 0.0 && (cOrig < 0.0 || cRot >= cOrig + 0.05));
+          if (candFix == 180) {
+            int sampled = 0;
+            const double upFrac = ocrPipe->probeUpsideDownFraction(probe, cancel, &sampled);
+            if (sampled >= 3 && upFrac >= 0.55) confirmed = true;
+          }
+          if (!confirmed) {
+            orientation::Config cfg;
+            cfg.recSampleK = 6;
+            auto detFn = [&](const cv::Mat& img, std::vector<double>* sc) {
+              return ocrPipe->detectOnly(img, sc, cancel, /*keepDetLoaded=*/true);
+            };
+            auto recFn = [&](const std::vector<cv::Mat>& crops) {
+              return ocrPipe->recognizeCrops(crops, cancel, /*deferRelease=*/true);
+            };
+            const double cOrig = orientation::recConfidence(probe, 0, detFn, recFn, cfg, cancel);
+            const double cRot = orientation::recConfidence(probe, candFix, detFn, recFn, cfg, cancel);
+            confirmed = (cRot >= 0.0 && (cOrig < 0.0 || cRot >= cOrig + 0.04));
+          }
         }
         if (confirmed) cwFix = candFix;
       }
@@ -4667,6 +4814,19 @@ int verifyAndCorrectPageOrientation(cv::Mat& pageBgr, ClsModel* docOriModel,
       };
       const auto dec = orientation::decideOrientation(pageBgr, detFn, recFn, cfg, cancel);
       cwFix = dec.degrees;
+    } catch (const Cancelled&) {
+      throw;
+    } catch (...) {
+    }
+  }
+  // Safety net for 180-deg upside-down scans missed by doc_ori (e.g. sparse tables/forms):
+  // when doc_ori isn't overwhelmingly confident in 0 deg, consult textline_ori majority vote.
+  if (cwFix == 0 && ocrPipe && docOriZeroScore < 0.96) {
+    try {
+      const cv::Mat probe = orientation::downscaleToLongSide(pageBgr, 1280);
+      int sampled = 0;
+      const double upFrac = ocrPipe->probeUpsideDownFraction(probe, cancel, &sampled);
+      if (sampled >= 3 && upFrac >= 0.65) cwFix = 180;
     } catch (const Cancelled&) {
       throw;
     } catch (...) {
@@ -5277,6 +5437,166 @@ RasterPageResult processRasterPage(
     ropt.force2dTiling = (opt.pdf.detTiling == DetTilingMode::Always);
     auto boxes = ocrPipe->run(ocrMasked, nullptr, cancel, nullptr, ropt);
 
+    // Pixel-level vertical blank-gutter de-bridging for tight-gutter 3-/4-column newspapers
+    // (e.g. U.S. Federal Register / The Guardian): when ocrMasked has clean page-spanning
+    // vertical white strips (>=14px wide, <0.8% ink) with dense text on both sides, split any
+    // DBNet box that bridged across a gutter (verified by a blank interior pixel gap) and
+    // batch re-recognize its column segments in a single fast recognizeCrops() pass.
+    if (boxes.size() >= 16 && W >= 900 && H >= 900) {
+      const int gy0 = H / 10;
+      const int gy1 = H - H / 10;
+      const int gSpanY = std::max(1, gy1 - gy0);
+      std::vector<double> gColInk(static_cast<size_t>(W), 0.0);
+      for (int x = 0; x < W; ++x) {
+        int ink = 0;
+        for (int y = gy0; y < gy1; y += 2) {
+          const uchar* px = ocrMasked.ptr<uchar>(y) + x * 3;
+          const int lum = (static_cast<int>(px[0]) + 2 * static_cast<int>(px[1]) + static_cast<int>(px[2])) >> 2;
+          if (lum < 185) ++ink;
+        }
+        gColInk[static_cast<size_t>(x)] = static_cast<double>(ink) / static_cast<double>((gSpanY + 1) / 2);
+      }
+      struct ColGutter { int x0 = 0, x1 = 0, mid = 0; };
+      std::vector<ColGutter> pageGutters;
+      const int minGW = std::max(14, W / 110);
+      int curS = -1;
+      for (int x = W / 8; x <= W - W / 8; ++x) {
+        if (gColInk[static_cast<size_t>(x)] <= 0.008) {
+          if (curS < 0) curS = x;
+        } else if (curS >= 0) {
+          if (x - curS >= minGW) {
+            pageGutters.push_back({curS, x, (curS + x) / 2});
+          }
+          curS = -1;
+        }
+      }
+      // Keep only gutters with substantive active ink on both sides and outside tables/graphics.
+      std::vector<ColGutter> validGutters;
+      for (const auto& cg : pageGutters) {
+        int lAct = 0, rAct = 0;
+        for (int x = W / 20; x < cg.x0; ++x) {
+          if (gColInk[static_cast<size_t>(x)] >= 0.025) ++lAct;
+        }
+        for (int x = cg.x1; x < W - W / 20; ++x) {
+          if (gColInk[static_cast<size_t>(x)] >= 0.025) ++rAct;
+        }
+        if (lAct < W / 12 || rAct < W / 12) continue;
+        bool inNonText = false;
+        for (const auto& trc : confirmedTableRects) {
+          if (cg.mid > trc.x0 && cg.mid < trc.x1 && trc.h() > H * 0.45) { inNonText = true; break; }
+        }
+        if (!inNonText) validGutters.push_back(cg);
+      }
+      if (!validGutters.empty() && validGutters.size() <= 4) {
+        struct SplitJob {
+          size_t boxIdx = 0;
+          std::vector<cv::Rect> segRects;
+          size_t cropBase = 0;
+        };
+        std::vector<SplitJob> jobs;
+        std::vector<cv::Mat> crops;
+        for (size_t bi = 0; bi < boxes.size(); ++bi) {
+          const auto& ob = boxes[bi];
+          const int bx0 = std::clamp(static_cast<int>(std::floor(ob.rect.x1)), 0, W - 1);
+          const int by0 = std::clamp(static_cast<int>(std::floor(ob.rect.y1)), 0, H - 1);
+          const int bx1 = std::clamp(static_cast<int>(std::ceil(ob.rect.x2)), bx0 + 1, W);
+          const int by1 = std::clamp(static_cast<int>(std::ceil(ob.rect.y2)), by0 + 1, H);
+          if (by1 - by0 < 6 || bx1 - bx0 < 40) continue;
+          // Find all valid gutters crossed by this box where the box itself is blank inside the gutter.
+          std::vector<int> cutXs;
+          for (const auto& cg : validGutters) {
+            if (bx0 < cg.x0 - 8 && bx1 > cg.x1 + 8) {
+              const int sx0 = std::max(bx0 + 6, cg.x0 - 4);
+              const int sx1 = std::min(bx1 - 6, cg.x1 + 4);
+              int bestRun = 0, bestMid = cg.mid, curR = -1;
+              for (int x = sx0; x < sx1; ++x) {
+                int ink = 0;
+                for (int y = by0 + 1; y < by1 - 1; ++y) {
+                  const uchar* px = ocrMasked.ptr<uchar>(y) + x * 3;
+                  const int lum = (static_cast<int>(px[0]) + 2 * static_cast<int>(px[1]) + static_cast<int>(px[2])) >> 2;
+                  if (lum < 195) ++ink;
+                }
+                if (ink <= 1) {
+                  if (curR < 0) curR = x;
+                } else if (curR >= 0) {
+                  if (x - curR > bestRun) { bestRun = x - curR; bestMid = (curR + x) / 2; }
+                  curR = -1;
+                }
+              }
+              if (curR >= 0 && sx1 - curR > bestRun) {
+                bestRun = sx1 - curR;
+                bestMid = (curR + sx1) / 2;
+              }
+              if (bestRun >= std::max(8, (cg.x1 - cg.x0) / 3)) {
+                cutXs.push_back(bestMid);
+              }
+            }
+          }
+          if (cutXs.empty()) continue;
+          SplitJob job;
+          job.boxIdx = bi;
+          job.cropBase = crops.size();
+          int segL = bx0;
+          cutXs.push_back(bx1);
+          for (int cxCut : cutXs) {
+            const int segR = std::min(bx1, cxCut);
+            if (segR - segL >= 10) {
+              const int py0 = std::max(0, by0 - 2);
+              const int py1 = std::min(H, by1 + 2);
+              const cv::Rect rc(segL, py0, segR - segL, py1 - py0);
+              job.segRects.push_back(rc);
+              crops.push_back(ocrMasked(rc).clone());
+            }
+            segL = std::min(bx1, cxCut + 1);
+          }
+          if (job.segRects.size() >= 2) jobs.push_back(std::move(job));
+        }
+        if (!jobs.empty() && !crops.empty()) {
+          try {
+            auto recs = ocrPipe->recognizeCrops(crops, cancel, /*deferRelease=*/true);
+            std::vector<char> replaced(boxes.size(), 0);
+            std::vector<OcrBox> extraBoxes;
+            for (const auto& job : jobs) {
+              bool anyValid = false;
+              std::vector<OcrBox> segs;
+              for (size_t si = 0; si < job.segRects.size(); ++si) {
+                const size_t ri = job.cropBase + si;
+                if (ri >= recs.size()) continue;
+                const std::string t = trimUtf8(recs[ri].first);
+                if (t.empty()) continue;
+                OcrBox nb;
+                const cv::Rect& rc = job.segRects[si];
+                nb.rect = {static_cast<double>(rc.x), static_cast<double>(rc.y),
+                           static_cast<double>(rc.x + rc.width), static_cast<double>(rc.y + rc.height)};
+                nb.poly = {cv::Point(rc.x, rc.y), cv::Point(rc.x + rc.width, rc.y),
+                           cv::Point(rc.x + rc.width, rc.y + rc.height), cv::Point(rc.x, rc.y + rc.height)};
+                nb.text = t;
+                nb.score = recs[ri].second;
+                segs.push_back(std::move(nb));
+                anyValid = true;
+              }
+              if (anyValid && segs.size() >= 2) {
+                replaced[job.boxIdx] = 1;
+                for (auto& sb : segs) extraBoxes.push_back(std::move(sb));
+              }
+            }
+            if (!extraBoxes.empty()) {
+              std::vector<OcrBox> rebuilt;
+              rebuilt.reserve(boxes.size() + extraBoxes.size());
+              for (size_t bi = 0; bi < boxes.size(); ++bi) {
+                if (!replaced[bi]) rebuilt.push_back(std::move(boxes[bi]));
+              }
+              for (auto& eb : extraBoxes) rebuilt.push_back(std::move(eb));
+              boxes = std::move(rebuilt);
+            }
+          } catch (const Cancelled&) {
+            throw;
+          } catch (...) {
+          }
+        }
+      }
+    }
+
     auto isDiagonalWatermarkBox = [&](const OcrBox& ob, const RectD& rb) -> bool {
       if (ob.poly.size() < 4) return false;
       const double dx01 = static_cast<double>(ob.poly[1].x - ob.poly[0].x);
@@ -5497,8 +5817,27 @@ RasterPageResult processRasterPage(
   // -------------------------------------------------------------------------
   std::vector<RectD> consumedFormulaRects;
   std::vector<TextLine> inlineFormulaLines;
+  // Prioritize display_formula before inline_formula and cap per-page FormulaNet calls so
+  // dense technical standards with 40+ tiny inline variables never stall on CPU.
+  std::stable_sort(formulaRegions.begin(), formulaRegions.end(),
+                   [](const OrderedRect& a, const OrderedRect& b) {
+                     const bool aDisp = (a.label != "inline_formula");
+                     const bool bDisp = (b.label != "inline_formula");
+                     if (aDisp != bDisp) return aDisp > bDisp;
+                     return a.score > b.score;
+                   });
+  int autoVlmFormulaBudget = (opt.vlmMode == DocVlmMode::Always) ? 32 : 2;
+  int inlineFormulaCount = 0;
+  int displayFormulaCount = 0;
+  const auto formulaStageStart = std::chrono::steady_clock::now();
   for (const OrderedRect& freg : formulaRegions) {
     if (cancel && cancel->load()) throw Cancelled();
+    if (displayFormulaCount + inlineFormulaCount >= 3) {
+      const double fElapsed = std::chrono::duration<double>(
+                                  std::chrono::steady_clock::now() - formulaStageStart)
+                                  .count();
+      if (fElapsed > 38.0) break;
+    }
     const RectD& fr = freg.rect;
     bool inTable = false;
     for (const auto& trc : confirmedTableRects) {
@@ -5513,6 +5852,12 @@ RasterPageResult processRasterPage(
     // titles or plain code/parameter strings (e.g. "/Rotate = 270)" inside a page heading),
     // which otherwise trigger a 60s FormulaNet decoder loop and emit a spurious image.
     const bool isInline = (freg.label == "inline_formula");
+    if (isInline && inlineFormulaCount >= 5) continue;
+    if (!isInline && displayFormulaCount >= 10) continue;
+    if (inlineFormulaCount + displayFormulaCount >= 12) continue;
+    // Skip oversized non-formula diagrams (e.g. wide multi-line chemical schematics) that push
+    // FormulaNet into a 512-token CPU decoder loop without producing valid OMML.
+    if (!isInline && fr.h() > H * 0.22 && fr.w() > W * 0.55) continue;
     bool coveredByOcr = false;
     if (isInline) {
       bool insideHeading = false;
@@ -5532,7 +5877,13 @@ RasterPageResult processRasterPage(
         if (rectOverlapRatio(fr, tl.box) > 0.55 || rectOverlapRatio(tl.box, fr) > 0.55) {
           coveredByOcr = true;
           // If OCR already read clean text containing CJK or a 4+ letter English word (like
-          // "Rotate", "CropBox", "PDF") inside a single-line box, keep the clean OCR text.
+          // "Rotate", "CropBox", "PDF") inside a single-line box, OR read a compact single-line
+          // inline expression with high confidence (>= 0.88), keep the clean OCR text.
+          if (tl.ocrScore >= 0.88 && fr.h() <= std::max(28.0, effDpi * 0.21) &&
+              tl.box.h() < fr.h() * 1.8) {
+            coveredByCleanPlainText = true;
+            break;
+          }
           int alphaRun = 0, maxAlphaRun = 0;
           bool hasCjk = false;
           for (size_t k = 0; k < tl.text.size(); ++k) {
@@ -5555,6 +5906,8 @@ RasterPageResult processRasterPage(
       }
       if (coveredByCleanPlainText) continue;
     }
+    if (isInline) ++inlineFormulaCount;
+    else ++displayFormulaCount;
 
     const int pad = 4;
     const int x0 = std::clamp(static_cast<int>(std::floor(fr.x0)) - pad, 0, W - 1);
@@ -5597,7 +5950,9 @@ RasterPageResult processRasterPage(
         }
       }
     }
-    if (opt.vlmMode == DocVlmMode::Auto && (latex.empty() || formulaSuspicious)) {
+    if (opt.vlmMode == DocVlmMode::Auto && (latex.empty() || formulaSuspicious) &&
+        autoVlmFormulaBudget > 0) {
+      --autoVlmFormulaBudget;
       tryVlmFormula();
     }
 
@@ -6023,73 +6378,228 @@ RasterPageResult processRasterPage(
     const double pageLineMult =
         std::clamp(std::round(((bodyPx + pageMedGap) / bodyPx) * 20.0) / 20.0, 1.15, 1.75);
 
-    // Segment bodyLines into horizontal bands around center-crossing lines and wide obstacles
-    // ONLY when genuine side-by-side two-column pairs exist; on single-column pages keep all
-    // lines between wide obstacles in ONE unified band so bodyLeft/bodyRight and paragraph
-    // wrapping never split across arbitrary width thresholds.
-    auto isFullSpanLine = [&](const TextLine& l) {
-      return l.box.x0 < W * 0.45 && l.box.x1 > W * 0.55;
+    // Segment bodyLines into horizontal bands around full-span / standalone centered headers
+    // and wide obstacles, then apply recursive N-column XY-cut (supporting 2-, 3-, and 4-column
+    // newspapers/magazines) while strictly guarding TOC right-margin page numbers from splitting.
+    auto isShortTocPageNum = [](const std::string& raw) -> bool {
+      const std::string s = trimUtf8(raw);
+      if (s.empty() || s.size() > 6) return false;
+      int digits = 0;
+      for (char ch : s) {
+        if (ch >= '0' && ch <= '9') { ++digits; continue; }
+        if (ch == 'i' || ch == 'v' || ch == 'x' || ch == 'I' || ch == 'V' || ch == 'X' ||
+            ch == '-' || ch == '.') continue;
+        return false;
+      }
+      return digits >= 1 || s.size() <= 4;
     };
-    auto flushLineBand = [&](std::vector<TextLine>& band) {
-      if (band.empty()) return;
-      std::vector<double> edges;
-      for (const auto& l : band) {
-        edges.push_back(l.box.x0);
-        edges.push_back(l.box.x1);
-      }
-      std::sort(edges.begin(), edges.end());
-      double bestSplit = -1.0;
-      double bestGutter = 0.0;
-      for (size_t i = 0; i + 1 < edges.size(); ++i) {
-        const double mid = 0.5 * (edges[i] + edges[i + 1]);
-        if (mid < W * 0.36 || mid > W * 0.64) continue;
-        bool crosses = false;
-        int lCnt = 0, rCnt = 0;
-        double maxL = -1e18, minR = 1e18;
-        for (const auto& l : band) {
-          if (l.box.x0 < mid - 2.0 && l.box.x1 > mid + 2.0) {
-            crosses = true;
-            break;
+    auto isFullSpanLine = [&](const TextLine& l, size_t idx) -> bool {
+      const double w = l.box.w();
+      if (w >= W * 0.50 && l.box.x0 < W * 0.45 && l.box.x1 > W * 0.55) return true;
+      // Standalone centered title / author line crossing page center with zero horizontal peers.
+      if (l.box.x0 < W * 0.45 && l.box.x1 > W * 0.55) {
+        const double lh = std::max(10.0, l.box.h());
+        for (size_t k = 0; k < ySorted.size(); ++k) {
+          if (k == idx) continue;
+          const auto& b = ySorted[k];
+          if (std::fabs(b.box.cy() - l.box.cy()) <= std::max(lh, b.box.h()) * 0.9 &&
+              (b.box.x1 <= l.box.x0 + 4.0 || b.box.x0 >= l.box.x1 - 4.0)) {
+            return false;
           }
-          if (l.box.cx() < mid) {
-            ++lCnt;
-            maxL = std::max(maxL, l.box.x1);
+        }
+        return true;
+      }
+      return false;
+    };
+    // Helper to detect a real vertical blank whitespace column gutter inside a DBNet-bridged
+    // line box on tight-gutter 3-/4-column newspapers (e.g. Federal Register / The Guardian).
+    auto findLinePixelGap = [&](const RectD& box, double targetX, double* outGapX) -> bool {
+      if (ocrBgr.empty()) return false;
+      const int y0 = std::clamp(static_cast<int>(std::floor(box.y0)) + 2, 0, H - 1);
+      const int y1 = std::clamp(static_cast<int>(std::ceil(box.y1)) - 2, y0 + 1, H);
+      const int sx0 = std::clamp(static_cast<int>(std::floor(targetX)) - 28,
+                                 static_cast<int>(std::floor(box.x0)) + 16, W - 1);
+      const int sx1 = std::clamp(static_cast<int>(std::ceil(targetX)) + 28,
+                                 sx0, static_cast<int>(std::ceil(box.x1)) - 16);
+      if (sx1 - sx0 < 8 || y1 - y0 < 6) return false;
+      int bestRun = 0, bestCenter = -1, curStart = -1;
+      for (int x = sx0; x < sx1; ++x) {
+        int ink = 0;
+        for (int y = y0; y < y1; ++y) {
+          const uchar* px = ocrBgr.ptr<uchar>(y) + x * 3;
+          const int lum = (static_cast<int>(px[0]) + 2 * static_cast<int>(px[1]) + static_cast<int>(px[2])) >> 2;
+          if (lum < 195) ++ink;
+        }
+        if (ink <= 1) {
+          if (curStart < 0) curStart = x;
+        } else if (curStart >= 0) {
+          const int run = x - curStart;
+          if (run > bestRun) { bestRun = run; bestCenter = (curStart + x) / 2; }
+          curStart = -1;
+        }
+      }
+      if (curStart >= 0 && sx1 - curStart > bestRun) {
+        bestRun = sx1 - curStart;
+        bestCenter = (curStart + sx1) / 2;
+      }
+      const int minGapPx = std::max(7, static_cast<int>(std::round(box.h() * 0.36)));
+      if (bestRun >= minGapPx && bestCenter > 0) {
+        if (outGapX) *outGapX = static_cast<double>(bestCenter);
+        return true;
+      }
+      return false;
+    };
+
+    std::function<void(std::vector<TextLine>&, double, double, int)> flushColSlice =
+        [&](std::vector<TextLine>& slice, double sX0, double sX1, int depth) {
+          if (slice.empty()) return;
+          const double sW = std::max(1.0, sX1 - sX0);
+          double bestSplit = -1.0;
+          double bestScore = -1.0;
+          bool bestHasCrossings = false;
+          if (depth < 4 && slice.size() >= 4 && sW >= W * 0.32) {
+            std::vector<double> edges;
+            edges.reserve(slice.size() * 2);
+            for (const auto& l : slice) {
+              edges.push_back(l.box.x0);
+              edges.push_back(l.box.x1);
+            }
+            std::sort(edges.begin(), edges.end());
+            const double minMid = sX0 + sW * 0.16;
+            const double maxMid = sX1 - sW * 0.16;
+            for (size_t i = 0; i + 1 < edges.size(); ++i) {
+              if (edges[i + 1] - edges[i] < 1.0) continue;
+              const double mid = 0.5 * (edges[i] + edges[i + 1]);
+              if (mid < minMid || mid > maxMid) continue;
+              int crossCnt = 0;
+              int lCnt = 0, rCnt = 0, rPageNumCnt = 0;
+              double maxL = -1e18, minR = 1e18;
+              for (const auto& l : slice) {
+                if (l.box.x0 < mid - 2.0 && l.box.x1 > mid + 2.0) {
+                  ++crossCnt;
+                } else if (l.box.cx() < mid) {
+                  ++lCnt;
+                  maxL = std::max(maxL, l.box.x1);
+                } else {
+                  ++rCnt;
+                  minR = std::min(minR, l.box.x0);
+                  if (isShortTocPageNum(l.text)) ++rPageNumCnt;
+                }
+              }
+              if (rPageNumCnt * 4 >= std::max(1, rCnt) * 3) continue;
+              const double g = minR - maxL;
+              // Tight-gutter 3-/4-column newspapers (e.g. 27px printed gutter minus ~14px DBNet
+              // unclip expansion) can have 4..13px box gaps across 10+ cleanly aligned column lines.
+              const double denseMinGutter =
+                  (lCnt >= 5 && rCnt >= 5) ? std::max(3.0, W * 0.002) : std::max(14.0, W * 0.014);
+              const bool cleanSplit = (crossCnt == 0 && lCnt >= 2 && rCnt >= 2 &&
+                                       g >= denseMinGutter);
+              const bool softNewspaperSplit =
+                  (crossCnt >= 1 && lCnt >= 5 && rCnt >= 5 &&
+                   crossCnt * 10 <= (lCnt + rCnt) && g >= 0.0);
+              if (cleanSplit || softNewspaperSplit) {
+                const double sc = g + (cleanSplit ? 1000.0 : 0.0) - static_cast<double>(crossCnt) * 20.0;
+                if (sc > bestScore) {
+                  bestScore = sc;
+                  bestSplit = mid;
+                  bestHasCrossings = !cleanSplit;
+                }
+              }
+            }
+          }
+          if (bestSplit > 0.0 && bestHasCrossings) {
+            int crossTotal = 0, gapVerified = 0;
+            for (const auto& l : slice) {
+              if (l.box.x0 < bestSplit - 2.0 && l.box.x1 > bestSplit + 2.0) {
+                ++crossTotal;
+                double gx = 0.0;
+                if (findLinePixelGap(l.box, bestSplit, &gx)) ++gapVerified;
+              }
+            }
+            if (crossTotal > 0 && gapVerified * 2 < crossTotal) {
+              bestSplit = -1.0;
+            }
+          }
+          if (bestSplit > 0.0) {
+            std::vector<TextLine> leftLines, rightLines;
+            std::vector<cv::Mat> splitCrops;
+            struct PendingSplit {
+              TextLine orig;
+              RectD lBox, rBox;
+              size_t cropIdxL = 0, cropIdxR = 0;
+            };
+            std::vector<PendingSplit> pending;
+            for (auto& l : slice) {
+              if (l.box.x0 < bestSplit - 2.0 && l.box.x1 > bestSplit + 2.0) {
+                double gx = bestSplit;
+                if (ocrPipe && findLinePixelGap(l.box, bestSplit, &gx)) {
+                  const int ly0 = std::clamp(static_cast<int>(std::floor(l.box.y0)) - 2, 0, H - 1);
+                  const int ly1 = std::clamp(static_cast<int>(std::ceil(l.box.y1)) + 2, ly0 + 1, H);
+                  const int lx0 = std::clamp(static_cast<int>(std::floor(l.box.x0)) - 2, 0, W - 1);
+                  const int lx1 = std::clamp(static_cast<int>(std::floor(gx)) - 1, lx0 + 1, W);
+                  const int rx0 = std::clamp(static_cast<int>(std::ceil(gx)) + 1, 0, W - 1);
+                  const int rx1 = std::clamp(static_cast<int>(std::ceil(l.box.x1)) + 2, rx0 + 1, W);
+                  if (lx1 - lx0 >= 10 && rx1 - rx0 >= 10) {
+                    PendingSplit ps;
+                    ps.orig = std::move(l);
+                    ps.lBox = {static_cast<double>(lx0), ps.orig.box.y0, static_cast<double>(lx1), ps.orig.box.y1};
+                    ps.rBox = {static_cast<double>(rx0), ps.orig.box.y0, static_cast<double>(rx1), ps.orig.box.y1};
+                    ps.cropIdxL = splitCrops.size();
+                    splitCrops.push_back(ocrBgr(cv::Rect(lx0, ly0, lx1 - lx0, ly1 - ly0)).clone());
+                    ps.cropIdxR = splitCrops.size();
+                    splitCrops.push_back(ocrBgr(cv::Rect(rx0, ly0, rx1 - rx0, ly1 - ly0)).clone());
+                    pending.push_back(std::move(ps));
+                    continue;
+                  }
+                }
+              }
+              if (l.box.cx() < bestSplit) leftLines.push_back(std::move(l));
+              else rightLines.push_back(std::move(l));
+            }
+            if (!pending.empty() && ocrPipe) {
+              try {
+                auto recs = ocrPipe->recognizeCrops(splitCrops, cancel, /*deferRelease=*/true);
+                for (auto& ps : pending) {
+                  std::string lt = (ps.cropIdxL < recs.size()) ? correctScannedOcrText(trimUtf8(recs[ps.cropIdxL].first)) : "";
+                  std::string rt = (ps.cropIdxR < recs.size()) ? correctScannedOcrText(trimUtf8(recs[ps.cropIdxR].first)) : "";
+                  if (!lt.empty() && !rt.empty()) {
+                    TextLine nl = ps.orig;
+                    nl.box = ps.lBox;
+                    nl.text = std::move(lt);
+                    nl.runs.clear();
+                    TextLine nr = ps.orig;
+                    nr.box = ps.rBox;
+                    nr.text = std::move(rt);
+                    nr.runs.clear();
+                    leftLines.push_back(std::move(nl));
+                    rightLines.push_back(std::move(nr));
+                  } else {
+                    if (ps.orig.box.cx() < bestSplit) leftLines.push_back(std::move(ps.orig));
+                    else rightLines.push_back(std::move(ps.orig));
+                  }
+                }
+              } catch (const Cancelled&) {
+                throw;
+              } catch (...) {
+                for (auto& ps : pending) {
+                  if (ps.orig.box.cx() < bestSplit) leftLines.push_back(std::move(ps.orig));
+                  else rightLines.push_back(std::move(ps.orig));
+                }
+              }
+            }
+            slice.clear();
+            flushColSlice(leftLines, sX0, bestSplit, depth + 1);
+            flushColSlice(rightLines, bestSplit, sX1, depth + 1);
           } else {
-            ++rCnt;
-            minR = std::min(minR, l.box.x0);
+            buildScannedParagraphBlocks(std::move(slice), sX0, sX1, static_cast<double>(W),
+                                        static_cast<double>(H), pageBodyFs, pageMedGap, effDpi,
+                                        visualBgr, opt.nativeLists, pageLineMult, pageFontCjk,
+                                        pageFontLatin, isRedHeaderDoc, dividerRules, pageRes.items);
+            slice.clear();
           }
-        }
-        if (!crosses && lCnt >= 2 && rCnt >= 2) {
-          const double g = minR - maxL;
-          if (g >= std::max(14.0, W * 0.015) && g > bestGutter) {
-            bestGutter = g;
-            bestSplit = mid;
-          }
-        }
-      }
-      if (bestSplit > 0.0) {
-        std::vector<TextLine> leftLines, rightLines;
-        for (auto& l : band) {
-          if (l.box.cx() < bestSplit) leftLines.push_back(std::move(l));
-          else rightLines.push_back(std::move(l));
-        }
-        buildScannedParagraphBlocks(std::move(leftLines), 0.0, bestSplit, static_cast<double>(W),
-                                    static_cast<double>(H), pageBodyFs, pageMedGap, effDpi,
-                                    visualBgr, opt.nativeLists, pageLineMult, pageFontCjk,
-                                    pageFontLatin, isRedHeaderDoc, dividerRules, pageRes.items);
-        buildScannedParagraphBlocks(std::move(rightLines), bestSplit, static_cast<double>(W),
-                                    static_cast<double>(W), static_cast<double>(H), pageBodyFs,
-                                    pageMedGap, effDpi, visualBgr, opt.nativeLists, pageLineMult,
-                                    pageFontCjk, pageFontLatin, isRedHeaderDoc, dividerRules,
-                                    pageRes.items);
-      } else {
-        buildScannedParagraphBlocks(std::move(band), 0.0, static_cast<double>(W),
-                                    static_cast<double>(W), static_cast<double>(H), pageBodyFs,
-                                    pageMedGap, effDpi, visualBgr, opt.nativeLists, pageLineMult,
-                                    pageFontCjk, pageFontLatin, isRedHeaderDoc, dividerRules,
-                                    pageRes.items);
-      }
-      band.clear();
+        };
+    auto flushLineBand = [&](std::vector<TextLine>& band) {
+      flushColSlice(band, 0.0, static_cast<double>(W), 0);
     };
 
     // Collect vertical intervals of full-width non-text obstacles (wide tables/graphics/formulas)
@@ -6105,17 +6615,16 @@ RasterPageResult processRasterPage(
 
     auto hasHorizontalPeer = [&](size_t idx) -> bool {
       const auto& a = ySorted[idx];
+      if (isShortTocPageNum(a.text)) return false;
       const double ah = std::max(10.0, a.box.h());
       for (size_t k = 0; k < ySorted.size(); ++k) {
         if (k == idx) continue;
         const auto& b = ySorted[k];
+        if (isShortTocPageNum(b.text)) continue;
         if (std::fabs(b.box.cy() - a.box.cy()) > std::max(ah, b.box.h()) * 0.9) continue;
-        if (b.box.x0 >= a.box.x1 + 12.0 || a.box.x0 >= b.box.x1 + 12.0) {
-          // Confirm the peer sits on the opposite side of the page center.
-          if ((a.box.cx() < W * 0.5 && b.box.cx() > W * 0.5) ||
-              (b.box.cx() < W * 0.5 && a.box.cx() > W * 0.5)) {
-            return true;
-          }
+        const double peerGap = std::max(5.0, W * 0.004);
+        if (b.box.x0 >= a.box.x1 + peerGap || a.box.x0 >= b.box.x1 + peerGap) {
+          return true;
         }
       }
       return false;
@@ -6131,7 +6640,7 @@ RasterPageResult processRasterPage(
     {
       int pairCnt = 0;
       for (size_t li = 0; li < ySorted.size(); ++li) {
-        if (!isFullSpanLine(ySorted[li]) && hasHorizontalPeer(li)) ++pairCnt;
+        if (!isFullSpanLine(ySorted[li], li) && hasHorizontalPeer(li)) ++pairCnt;
       }
       pageHasTwoColPairs = (pairCnt >= 4);
     }
@@ -6149,7 +6658,7 @@ RasterPageResult processRasterPage(
         curBand.push_back(std::move(l));
         continue;
       }
-      if (isFullSpanLine(l)) {
+      if (isFullSpanLine(l, li)) {
         if (!curBand.empty() && !curBandIsFullSpan) {
           flushLineBand(curBand);
         }
@@ -6369,7 +6878,9 @@ DocWriteStats convertDocumentToDocx(const std::string& inputPath, const std::str
     if (!effFormulaDir.empty() && ensureOptModel(effFormulaDir)) {
       try {
         StageTimer lt("load_formula");
-        formulaModel = std::make_unique<FormulaRecModel>(effFormulaDir, cachedAuxOpt);
+        EngineOptions formulaOpt = cachedAuxOpt;
+        formulaOpt.threads = std::max(2, detectHardwareProfile().perfCores);
+        formulaModel = std::make_unique<FormulaRecModel>(effFormulaDir, formulaOpt);
       } catch (const std::exception& e) {
         TR_LOG_WARN("docx", "optional formulaRec model load failed: %s", e.what());
       } catch (...) {
@@ -6390,6 +6901,16 @@ DocWriteStats convertDocumentToDocx(const std::string& inputPath, const std::str
       tableDirs.docOri.clear();
       tableDirs.layoutDet.clear();
       tableDirs.enhance.autoOrient = false;
+      // Avoid 120s CPU-only VLM table escalation inside --doc unless user explicitly opted in
+      // (--doc-vlm always / --vlm-url / --vlm-device gpu) or a dedicated GPU (>=1.5 GB) exists.
+      const bool explicitVlm = (effOpt.vlmMode == DocVlmMode::Always) ||
+                               !dirs.vlm.serverUrl.empty() || dirs.vlm.device == VlmDevice::Gpu;
+      if (!explicitVlm && tableDirs.tableAlgorithm == TableAlgorithm::Auto) {
+        const DxgiGpuInfo gpu = probeDxgiGpu(dirs.ocrGpuId);
+        const bool hasDedicatedGpu =
+            gpu.hasHardwareGpu && !gpu.isIntegrated && gpu.dedicatedVramMB >= 1536ULL;
+        if (!hasDedicatedGpu) tableDirs.allowAutoVlmEscalation = false;
+      }
       if (tableDirs.highAccRec.empty() && !cachedHighAccRec.empty() &&
           cachedHighAccRec != tableDirs.rec) {
         tableDirs.highAccRec = cachedHighAccRec;
@@ -6405,11 +6926,15 @@ DocWriteStats convertDocumentToDocx(const std::string& inputPath, const std::str
     if (effOpt.vlmMode == DocVlmMode::Off || !dirs.preferDeepLearning || dirs.modelsRoot.empty()) {
       return nullptr;
     }
-    // In Auto mode, avoid slow CPU VLM stalls on low-RAM hosts unless user explicitly configured
-    // a VLM server/GPU or selected --doc-vlm always.
+    // In Auto mode, avoid 60-120s CPU-only VLM stalls on laptops/iGPUs without a dedicated
+    // GPU (>= 1.5 GiB VRAM); users can still opt in anytime via --doc-vlm always or --vlm-url.
     const bool explicitVlm = (effOpt.vlmMode == DocVlmMode::Always) ||
                              !dirs.vlm.serverUrl.empty() || dirs.vlm.device == VlmDevice::Gpu;
     if (!explicitVlm) {
+      const DxgiGpuInfo gpu = probeDxgiGpu(dirs.ocrGpuId);
+      const bool hasDedicatedGpu =
+          gpu.hasHardwareGpu && !gpu.isIntegrated && gpu.dedicatedVramMB >= 1536ULL;
+      if (!hasDedicatedGpu) return nullptr;
       MEMORYSTATUSEX ms{};
       ms.dwLength = sizeof(ms);
       if (GlobalMemoryStatusEx(&ms) &&
@@ -7213,7 +7738,18 @@ DocWriteStats convertDocumentToDocx(const std::string& inputPath, const std::str
       }
     }
 
-    if (scannedPageCount >= 2) {
+    if (scannedPageCount == 1) {
+      for (const auto& ap : assembledPages) {
+        if (!ap.isScanned) continue;
+        if (doc.headerText.empty() && !ap.topMarginTexts.empty()) {
+          doc.headerText = ap.topMarginTexts.front();
+        }
+        if (doc.footerText.empty() && !ap.botMarginTexts.empty()) {
+          doc.footerText = ap.botMarginTexts.front();
+        }
+        if (ap.hadPageNumbers) doc.showPageNumbers = true;
+      }
+    } else if (scannedPageCount >= 2) {
       const int minRep = std::max(2, (scannedPageCount + 1) / 2);
       std::set<std::string> stripTopKeys, stripBotKeys;
       int bestHdrCnt = 0, bestFtrCnt = 0;
@@ -7362,6 +7898,13 @@ DocWriteStats convertDocumentToDocx(const std::string& inputPath, const std::str
         }
         if (!rres.fontFamilyCjk.empty()) doc.defaultFontCjk = rres.fontFamilyCjk;
         if (!rres.fontFamilyLatin.empty()) doc.defaultFontLatin = rres.fontFamilyLatin;
+        if (doc.headerText.empty() && !rres.topMarginTexts.empty()) {
+          doc.headerText = rres.topMarginTexts.front();
+        }
+        if (doc.footerText.empty() && !rres.botMarginTexts.empty()) {
+          doc.footerText = rres.botMarginTexts.front();
+        }
+        if (rres.hadStandalonePageNum) doc.showPageNumbers = true;
       } else {
         DocBlock pb;
         pb.kind = DocBlock::Kind::PageBreak;

@@ -5387,8 +5387,8 @@ std::vector<TableResult> Recognizer::Impl::runImage(
           mineru::checkVlmRuntime(dirs.modelsRoot, vlmOpts, vlmErr)) {
         const char* envVlmUrl = std::getenv("SNAP2EXCEL_VLM_URL");
         const bool isRemoteVlm = !vlmOpts.serverUrl.empty() || (envVlmUrl && *envVlmUrl);
-        bool canRunAutoVlm = true;
-        if (!isRemoteVlm && !vlmEngine) {
+        bool canRunAutoVlm = dirs.allowAutoVlmEscalation;
+        if (canRunAutoVlm && !isRemoteVlm && !vlmEngine) {
           // Reclaim cached ONNX / DirectML memory before probing available physical RAM.
           releaseCachedModelsForVlm();
 #ifdef _WIN32

@@ -1129,6 +1129,47 @@ class OcrPipeline {
     return polys;
   }
 
+  // Fast neural text-line upside-down (180 deg) fraction probe for whole-page orientation
+  // verification. Returns fraction in [0, 1] of sampled horizontal lines classified as 180 deg,
+  // or -1.0 when textline_ori model is unavailable or too few horizontal lines were found.
+  double probeUpsideDownFraction(const cv::Mat& bgr, const std::atomic<bool>* cancel = nullptr,
+                                 int* outSampled = nullptr) {
+    if (outSampled) *outSampled = 0;
+    if (bgr.empty() || textlineOriDir_.empty()) return -1.0;
+    const std::wstring oriOnnx = widenUtf8(textlineOriDir_) + L"\\model.onnx";
+    if (GetFileAttributesW(oriOnnx.c_str()) == INVALID_FILE_ATTRIBUTES) return -1.0;
+    try {
+      std::vector<double> sc;
+      auto polys = detectOnly(bgr, &sc, cancel, /*keepDetLoaded=*/true);
+      std::vector<cv::Mat> crops;
+      crops.reserve(16);
+      for (const auto& poly : polys) {
+        if (poly.size() < 4) continue;
+        const cv::Rect rc = cv::boundingRect(poly) & cv::Rect(0, 0, bgr.cols, bgr.rows);
+        if (rc.width < 28 || rc.height < 10 || rc.width < rc.height * 2) continue;
+        crops.push_back(bgr(rc).clone());
+        if (crops.size() >= 14) break;
+      }
+      if (crops.size() < 3) return -1.0;
+      if (!textlineOri_) {
+        StageTimer oriLt("load_textline_ori");
+        EngineOptions oriOpt = detOpt_;
+        oriOpt.staticInputShape.clear();
+        textlineOri_ = std::make_unique<TextlineOriModel>(textlineOriDir_, oriOpt);
+      }
+      auto preds = textlineOri_->classifyBatch(crops);
+      int upside = 0;
+      for (const auto& p : preds) {
+        if (p.first == 180 && p.second >= 0.72) ++upside;
+      }
+      if (outSampled) *outSampled = static_cast<int>(preds.size());
+      return preds.empty() ? -1.0 : static_cast<double>(upside) / static_cast<double>(preds.size());
+    } catch (...) {
+      if (cancel && cancel->load()) throw;
+      return -1.0;
+    }
+  }
+
   // Recognizes pre-cropped BGR text patches directly (used by MinerU fill_blank_rec).
   std::vector<std::pair<std::string, double>> recognizeCrops(
       const std::vector<cv::Mat>& crops, const std::atomic<bool>* cancel = nullptr,

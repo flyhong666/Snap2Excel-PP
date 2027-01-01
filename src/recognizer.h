@@ -425,6 +425,7 @@ struct ModelDirs {
   // Table recognition algorithm (defaults to Auto, which runs SelfDeveloped first and
   // escalates to MinerU Basic / local MinerU2.5-Pro VLM only on detected anomalies).
   TableAlgorithm tableAlgorithm = TableAlgorithm::Auto;
+  bool allowAutoVlmEscalation = true;  // False disables opportunistic CPU VLM stalls inside --doc
   OcrDevice ocrDevice = OcrDevice::Auto;
   int ocrGpuId = 0;
 
@@ -460,7 +461,8 @@ struct ModelDirs {
 
   bool operator==(const ModelDirs& o) const {
     return sameModels(o) && enhance == o.enhance && gridSensitivity == o.gridSensitivity &&
-           pdf == o.pdf && tableAlgorithm == o.tableAlgorithm && cleanup == o.cleanup &&
+           pdf == o.pdf && tableAlgorithm == o.tableAlgorithm &&
+           allowAutoVlmEscalation == o.allowAutoVlmEscalation && cleanup == o.cleanup &&
            watermarkTextFilter == o.watermarkTextFilter;
   }
   bool operator!=(const ModelDirs& o) const { return !(*this == o); }

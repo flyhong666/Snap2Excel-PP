@@ -5,7 +5,7 @@ Tiers:
   pdf      (~4s)   Electronic PDF native text-layer golden + --doc (.docx) OOXML integrity gate
   golden   (~40s)  [DEFAULT] fast + pdf + deterministic 6-model core OCR cell & merge golden gate
   dl       (~90s)  Shipping default Auto + full auxiliary DL models TEDS / S-TEDS gate
-  bench    (var)   Accuracy / robustness benchmark suites (--suite complex80|ext12|watermark|multiscale|shangmi|edge)
+  bench    (var)   Accuracy / robustness benchmark suites (--suite complex80|ext12|watermark|multiscale|shangmi|edge|docx_scan|docx_public|docx_all)
   release  (~45s)  fast + golden + PE64 / DELAYLOAD / transitive DLL dependency closure audit
 
 Maintenance:
@@ -107,7 +107,7 @@ def main() -> int:
     )
     ap.add_argument(
         "--suite",
-        choices=("complex80", "ext12", "realworld_long", "watermark", "multiscale", "shangmi", "edge", "holdout_pub", "holdout_synth"),
+        choices=("complex80", "ext12", "realworld_long", "watermark", "multiscale", "shangmi", "edge", "holdout_pub", "holdout_synth", "docx_scan", "docx_public", "docx_all"),
         default="complex80",
         help="Benchmark suite when --tier bench is selected",
     )
@@ -183,6 +183,18 @@ def main() -> int:
                 "Multi-Scale Metamorphic Cliff Stress Test",
                 [py, str(ROOT / "tools" / "verify_multiscale.py"), "--cli", args.cli],
             ))
+        elif args.suite in ("docx_scan", "docx_public", "docx_all"):
+            sub = args.suite.replace("docx_", "")
+            db_cmd = [
+                py, str(ROOT / "tools" / "verify_docx_bench.py"),
+                "--suite", sub,
+                "--cli", args.cli,
+                "--models", args.models,
+                *inc_flags,
+            ]
+            if args.limit > 0:
+                db_cmd += ["--limit", str(args.limit)]
+            steps.append((f"Scanned Word (.docx) Quantitative Benchmark ({args.suite})", db_cmd))
         else:
             gt_dir = suite_dirs[args.suite]
             report_json = ROOT / "out" / "verify" / "reports" / f"bench_{args.suite}.json"

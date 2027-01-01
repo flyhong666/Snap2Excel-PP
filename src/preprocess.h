@@ -1773,8 +1773,10 @@ inline cv::Mat maybeDenoiseSpeckle(const cv::Mat& bgr, PreprocessInfo* info) {
 }
 
 // Detects faded thermal receipts / low-contrast dot-matrix prints where paper is bright
-// (p90 >= 205) yet even the darkest 2% of ink pixels stay washed-out gray (p02 >= 72).
-inline bool probeFadedInkFast(const cv::Mat& gray, int* outP02 = nullptr, int* outP90 = nullptr) {
+// (p90 >= 205) yet even the darkest 0.1% ink core stays washed-out gray (p001 >= 65).
+// Using p001 instead of p02 avoids false triggers on sparse full-page scans (<2% ink coverage)
+// whose strokes are dark (p001 <= 40) while p02 lands on bright anti-aliased fringe / paper.
+inline bool probeFadedInkFast(const cv::Mat& gray, int* outP001 = nullptr, int* outP90 = nullptr) {
   const int h = gray.rows, w = gray.cols;
   if (h < 80 || w < 80) return false;
   const int stepY = std::max(1, h / 128);
@@ -1785,9 +1787,10 @@ inline bool probeFadedInkFast(const cv::Mat& gray, int* outP02 = nullptr, int* o
     const uchar* p = gray.ptr<uchar>(y);
     for (int x = 0; x < w; x += stepX) samples.push_back(p[x]);
   }
-  if (samples.size() < 128) return false;
-  const size_t i005 = (samples.size() * 5) / 1000;
-  const size_t i02 = (samples.size() * 2) / 100;
+  if (samples.size() < 256) return false;
+  const size_t i001 = std::max<size_t>(1, samples.size() / 1000);
+  const size_t i005 = std::max<size_t>(i001, (samples.size() * 5) / 1000);
+  const size_t i02 = std::max<size_t>(i005, (samples.size() * 2) / 100);
   const size_t i90 = (samples.size() * 90) / 100;
   std::nth_element(samples.begin(), samples.begin() + (std::ptrdiff_t)i90, samples.end());
   const int p90 = (int)samples[i90];
@@ -1797,11 +1800,13 @@ inline bool probeFadedInkFast(const cv::Mat& gray, int* outP02 = nullptr, int* o
   std::nth_element(samples.begin(), samples.begin() + (std::ptrdiff_t)i005,
                    samples.begin() + (std::ptrdiff_t)i02);
   const int p005 = (int)samples[i005];
-  if (outP02) *outP02 = p02;
+  std::nth_element(samples.begin(), samples.begin() + (std::ptrdiff_t)i001,
+                   samples.begin() + (std::ptrdiff_t)i005);
+  const int p001 = (int)samples[i001];
+  if (outP001) *outP001 = p001;
   if (outP90) *outP90 = p90;
-  // Sparse clean tables (<2% ink coverage) have high p02 even when strokes are pitch black;
-  // require the darkest 0.5% of pixels to also be washed out before classifying as faded.
-  return p90 >= 205 && p02 >= 72 && p005 >= 60 && (p90 - p02) >= 25 && (p90 - p02) <= 165;
+  return p90 >= 205 && p001 >= 65 && p005 >= 80 && p02 >= 88 &&
+         (p90 - p001) >= 25 && (p90 - p001) <= 170;
 }
 
 inline cv::Mat maybeBoostFadedInk(const cv::Mat& bgr, PreprocessInfo* info) {
@@ -1809,21 +1814,28 @@ inline cv::Mat maybeBoostFadedInk(const cv::Mat& bgr, PreprocessInfo* info) {
   if (h < 80 || w < 80) return bgr;
   cv::Mat gray;
   cv::cvtColor(bgr, gray, cv::COLOR_BGR2GRAY);
-  int p02 = 0, p90 = 255;
-  if (!probeFadedInkFast(gray, &p02, &p90)) return bgr;
+  int p001 = 0, p90 = 255;
+  if (!probeFadedInkFast(gray, &p001, &p90)) return bgr;
 
-  const double lo = (double)std::max(0, p02 - 8);
-  const double hi = (double)std::min(255, p90 + 4);
-  const double span = std::max(24.0, hi - lo);
-  const double gain = 255.0 / span;
+  // Anchor lower clip at darkest ink core (p001 - 14) instead of p02 so thin strokes never
+  // crush to solid blobs, and cap gain to avoid amplifying subtle paper grain into DBNet noise.
+  const double lo = (double)std::max(0, p001 - 14);
+  const double hi = (double)std::min(255, p90 - 2);
+  const double span = std::max(40.0, hi - lo);
+  const double gain = std::min(2.2, 255.0 / span);
 
   cv::Mat out(h, w, CV_8UC3);
   for (int y = 0; y < h; ++y) {
     const uchar* src = bgr.ptr<uchar>(y);
     uchar* dst = out.ptr<uchar>(y);
     for (int x = 0; x < w * 3; ++x) {
-      const int v = (int)std::lround(((double)src[x] - lo) * gain);
-      dst[x] = (uchar)std::clamp(v, 0, 255);
+      const int sv = (int)src[x];
+      if (sv >= p90 - 4) {
+        dst[x] = 255;
+      } else {
+        const int v = (int)std::lround(((double)sv - lo) * gain);
+        dst[x] = (uchar)std::clamp(v, 0, 255);
+      }
     }
   }
   if (info) info->fadedInkBoosted = true;
