@@ -108,6 +108,7 @@ constexpr UINT WM_APP_OFFLINE_PROGRESS = WM_APP + 13;
 constexpr UINT WM_APP_OFFLINE_DONE = WM_APP + 14;
 constexpr UINT WM_APP_DOCX_DONE = WM_APP + 15;
 constexpr UINT WM_APP_DOCX_PROGRESS = WM_APP + 16;
+constexpr UINT WM_APP_LAYOUT_DONE = WM_APP + 17;
 
 // Global hotkey (Ctrl+Win+V), tray icon and its context menu. The hotkey id is
 // thread-local to this process; menu ids live well above the control ids (101-122).
@@ -458,6 +459,14 @@ constexpr int kCtrlEditPdfAll = 178;           // apply cleanup settings to all 
 constexpr int kCtrlTableUndo = 179;            // undo last table result edit (Ctrl+Z)
 constexpr int kCtrlTableRedo = 180;            // redo table result edit (Ctrl+Y / Ctrl+Shift+Z)
 constexpr int kCtrlTableReset = 181;           // restore table to initial recognition result
+constexpr int kCtrlLayoutToggle = 182;         // toggle interactive visual layout editor (P3)
+constexpr int kCtrlLayoutAuto = 183;           // auto-detect layout boxes on current page
+constexpr int kCtrlLayoutKindBase = 184;       // 184..190: text/title/table/formula/chart/image/ignore
+constexpr int kCtrlLayoutKindCount = 7;
+constexpr int kCtrlLayoutDelete = 191;         // delete selected layout box
+constexpr int kCtrlLayoutUndo = 192;           // undo last layout box edit
+constexpr int kCtrlLayoutClear = 193;          // clear layout boxes on current page
+constexpr int kCtrlLayoutExport = 194;         // convert document to Word using curated layout boxes
 
 // Unified Fluent UI design tokens
 constexpr float kGridGutterW = 42.0f;
@@ -1043,6 +1052,8 @@ struct Layout {
   D2D1_RECT_F previewPdfBar{};
   D2D1_RECT_F previewPdfRangeLabel{};
   D2D1_RECT_F previewEditBar{};
+  D2D1_RECT_F previewLayoutBar{};
+  D2D1_RECT_F previewLayoutHint{};
   D2D1_RECT_F previewEditModeTrack{};
   D2D1_RECT_F previewEditTolLabel{};
   D2D1_RECT_F previewEditSlider{};
@@ -1273,6 +1284,26 @@ struct AppState {
   bool spacePanActive = false;
   D2D1_POINT_2F previewHoverDip{};
   bool previewHoverInImg = false;
+
+  // Interactive visual layout editor ("版面校对", P3)
+  struct LayoutDetectAsyncResult {
+    int pageIndex = 0;
+    std::vector<tr::DocLayoutBox> boxes;
+    std::wstring error;
+    bool ok = false;
+  };
+  bool layoutBarOpen = false;
+  bool layoutDetecting = false;
+  std::vector<tr::DocLayoutBox> docLayoutBoxes;
+  std::vector<std::vector<tr::DocLayoutBox>> layoutUndoStack;
+  int selectedLayoutBox = -1;
+  std::string activeLayoutDrawKind = "table";
+  bool layoutDragging = false;
+  CropDragMode layoutDragMode = CropDragMode::None;
+  D2D1_RECT_F layoutOrigBox{};
+  D2D1_POINT_2F layoutStartNorm{};
+  std::thread layoutWorker;
+  std::atomic<bool> layoutCancel{false};
 
   // Drag & Drop and centered empty-preview click zone hover state
   FluentDropTarget* dropTarget = nullptr;
@@ -1645,6 +1676,8 @@ struct AppState {
     if (wpsWriter.joinable()) wpsWriter.join();
     docxCancel.store(true);
     if (docxWorker.joinable()) docxWorker.join();
+    layoutCancel.store(true);
+    if (layoutWorker.joinable()) layoutWorker.join();
     updateCancel = true;
     if (updater.joinable()) updater.join();
     offlineCancel = true;
@@ -3264,9 +3297,39 @@ void initControls() {
 
   // Interactive image cleanup & live preview controls
   addBtn(kCtrlEditToggle, L"清理", BtnVariant::Subtle, IconKind::Sparkles);
+  addBtn(kCtrlLayoutToggle, L"版面", BtnVariant::Subtle, IconKind::Document);
+  setTip(kCtrlLayoutToggle,
+         L"打开交互式版面校对：可视化增删、拖拽调整和切换正文/标题/表格/公式/图表/插图/忽略区域后再转 Word");
   addBtn(kCtrlConvertDocx, L"整页转 Word", BtnVariant::Subtle, IconKind::Export);
   setTip(kCtrlConvertDocx,
          L"整页文档还原为 Word (.docx)：保留标题、正文段落、表格、插图与可编辑图表（与表格识别导出 Excel 相互独立）");
+  addBtn(kCtrlLayoutAuto, L"自动检测", BtnVariant::Standard, IconKind::Sparkles);
+  setTip(kCtrlLayoutAuto, L"对当前页运行 PP-DocLayoutV4 自动版面检测并生成可编辑区域框");
+  {
+    static const wchar_t* kKindLabels[kCtrlLayoutKindCount] = {
+        L"正文", L"标题", L"表格", L"公式", L"图表", L"插图", L"忽略",
+    };
+    static const wchar_t* kKindTips[kCtrlLayoutKindCount] = {
+        L"[1] 设为正文段落区域（或在空白处拖拽新建正文框）",
+        L"[2] 设为标题区域（或在空白处拖拽新建标题框）",
+        L"[3] 设为表格区域（强制走高精度表格识别还原为原生 Word 表格）",
+        L"[4] 设为数学公式区域（还原为可编辑 Word OMML 公式）",
+        L"[5] 设为统计图表区域（尝试还原为可编辑 Word 原生图表）",
+        L"[6] 设为插图区域（按原高清裁切嵌入 Word）",
+        L"[7] 设为忽略区域（屏蔽页眉、水印、印章或干扰杂项）",
+    };
+    for (int i = 0; i < kCtrlLayoutKindCount; ++i) {
+      addChip(kCtrlLayoutKindBase + i, kKindLabels[i], kKindTips[i]);
+    }
+  }
+  addBtn(kCtrlLayoutDelete, L"删除", BtnVariant::Subtle, IconKind::Close);
+  setTip(kCtrlLayoutDelete, L"删除当前选中的版面框 (Delete)");
+  addBtn(kCtrlLayoutUndo, L"撤销", BtnVariant::Subtle, IconKind::Undo);
+  setTip(kCtrlLayoutUndo, L"撤销上一步版面框调整 (Ctrl+Z)");
+  addBtn(kCtrlLayoutClear, L"清空", BtnVariant::Subtle, IconKind::Reset);
+  setTip(kCtrlLayoutClear, L"清空当前页的全部自定义版面框（恢复全自动版面分析）");
+  addBtn(kCtrlLayoutExport, L"按校对转 Word", BtnVariant::Accent, IconKind::Export);
+  setTip(kCtrlLayoutExport, L"按当前校对好的版面框立即转换为 Word (.docx)");
   setTip(kCtrlEditToggle,
          L"打开图像清理：智能涂抹去水印/红章、强力橡皮擦、裁剪旋转并实时对比预览");
   addChip(kCtrlEditModeSmart, L"智能消除",
@@ -3316,7 +3379,7 @@ void syncControlStates() {
   const bool tencent = sourceIsTencent();
   const bool cloud = paddleCloud || tencent;
 
-  const bool fullStageEdit = hasImg && g->editBarOpen;
+  const bool fullStageEdit = hasImg && (g->editBarOpen || g->layoutBarOpen);
   setState(kCtrlOpenImage, !anyBusy && !fullStageEdit, !fullStageEdit);
   setState(kCtrlPasteImage, !anyBusy && !fullStageEdit, !fullStageEdit);
   setState(kCtrlClearImage, !anyBusy && hasImg && !fullStageEdit, hasImg && !fullStageEdit);
@@ -3470,21 +3533,59 @@ void syncControlStates() {
     sn->checked = g->pdfOpts.stripPageNoise && g->pdfOpts.mergePages;
   }
 
-  // Interactive image cleanup toolbar states
+  // Interactive image cleanup & visual layout proofreading toolbar states
   const bool showEditBar = hasImg && g->editBarOpen;
+  const bool showLayoutBar = hasImg && g->layoutBarOpen;
   const bool hasEdits = g->imageCleanup.isActive();
   const bool inSmart = showEditBar && g->editTool == AppState::EditTool::SmartBrush;
   const bool inPickWm = showEditBar && g->editTool == AppState::EditTool::PickWatermark;
   const bool inCrop = showEditBar && g->editTool == AppState::EditTool::Crop;
-  setState(kCtrlEditToggle, !anyBusy && hasImg, hasImg);
-  setState(kCtrlConvertDocx, !anyBusy && hasImg && !g->editBarOpen,
-           hasImg && !g->editBarOpen);
+  const int curLayoutPg = (g->pdfPageCount > 0) ? g->pdfCurrentPage : 0;
+  bool curPageHasLayoutBoxes = false;
+  for (const auto& lb : g->docLayoutBoxes) {
+    if (lb.pageIndex == curLayoutPg) { curPageHasLayoutBoxes = true; break; }
+  }
+  setState(kCtrlEditToggle, !anyBusy && hasImg && !g->layoutBarOpen, hasImg && !g->layoutBarOpen);
+  setState(kCtrlLayoutToggle, !anyBusy && hasImg && !g->editBarOpen, hasImg && !g->editBarOpen);
+  setState(kCtrlConvertDocx, !anyBusy && hasImg && !fullStageEdit, hasImg && !fullStageEdit);
   if (Ctrl* et = findCtrl(kCtrlEditToggle)) {
     et->checked = !g->editBarOpen && hasEdits;
     et->variant = g->editBarOpen ? BtnVariant::Accent : BtnVariant::Subtle;
     et->icon = g->editBarOpen ? IconKind::Check : IconKind::Sparkles;
     et->label = g->editBarOpen ? L"完成编辑" : L"清理";
   }
+  if (Ctrl* lt = findCtrl(kCtrlLayoutToggle)) {
+    lt->checked = !g->layoutBarOpen && !g->docLayoutBoxes.empty();
+    lt->variant = g->layoutBarOpen ? BtnVariant::Standard : BtnVariant::Subtle;
+    lt->icon = g->layoutBarOpen ? IconKind::Check : IconKind::Document;
+    lt->label = g->layoutBarOpen ? L"完成校对" : L"版面";
+  }
+  setState(kCtrlLayoutAuto, !anyBusy && !g->layoutDetecting && showLayoutBar, showLayoutBar);
+  if (Ctrl* la = findCtrl(kCtrlLayoutAuto)) {
+    la->label = g->layoutDetecting ? L"检测中…" : L"自动检测";
+  }
+  static const char* kKindKeys[kCtrlLayoutKindCount] = {
+      "text", "title", "table", "formula", "chart", "image", "ignore",
+  };
+  const std::string activeKindShow =
+      (g->selectedLayoutBox >= 0 && g->selectedLayoutBox < (int)g->docLayoutBoxes.size() &&
+       g->docLayoutBoxes[(size_t)g->selectedLayoutBox].pageIndex == curLayoutPg)
+          ? g->docLayoutBoxes[(size_t)g->selectedLayoutBox].kind
+          : g->activeLayoutDrawKind;
+  for (int i = 0; i < kCtrlLayoutKindCount; ++i) {
+    setState(kCtrlLayoutKindBase + i, !anyBusy && !g->layoutDetecting && showLayoutBar, showLayoutBar);
+    if (Ctrl* kc = findCtrl(kCtrlLayoutKindBase + i)) {
+      kc->checked = (activeKindShow == kKindKeys[i]);
+    }
+  }
+  const bool hasSelBox =
+      showLayoutBar && g->selectedLayoutBox >= 0 &&
+      g->selectedLayoutBox < (int)g->docLayoutBoxes.size() &&
+      g->docLayoutBoxes[(size_t)g->selectedLayoutBox].pageIndex == curLayoutPg;
+  setState(kCtrlLayoutDelete, !anyBusy && hasSelBox, showLayoutBar);
+  setState(kCtrlLayoutUndo, !anyBusy && showLayoutBar && !g->layoutUndoStack.empty(), showLayoutBar);
+  setState(kCtrlLayoutClear, !anyBusy && showLayoutBar && curPageHasLayoutBoxes, showLayoutBar);
+  setState(kCtrlLayoutExport, !anyBusy && !g->layoutDetecting && showLayoutBar, showLayoutBar);
   setState(kCtrlEditModeSmart, !anyBusy && showEditBar, showEditBar);
   setState(kCtrlEditModePickWm, !anyBusy && showEditBar, showEditBar);
   setState(kCtrlEditModeErase, !anyBusy && showEditBar, showEditBar);
@@ -3814,7 +3915,7 @@ void layoutUI() {
 
   // Column 2 (Middle): Document / Image Preview Card
   const bool hasImg = !g->imagePath.empty();
-  const bool fullStageEdit = hasImg && g->editBarOpen;
+  const bool fullStageEdit = hasImg && (g->editBarOpen || g->layoutBarOpen);
   float previewW = fullStageEdit
                        ? rw
                        : std::clamp((rw - splitterW) * g->splitRatio, minMidW,
@@ -4082,8 +4183,56 @@ void layoutUI() {
   } else {
     g->layout.previewEditBar = D2D1::RectF(0, 0, 0, 0);
   }
-  g->layout.previewCanvas =
-      D2D1::RectF(midL + 1.0f, ry + cardHdrH + pdfBarH + editBarH, midR - 1.0f, botY - 1.0f);
+  float layoutBarH = 0.0f;
+  g->layout.previewLayoutHint = D2D1::RectF(0, 0, 0, 0);
+  if (hasImg && g->layoutBarOpen) {
+    const float lbTop = ry + cardHdrH + pdfBarH;
+    const float lbL = midL + 12.0f;
+    const float lbR = midR - 12.0f;
+    const float lbAvailW = std::max(260.0f, lbR - lbL);
+    const bool singleRow = (lbAvailW >= 780.0f);
+    layoutBarH = singleRow ? 44.0f : 74.0f;
+    g->layout.previewLayoutBar = D2D1::RectF(midL + 1.0f, lbTop, midR - 1.0f, lbTop + layoutBarH);
+
+    const float r1MidY = singleRow ? (lbTop + layoutBarH * 0.5f) : (lbTop + 20.0f);
+    const float r1T = r1MidY - 13.0f;
+    const float r1B = r1MidY + 13.0f;
+    float x = lbL;
+    if (Ctrl* c = findCtrl(kCtrlLayoutAuto)) {
+      const float w = 84.0f;
+      c->rect = D2D1::RectF(x, r1T, x + w, r1B);
+      x += w + 8.0f;
+    }
+    const float kindW = (lbAvailW >= 620.0f) ? 46.0f : 40.0f;
+    for (int i = 0; i < kCtrlLayoutKindCount; ++i) {
+      if (Ctrl* c = findCtrl(kCtrlLayoutKindBase + i)) {
+        c->rect = D2D1::RectF(x, r1T, x + kindW, r1B);
+        x += kindW + 4.0f;
+      }
+    }
+    const float r2MidY = singleRow ? r1MidY : (lbTop + 54.0f);
+    const float r2T = r2MidY - 13.0f;
+    const float r2B = r2MidY + 13.0f;
+    float rx2 = lbR;
+    auto placeR = [&](int id, float w) {
+      if (Ctrl* c = findCtrl(id); c && c->visible) {
+        c->rect = D2D1::RectF(rx2 - w, r2T, rx2, r2B);
+        rx2 -= (w + 6.0f);
+      }
+    };
+    placeR(kCtrlLayoutClear, 52.0f);
+    placeR(kCtrlLayoutUndo, 52.0f);
+    placeR(kCtrlLayoutDelete, 52.0f);
+    if (singleRow && rx2 - x >= 110.0f) {
+      g->layout.previewLayoutHint = D2D1::RectF(x + 8.0f, r1T, rx2 - 4.0f, r1B);
+    } else if (!singleRow && rx2 - lbL >= 110.0f) {
+      g->layout.previewLayoutHint = D2D1::RectF(lbL, r2T, rx2 - 6.0f, r2B);
+    }
+  } else {
+    g->layout.previewLayoutBar = D2D1::RectF(0, 0, 0, 0);
+  }
+  g->layout.previewCanvas = D2D1::RectF(midL + 1.0f, ry + cardHdrH + pdfBarH + editBarH + layoutBarH,
+                                        midR - 1.0f, botY - 1.0f);
   g->layout.previewActionDividerX = 0.0f;
   {
     // Centered empty-state drop card housing primary image-input actions.
@@ -4127,9 +4276,21 @@ void layoutUI() {
     float hx = midR - 10.0f;
     if (fullStageEdit) {
       g->layout.previewActionDividerX = 0.0f;
-      if (Ctrl* c = findCtrl(kCtrlEditToggle)) {
-        const float doneW = 92.0f;
-        c->rect = D2D1::RectF(hx - doneW, hy1, hx, hy2);
+      if (g->editBarOpen) {
+        if (Ctrl* c = findCtrl(kCtrlEditToggle)) {
+          const float doneW = 92.0f;
+          c->rect = D2D1::RectF(hx - doneW, hy1, hx, hy2);
+        }
+      } else if (g->layoutBarOpen) {
+        if (Ctrl* c = findCtrl(kCtrlLayoutExport)) {
+          const float expW = 114.0f;
+          c->rect = D2D1::RectF(hx - expW, hy1, hx, hy2);
+          hx -= (expW + 6.0f);
+        }
+        if (Ctrl* c = findCtrl(kCtrlLayoutToggle)) {
+          const float doneW = 86.0f;
+          c->rect = D2D1::RectF(hx - doneW, hy1, hx, hy2);
+        }
       }
     } else {
       if (Ctrl* c = findCtrl(kCtrlClearImage)) {
@@ -4138,9 +4299,9 @@ void layoutUI() {
       }
       g->layout.previewActionDividerX = hx - 6.0f;
       hx -= 12.0f;
-      const bool fullLbl = (previewW >= 380.0f);
-      const bool shortLbl = (!fullLbl && previewW >= 300.0f);
-      const float actW = fullLbl ? 82.0f : (shortLbl ? 58.0f : 28.0f);
+      const bool fullLbl = (previewW >= 430.0f);
+      const bool shortLbl = (!fullLbl && previewW >= 320.0f);
+      const float actW = fullLbl ? 80.0f : (shortLbl ? 54.0f : 28.0f);
       if (Ctrl* c = findCtrl(kCtrlPasteImage)) {
         c->variant = BtnVariant::Subtle;
         c->label = fullLbl ? L"粘贴截图" : (shortLbl ? L"粘贴" : L"");
@@ -4154,14 +4315,20 @@ void layoutUI() {
         hx -= (actW + 6.0f);
       }
       if (Ctrl* c = findCtrl(kCtrlEditToggle)) {
-        const float editW = (previewW >= 290.0f) ? 62.0f : 30.0f;
-        c->label = (previewW >= 290.0f) ? L"清理" : L"";
+        const float editW = (previewW >= 310.0f) ? 58.0f : 28.0f;
+        c->label = (previewW >= 310.0f) ? L"清理" : L"";
         c->rect = D2D1::RectF(hx - editW, hy1, hx, hy2);
-        hx -= (editW + 6.0f);
+        hx -= (editW + 5.0f);
+      }
+      if (Ctrl* c = findCtrl(kCtrlLayoutToggle)) {
+        const float layW = (previewW >= 340.0f) ? 58.0f : 28.0f;
+        c->label = (previewW >= 340.0f) ? L"版面" : L"";
+        c->rect = D2D1::RectF(hx - layW, hy1, hx, hy2);
+        hx -= (layW + 5.0f);
       }
       if (Ctrl* c = findCtrl(kCtrlConvertDocx)) {
-        const float wordW = (previewW >= 360.0f) ? 76.0f : 30.0f;
-        c->label = (previewW >= 360.0f) ? L"转 Word" : L"";
+        const float wordW = (previewW >= 380.0f) ? 72.0f : 28.0f;
+        c->label = (previewW >= 380.0f) ? L"转 Word" : L"";
         c->rect = D2D1::RectF(hx - wordW, hy1, hx, hy2);
       }
     }
@@ -6164,7 +6331,125 @@ void resetImageEdit(bool keepBarOpen) {
     g->editBarOpen = false;
     g->editTool = AppState::EditTool::Pan;
     g->previewRawBgr.release();
+    g->layoutBarOpen = false;
+    g->layoutDragging = false;
+    g->layoutDragMode = AppState::CropDragMode::None;
+    g->selectedLayoutBox = -1;
+    g->docLayoutBoxes.clear();
+    g->layoutUndoStack.clear();
   }
+}
+
+int currentLayoutPageIndex() {
+  return (g && g->pdfPageCount > 0) ? g->pdfCurrentPage : 0;
+}
+
+D2D1_COLOR_F layoutKindColor(const std::string& kind, float alpha) {
+  if (kind == "title") return rgba(124, 58, 237, alpha);   // Violet
+  if (kind == "table") return rgba(5, 150, 105, alpha);    // Emerald
+  if (kind == "formula") return rgba(217, 119, 6, alpha);  // Amber
+  if (kind == "chart") return rgba(8, 145, 178, alpha);    // Cyan
+  if (kind == "image") return rgba(219, 39, 119, alpha);   // Pink
+  if (kind == "ignore") return rgba(220, 38, 38, alpha);   // Crimson Red
+  return rgba(37, 99, 235, alpha);                         // Royal Blue ("text")
+}
+
+const wchar_t* layoutKindLabel(const std::string& kind) {
+  if (kind == "title") return L"标题";
+  if (kind == "table") return L"表格";
+  if (kind == "formula") return L"公式";
+  if (kind == "chart") return L"图表";
+  if (kind == "image") return L"插图";
+  if (kind == "ignore") return L"忽略";
+  return L"正文";
+}
+
+std::string layoutKindNext(const std::string& kind) {
+  static const char* kOrder[kCtrlLayoutKindCount] = {
+      "text", "title", "table", "formula", "chart", "image", "ignore",
+  };
+  for (int i = 0; i < kCtrlLayoutKindCount; ++i) {
+    if (kind == kOrder[i]) return kOrder[(i + 1) % kCtrlLayoutKindCount];
+  }
+  return "text";
+}
+
+void pushLayoutUndo() {
+  if (!g) return;
+  g->layoutUndoStack.push_back(g->docLayoutBoxes);
+  if (g->layoutUndoStack.size() > 50) g->layoutUndoStack.erase(g->layoutUndoStack.begin());
+}
+
+void undoLayoutEdit() {
+  if (!g || g->layoutUndoStack.empty()) return;
+  g->docLayoutBoxes = std::move(g->layoutUndoStack.back());
+  g->layoutUndoStack.pop_back();
+  if (g->selectedLayoutBox >= (int)g->docLayoutBoxes.size()) {
+    g->selectedLayoutBox = -1;
+  }
+  syncControlStates();
+  InvalidateRect(g->hwnd, nullptr, FALSE);
+}
+
+void deleteSelectedLayoutBox() {
+  if (!g || g->selectedLayoutBox < 0 ||
+      g->selectedLayoutBox >= (int)g->docLayoutBoxes.size()) {
+    return;
+  }
+  pushLayoutUndo();
+  g->docLayoutBoxes.erase(g->docLayoutBoxes.begin() + g->selectedLayoutBox);
+  g->selectedLayoutBox = -1;
+  syncControlStates();
+  InvalidateRect(g->hwnd, nullptr, FALSE);
+}
+
+void startAutoDetectPageLayout() {
+  if (!g || g->busy || g->docxConverting || g->layoutDetecting || g->imagePath.empty()) return;
+  if (!ensurePreviewRawBgr() || g->previewRawBgr.empty()) {
+    setInfoBar(InfoSeverity::Warning, L"当前页面图像尚未就绪，请稍候重试自动版面检测。");
+    return;
+  }
+  if (g->layoutWorker.joinable()) g->layoutWorker.join();
+  g->layoutCancel.store(false);
+  g->layoutDetecting = true;
+  const int pageIdx = currentLayoutPageIndex();
+  cv::Mat pageBgr = g->previewRawBgr.clone();
+  tr::ModelDirs dirs;
+  const std::string base8 = wideToUtf8(g->modelsDir);
+  dirs.modelsRoot = base8;
+  dirs.ocrDevice = currentOcrDevice();
+  if (!base8.empty()) {
+    const std::string layoutId =
+        g_config.auxLayoutDet.empty() ? std::string("PP-DocLayoutV4") : g_config.auxLayoutDet;
+    const std::string cand = base8 + "/" + layoutId;
+    const DWORD attr = GetFileAttributesW(tr::widenUtf8(cand + "/model.onnx").c_str());
+    if (attr != INVALID_FILE_ATTRIBUTES && (attr & FILE_ATTRIBUTE_DIRECTORY) == 0) {
+      dirs.layoutDet = cand;
+    }
+  }
+  HWND hwnd = g->hwnd;
+  std::atomic<bool>* cancelPtr = &g->layoutCancel;
+  syncControlStates();
+  setInfoBar(InfoSeverity::Info, L"正在自动检测当前页版面区域（PP-DocLayoutV4）...");
+  InvalidateRect(g->hwnd, nullptr, FALSE);
+
+  g->layoutWorker = std::thread([pageBgr, dirs, pageIdx, hwnd, cancelPtr]() {
+    auto* res = new AppState::LayoutDetectAsyncResult();
+    res->pageIndex = pageIdx;
+    try {
+      res->boxes = tr::detectDocumentPageLayout(pageBgr, dirs, pageIdx, cancelPtr);
+      res->ok = true;
+    } catch (const tr::Cancelled&) {
+      res->error = L"已取消版面检测";
+    } catch (const std::exception& e) {
+      res->error = utf8ToWide(e.what());
+    } catch (...) {
+      res->error = L"版面检测异常";
+    }
+    if (!PostMessageW(hwnd, WM_APP_LAYOUT_DONE, 0, reinterpret_cast<LPARAM>(res))) {
+      delete res;
+    }
+  });
 }
 
 bool applyCachedPdfPage(int pageIndex) {
@@ -7029,6 +7314,14 @@ void startConvertToDocxDialog() {
   docOpt.pdf = dirs.pdf;
   docOpt.tryEditableCharts = true;
   docOpt.renderDpi = (dirs.pdf.dpi >= 72 && dirs.pdf.dpi <= 600) ? dirs.pdf.dpi : 200;
+  if (!g->docLayoutBoxes.empty()) {
+    docOpt.layoutOverrides = g->docLayoutBoxes;
+  }
+  if (g->layoutBarOpen) {
+    g->layoutBarOpen = false;
+    g->layoutDragging = false;
+    layoutUI();
+  }
 
   if (g->docxWorker.joinable()) g->docxWorker.join();
   g->docxCancel.store(false);
@@ -7115,9 +7408,11 @@ void startRecognition() {
     g->imeCompStr.clear();
     KillTimer(g->hwnd, kCaretTimerId);
   }
-  if (g->editBarOpen) {
-    if (g->editTool == AppState::EditTool::Crop) applyCropMode();
+  if (g->editBarOpen || g->layoutBarOpen) {
+    if (g->editBarOpen && g->editTool == AppState::EditTool::Crop) applyCropMode();
     g->editBarOpen = false;
+    g->layoutBarOpen = false;
+    g->layoutDragging = false;
     g->editTool = AppState::EditTool::Pan;
     g->compareSplitMode = false;
     g->editCompareHolding = false;
@@ -7861,6 +8156,56 @@ AppState::CropDragMode hitCropHandle(D2D1_POINT_2F dp) {
   return AppState::CropDragMode::NewBox;
 }
 
+int hitLayoutBoxHandle(D2D1_POINT_2F dp, AppState::CropDragMode* outMode) {
+  if (outMode) *outMode = AppState::CropDragMode::NewBox;
+  if (!g || g->docLayoutBoxes.empty()) return -1;
+  const D2D1_RECT_F dst = previewImageDestRect();
+  const float dw = dst.right - dst.left;
+  const float dh = dst.bottom - dst.top;
+  if (dw <= 4.0f || dh <= 4.0f) return -1;
+  const int curPg = currentLayoutPageIndex();
+  const float tol = 8.0f;
+
+  auto testHandles = [&](const tr::DocLayoutBox& b) -> AppState::CropDragMode {
+    const float x0 = dst.left + (float)b.x0 * dw;
+    const float y0 = dst.top + (float)b.y0 * dh;
+    const float x1 = dst.left + (float)b.x1 * dw;
+    const float y1 = dst.top + (float)b.y1 * dh;
+    const bool nearL = std::fabs(dp.x - x0) <= tol && dp.y >= y0 - tol && dp.y <= y1 + tol;
+    const bool nearR = std::fabs(dp.x - x1) <= tol && dp.y >= y0 - tol && dp.y <= y1 + tol;
+    const bool nearT = std::fabs(dp.y - y0) <= tol && dp.x >= x0 - tol && dp.x <= x1 + tol;
+    const bool nearB = std::fabs(dp.y - y1) <= tol && dp.x >= x0 - tol && dp.x <= x1 + tol;
+    if (nearL && nearT) return AppState::CropDragMode::TL;
+    if (nearR && nearT) return AppState::CropDragMode::TR;
+    if (nearL && nearB) return AppState::CropDragMode::BL;
+    if (nearR && nearB) return AppState::CropDragMode::BR;
+    if (nearL) return AppState::CropDragMode::Left;
+    if (nearR) return AppState::CropDragMode::Right;
+    if (nearT) return AppState::CropDragMode::Top;
+    if (nearB) return AppState::CropDragMode::Bottom;
+    if (dp.x > x0 && dp.x < x1 && dp.y > y0 && dp.y < y1) return AppState::CropDragMode::Move;
+    return AppState::CropDragMode::None;
+  };
+
+  if (g->selectedLayoutBox >= 0 && g->selectedLayoutBox < (int)g->docLayoutBoxes.size() &&
+      g->docLayoutBoxes[(size_t)g->selectedLayoutBox].pageIndex == curPg) {
+    const AppState::CropDragMode m = testHandles(g->docLayoutBoxes[(size_t)g->selectedLayoutBox]);
+    if (m != AppState::CropDragMode::None) {
+      if (outMode) *outMode = m;
+      return g->selectedLayoutBox;
+    }
+  }
+  for (int i = (int)g->docLayoutBoxes.size() - 1; i >= 0; --i) {
+    if (g->docLayoutBoxes[(size_t)i].pageIndex != curPg) continue;
+    const AppState::CropDragMode m = testHandles(g->docLayoutBoxes[(size_t)i]);
+    if (m != AppState::CropDragMode::None) {
+      if (outMode) *outMode = m;
+      return i;
+    }
+  }
+  return -1;
+}
+
 void clampPreviewPan() {
   D2D1_SIZE_F sz = previewLogicalSize();
   if (sz.width <= 0.0f || sz.height <= 0.0f) {
@@ -7945,8 +8290,11 @@ void paintPreviewCard() {
   const float effectiveScale = activeBmp ? currentPreviewScale(canvas) : 1.0f;
   const int zoomPct = std::max(1, (int)std::lround(effectiveScale * 100.0f));
 
-  const wchar_t* hdrTitle =
-      g->editBarOpen ? L"图像清理" : (g->pdfPageCount > 0 ? L"PDF 预览" : L"图片预览");
+  const wchar_t* hdrTitle = g->editBarOpen
+                                ? L"图像清理"
+                                : (g->layoutBarOpen
+                                       ? L"版面校对"
+                                       : (g->pdfPageCount > 0 ? L"PDF 预览" : L"图片预览"));
   drawText(hdrTitle, g->fmtSection,
            D2D1::RectF(hdr.left + 14.0f, hdr.top, hdr.left + 86.0f, hdr.bottom),
            g->theme.textPrimary);
@@ -7954,6 +8302,12 @@ void paintPreviewCard() {
     float metaRight = hdr.right - 14.0f;
     if (Ctrl* editBtn = findCtrl(kCtrlEditToggle); editBtn && editBtn->visible) {
       metaRight = std::min(metaRight, editBtn->rect.left - 8.0f);
+    }
+    if (Ctrl* layBtn = findCtrl(kCtrlLayoutToggle); layBtn && layBtn->visible) {
+      metaRight = std::min(metaRight, layBtn->rect.left - 8.0f);
+    }
+    if (Ctrl* docBtn = findCtrl(kCtrlConvertDocx); docBtn && docBtn->visible) {
+      metaRight = std::min(metaRight, docBtn->rect.left - 8.0f);
     }
     if (Ctrl* openBtn = findCtrl(kCtrlOpenImage); openBtn && openBtn->visible) {
       metaRight = std::min(metaRight, openBtn->rect.left - 8.0f);
@@ -8081,6 +8435,20 @@ void paintPreviewCard() {
     setBrush(g->theme.divider);
     g->dc->DrawLine(D2D1::Point2F(card.left + 1.0f, eb.bottom),
                     D2D1::Point2F(card.right - 1.0f, eb.bottom), g->brush, 1.0f);
+  }
+
+  // Contextual interactive visual layout proofreading toolbar (P3)
+  if (g->layout.previewLayoutBar.bottom > g->layout.previewLayoutBar.top) {
+    const D2D1_RECT_F& lb = g->layout.previewLayoutBar;
+    setBrush(g->theme.cardFillSecondary);
+    g->dc->FillRectangle(lb, g->brush);
+    if (g->layout.previewLayoutHint.right > g->layout.previewLayoutHint.left) {
+      drawText(L"空白拖拽新建框 · 拖动边角缩放 · 右键切换类别 · Del 删除", g->fmtCaption,
+               g->layout.previewLayoutHint, g->theme.textTertiary);
+    }
+    setBrush(g->theme.divider);
+    g->dc->DrawLine(D2D1::Point2F(card.left + 1.0f, lb.bottom),
+                    D2D1::Point2F(card.right - 1.0f, lb.bottom), g->brush, 1.0f);
   }
 
   if (Ctrl* fitBtn = findCtrl(kCtrlZoomFit)) {
@@ -8422,6 +8790,59 @@ void paintPreviewCard() {
                 g->dark ? rgba(30, 30, 34, 0.92f) : rgba(255, 255, 255, 0.95f));
       strokeRound(pill, ph * 0.5f, 1.0f, g->theme.accent);
       drawText(cmpTxt, g->fmtCaptionWrapCenter, pill, g->theme.accent);
+    }
+
+    // P3: Interactive visual layout proofreading boxes overlay
+    if (g->layoutBarOpen && dw > 4.0f && dh > 4.0f) {
+      const int curPg = currentLayoutPageIndex();
+      int orderNum = 0;
+      for (int i = 0; i < (int)g->docLayoutBoxes.size(); ++i) {
+        const auto& b = g->docLayoutBoxes[(size_t)i];
+        if (b.pageIndex != curPg) continue;
+        ++orderNum;
+        const bool isSel = (i == g->selectedLayoutBox);
+        const float bx0 = dst.left + (float)b.x0 * dw;
+        const float by0 = dst.top + (float)b.y0 * dh;
+        const float bx1 = dst.left + (float)b.x1 * dw;
+        const float by1 = dst.top + (float)b.y1 * dh;
+        const D2D1_RECT_F rc = D2D1::RectF(bx0, by0, bx1, by1);
+        setBrush(layoutKindColor(b.kind, isSel ? 0.24f : 0.13f));
+        g->dc->FillRectangle(rc, g->brush);
+        setBrush(layoutKindColor(b.kind, isSel ? 1.0f : 0.85f));
+        g->dc->DrawRectangle(rc, g->brush, isSel ? 2.4f : 1.6f);
+        if (b.kind == "ignore") {
+          setBrush(layoutKindColor(b.kind, 0.55f));
+          g->dc->DrawLine(D2D1::Point2F(bx0, by0), D2D1::Point2F(bx1, by1), g->brush, 1.2f);
+          g->dc->DrawLine(D2D1::Point2F(bx1, by0), D2D1::Point2F(bx0, by1), g->brush, 1.2f);
+        }
+        // Top-left numbered class badge pill
+        const std::wstring badge =
+            std::to_wstring(orderNum) + L" · " + layoutKindLabel(b.kind);
+        const float bw = std::max(46.0f, textWidth(badge, g->fmtMicro) + 12.0f);
+        const float bh = 18.0f;
+        const float badgeTop = (by0 - bh - 2.0f >= canvas.top + 2.0f) ? (by0 - bh - 2.0f) : (by0 + 2.0f);
+        const D2D1_RECT_F br = D2D1::RectF(bx0, badgeTop, bx0 + bw, badgeTop + bh);
+        fillRound(br, 4.0f, layoutKindColor(b.kind, 0.94f));
+        drawText(badge, g->fmtMicro, br, rgba(255, 255, 255, 0.98f));
+
+        // 8 resize handles on the currently selected box
+        if (isSel) {
+          const float mx = (bx0 + bx1) * 0.5f;
+          const float my = (by0 + by1) * 0.5f;
+          const D2D1_POINT_2F pts[8] = {
+              {bx0, by0}, {mx, by0}, {bx1, by0}, {bx1, my},
+              {bx1, by1}, {mx, by1}, {bx0, by1}, {bx0, my},
+          };
+          const float hr = 4.5f;
+          for (const auto& hp : pts) {
+            const D2D1_RECT_F hrc = D2D1::RectF(hp.x - hr, hp.y - hr, hp.x + hr, hp.y + hr);
+            setBrush(rgba(255, 255, 255, 0.98f));
+            g->dc->FillRectangle(hrc, g->brush);
+            setBrush(layoutKindColor(b.kind, 1.0f));
+            g->dc->DrawRectangle(hrc, g->brush, 1.6f);
+          }
+        }
+      }
     }
 
     // Subtle top-center badge while rendering a new PDF page asynchronously.
@@ -11616,7 +12037,7 @@ void paint() {
   paintSidebarSurface();
   paintInfoBar();
   paintPreviewCard();
-  if (!(!g->imagePath.empty() && g->editBarOpen)) {
+  if (!(!g->imagePath.empty() && (g->editBarOpen || g->layoutBarOpen))) {
     paintSplitter();
     paintTableCard();
   }
@@ -15089,6 +15510,10 @@ void onCommand(int id) {
       break;
     case kCtrlEditToggle:
       if (!g->busy && g->previewBmp) {
+        if (g->layoutBarOpen) {
+          g->layoutBarOpen = false;
+          g->layoutDragging = false;
+        }
         if (g->editBarOpen && g->editTool == AppState::EditTool::Crop) {
           applyCropMode();
         }
@@ -15118,6 +15543,83 @@ void onCommand(int id) {
         if (g->previewFitMode) clampPreviewPan();
         InvalidateRect(g->hwnd, nullptr, FALSE);
       }
+      break;
+    case kCtrlLayoutToggle:
+      if (!g->busy && !g->docxConverting && g->previewBmp) {
+        if (g->editBarOpen) {
+          if (g->editTool == AppState::EditTool::Crop) applyCropMode();
+          g->editBarOpen = false;
+          g->editTool = AppState::EditTool::Pan;
+        }
+        g->layoutBarOpen = !g->layoutBarOpen;
+        g->layoutDragging = false;
+        g->layoutDragMode = AppState::CropDragMode::None;
+        syncControlStates();
+        layoutUI();
+        if (g->previewFitMode) clampPreviewPan();
+        if (g->layoutBarOpen) {
+          const int curPg = currentLayoutPageIndex();
+          bool hasAnyOnPage = false;
+          for (const auto& b : g->docLayoutBoxes) {
+            if (b.pageIndex == curPg) { hasAnyOnPage = true; break; }
+          }
+          if (!hasAnyOnPage) startAutoDetectPageLayout();
+        }
+        InvalidateRect(g->hwnd, nullptr, FALSE);
+      }
+      break;
+    case kCtrlLayoutAuto:
+      startAutoDetectPageLayout();
+      break;
+    case kCtrlLayoutKindBase:
+    case kCtrlLayoutKindBase + 1:
+    case kCtrlLayoutKindBase + 2:
+    case kCtrlLayoutKindBase + 3:
+    case kCtrlLayoutKindBase + 4:
+    case kCtrlLayoutKindBase + 5:
+    case kCtrlLayoutKindBase + 6: {
+      static const char* kKinds[kCtrlLayoutKindCount] = {
+          "text", "title", "table", "formula", "chart", "image", "ignore",
+      };
+      const std::string chosen = kKinds[id - kCtrlLayoutKindBase];
+      g->activeLayoutDrawKind = chosen;
+      const int curPg = currentLayoutPageIndex();
+      if (g->selectedLayoutBox >= 0 && g->selectedLayoutBox < (int)g->docLayoutBoxes.size() &&
+          g->docLayoutBoxes[(size_t)g->selectedLayoutBox].pageIndex == curPg &&
+          g->docLayoutBoxes[(size_t)g->selectedLayoutBox].kind != chosen) {
+        pushLayoutUndo();
+        g->docLayoutBoxes[(size_t)g->selectedLayoutBox].kind = chosen;
+      }
+      syncControlStates();
+      InvalidateRect(g->hwnd, nullptr, FALSE);
+      break;
+    }
+    case kCtrlLayoutDelete:
+      deleteSelectedLayoutBox();
+      break;
+    case kCtrlLayoutUndo:
+      undoLayoutEdit();
+      break;
+    case kCtrlLayoutClear: {
+      const int curPg = currentLayoutPageIndex();
+      bool anyOnPage = false;
+      for (const auto& b : g->docLayoutBoxes) {
+        if (b.pageIndex == curPg) { anyOnPage = true; break; }
+      }
+      if (anyOnPage) {
+        pushLayoutUndo();
+        g->docLayoutBoxes.erase(
+            std::remove_if(g->docLayoutBoxes.begin(), g->docLayoutBoxes.end(),
+                           [curPg](const tr::DocLayoutBox& b) { return b.pageIndex == curPg; }),
+            g->docLayoutBoxes.end());
+        g->selectedLayoutBox = -1;
+        syncControlStates();
+        InvalidateRect(g->hwnd, nullptr, FALSE);
+      }
+      break;
+    }
+    case kCtrlLayoutExport:
+      startConvertToDocxDialog();
       break;
     case kCtrlEditModeSmart:
       if (g->editTool == AppState::EditTool::Crop) applyCropMode();
@@ -16256,6 +16758,67 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
         return 0;
       }
 
+      if (g->layoutDragging && g->selectedLayoutBox >= 0 &&
+          g->selectedLayoutBox < (int)g->docLayoutBoxes.size()) {
+        float nx = 0.0f, ny = 0.0f;
+        if (dipToPreviewNorm(dp, &nx, &ny, /*clampToImage=*/true)) {
+          constexpr double kMinSpan = 0.015;
+          const double dx = (double)nx - (double)g->layoutStartNorm.x;
+          const double dy = (double)ny - (double)g->layoutStartNorm.y;
+          auto& b = g->docLayoutBoxes[(size_t)g->selectedLayoutBox];
+          const auto& orig = g->layoutOrigBox;
+          switch (g->layoutDragMode) {
+            case AppState::CropDragMode::NewBox:
+              b.x0 = std::min((double)g->layoutStartNorm.x, (double)nx);
+              b.y0 = std::min((double)g->layoutStartNorm.y, (double)ny);
+              b.x1 = std::max((double)g->layoutStartNorm.x, (double)nx);
+              b.y1 = std::max((double)g->layoutStartNorm.y, (double)ny);
+              break;
+            case AppState::CropDragMode::Move: {
+              const double w = (double)(orig.right - orig.left);
+              const double h = (double)(orig.bottom - orig.top);
+              b.x0 = std::clamp((double)orig.left + dx, 0.0, 1.0 - w);
+              b.y0 = std::clamp((double)orig.top + dy, 0.0, 1.0 - h);
+              b.x1 = b.x0 + w;
+              b.y1 = b.y0 + h;
+              break;
+            }
+            case AppState::CropDragMode::TL:
+              b.x0 = std::clamp((double)nx, 0.0, (double)orig.right - kMinSpan);
+              b.y0 = std::clamp((double)ny, 0.0, (double)orig.bottom - kMinSpan);
+              break;
+            case AppState::CropDragMode::TR:
+              b.x1 = std::clamp((double)nx, (double)orig.left + kMinSpan, 1.0);
+              b.y0 = std::clamp((double)ny, 0.0, (double)orig.bottom - kMinSpan);
+              break;
+            case AppState::CropDragMode::BL:
+              b.x0 = std::clamp((double)nx, 0.0, (double)orig.right - kMinSpan);
+              b.y1 = std::clamp((double)ny, (double)orig.top + kMinSpan, 1.0);
+              break;
+            case AppState::CropDragMode::BR:
+              b.x1 = std::clamp((double)nx, (double)orig.left + kMinSpan, 1.0);
+              b.y1 = std::clamp((double)ny, (double)orig.top + kMinSpan, 1.0);
+              break;
+            case AppState::CropDragMode::Left:
+              b.x0 = std::clamp((double)nx, 0.0, (double)orig.right - kMinSpan);
+              break;
+            case AppState::CropDragMode::Right:
+              b.x1 = std::clamp((double)nx, (double)orig.left + kMinSpan, 1.0);
+              break;
+            case AppState::CropDragMode::Top:
+              b.y0 = std::clamp((double)ny, 0.0, (double)orig.bottom - kMinSpan);
+              break;
+            case AppState::CropDragMode::Bottom:
+              b.y1 = std::clamp((double)ny, (double)orig.top + kMinSpan, 1.0);
+              break;
+            default:
+              break;
+          }
+          InvalidateRect(hwnd, nullptr, FALSE);
+        }
+        return 0;
+      }
+
       if (g->editingCrop) {
         float nx = 0.0f, ny = 0.0f;
         if (dipToPreviewNorm(dp, &nx, &ny, /*clampToImage=*/true)) {
@@ -16935,6 +17498,35 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
               return 0;
             }
           }
+          if (g->layoutBarOpen && !g->busy && !g->docxConverting && !g->spacePanActive) {
+            float nx = 0.0f, ny = 0.0f;
+            if (dipToPreviewNorm(dp, &nx, &ny, /*clampToImage=*/false)) {
+              AppState::CropDragMode mode = AppState::CropDragMode::NewBox;
+              const int hitIdx = hitLayoutBoxHandle(dp, &mode);
+              pushLayoutUndo();
+              g->layoutStartNorm = D2D1::Point2F(nx, ny);
+              if (hitIdx >= 0) {
+                g->selectedLayoutBox = hitIdx;
+                g->layoutDragMode = mode;
+                const auto& b = g->docLayoutBoxes[(size_t)hitIdx];
+                g->layoutOrigBox = D2D1::RectF((float)b.x0, (float)b.y0, (float)b.x1, (float)b.y1);
+              } else {
+                tr::DocLayoutBox nb;
+                nb.pageIndex = currentLayoutPageIndex();
+                nb.x0 = nb.x1 = nx;
+                nb.y0 = nb.y1 = ny;
+                nb.kind = g->activeLayoutDrawKind;
+                nb.readingOrder = (int)g->docLayoutBoxes.size();
+                g->docLayoutBoxes.push_back(std::move(nb));
+                g->selectedLayoutBox = (int)g->docLayoutBoxes.size() - 1;
+                g->layoutDragMode = AppState::CropDragMode::NewBox;
+              }
+              g->layoutDragging = true;
+              syncControlStates();
+              InvalidateRect(hwnd, nullptr, FALSE);
+              return 0;
+            }
+          }
           if (g->editBarOpen && !g->busy && !g->spacePanActive &&
               g->editTool != AppState::EditTool::Pan) {
             float nx = 0.0f, ny = 0.0f;
@@ -17109,6 +17701,7 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
         if (ptInRect(g->layout.previewZoomDock, dp.x, dp.y) ||
             ptInRect(g->layout.previewPageDock, dp.x, dp.y)) return 0;
         if (g->editBarOpen && g->editTool != AppState::EditTool::Pan) return 0;
+        if (g->layoutBarOpen) return 0;
         if (g->previewFitMode) {
           float fitScale = computePreviewFitScale(g->layout.previewCanvas);
           float target = (fitScale < 0.95f) ? 1.0f : 2.0f;
@@ -17152,6 +17745,23 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
         return 0;
       POINT pt{GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)};
       D2D1_POINT_2F dp = clientPxToDip(pt);
+      if (g->layoutBarOpen && !g->busy && g->previewBmp &&
+          ptInRect(g->layout.previewCanvas, dp.x, dp.y) &&
+          !ptInRect(g->layout.previewZoomDock, dp.x, dp.y) &&
+          !ptInRect(g->layout.previewPageDock, dp.x, dp.y)) {
+        AppState::CropDragMode mode = AppState::CropDragMode::None;
+        const int hitIdx = hitLayoutBoxHandle(dp, &mode);
+        if (hitIdx >= 0 && hitIdx < (int)g->docLayoutBoxes.size()) {
+          pushLayoutUndo();
+          g->selectedLayoutBox = hitIdx;
+          g->docLayoutBoxes[(size_t)hitIdx].kind =
+              layoutKindNext(g->docLayoutBoxes[(size_t)hitIdx].kind);
+          g->activeLayoutDrawKind = g->docLayoutBoxes[(size_t)hitIdx].kind;
+          syncControlStates();
+          InvalidateRect(hwnd, nullptr, FALSE);
+          return 0;
+        }
+      }
       if (g->editBarOpen && !g->busy && g->previewBmp && isEditBrushTool() &&
           ptInRect(g->layout.previewCanvas, dp.x, dp.y) &&
           !ptInRect(g->layout.previewZoomDock, dp.x, dp.y) &&
@@ -17544,11 +18154,13 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
       const AppState::GridDragMode finishedGridDrag = g->gridDrag;
       bool wasAuxDrag = g->splitterDragging || g->panningPreview || g->sidebarThumbDown ||
                         g->vThumbDown || g->hThumbDown || g->previewVThumbDown ||
-                        g->editingStroke || g->editingCrop ||
+                        g->editingStroke || g->editingCrop || g->layoutDragging ||
                         g->editSliderDragging || g->compareSplitDragging || g->editCompareHolding ||
                         finishedEditTextDrag || (finishedGridDrag != AppState::GridDragMode::None);
       const bool finishedStroke = g->editingStroke;
       const bool finishedCrop = g->editingCrop;
+      const bool finishedLayoutDrag = g->layoutDragging;
+      const AppState::CropDragMode finishedLayoutMode = g->layoutDragMode;
       const bool finishedCompare = g->editCompareHolding;
       const bool finishedPersistedDrag =
           g->splitterDragging || g->editSliderDragging || g->compareSplitDragging;
@@ -17559,6 +18171,8 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
       g->rightRestoringStroke = false;
       g->editingCrop = false;
       g->cropDragMode = AppState::CropDragMode::None;
+      g->layoutDragging = false;
+      g->layoutDragMode = AppState::CropDragMode::None;
       g->editSliderDragging = false;
       g->compareSplitDragging = false;
       g->editCompareHolding = false;
@@ -17657,6 +18271,18 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
             syncControlStates();
             layoutUI();
           }
+        } else if (finishedLayoutDrag) {
+          if (finishedLayoutMode == AppState::CropDragMode::NewBox &&
+              g->selectedLayoutBox >= 0 &&
+              g->selectedLayoutBox < (int)g->docLayoutBoxes.size()) {
+            const auto& b = g->docLayoutBoxes[(size_t)g->selectedLayoutBox];
+            if ((b.x1 - b.x0) < 0.012 || (b.y1 - b.y0) < 0.010) {
+              g->docLayoutBoxes.erase(g->docLayoutBoxes.begin() + g->selectedLayoutBox);
+              g->selectedLayoutBox = -1;
+              if (!g->layoutUndoStack.empty()) g->layoutUndoStack.pop_back();
+            }
+          }
+          syncControlStates();
         } else if (finishedCrop) {
           if (!g->imageCleanup.hasValidCrop()) {
             g->imageCleanup.cropX0 = 0.04f;
@@ -17702,6 +18328,8 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
       g->rightRestoringStroke = false;
       g->editingCrop = false;
       g->cropDragMode = AppState::CropDragMode::None;
+      g->layoutDragging = false;
+      g->layoutDragMode = AppState::CropDragMode::None;
       g->editSliderDragging = false;
       g->compareSplitDragging = false;
       g->editCompareHolding = false;
@@ -18378,6 +19006,11 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
         }
       }
       if (msg != WM_SYSKEYDOWN && g->focusEdit < 0 && ctrlDown && wParam == 'Z' && !g->busy &&
+          g->layoutBarOpen && !g->layoutUndoStack.empty()) {
+        undoLayoutEdit();
+        return 0;
+      }
+      if (msg != WM_SYSKEYDOWN && g->focusEdit < 0 && ctrlDown && wParam == 'Z' && !g->busy &&
           !g->editUndoStack.empty()) {
         undoImageEdit();
         return 0;
@@ -18481,6 +19114,14 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
           cancelRecognition();
         } else if (g->docxConverting) {
           cancelDocxConversion();
+        } else if (g->layoutBarOpen) {
+          if (g->selectedLayoutBox >= 0) {
+            g->selectedLayoutBox = -1;
+            syncControlStates();
+            InvalidateRect(hwnd, nullptr, FALSE);
+          } else {
+            onCommand(kCtrlLayoutToggle);
+          }
         } else if (g->selRow >= 0) {
           g->selRow = g->selCol = -1;
           g->selEndRow = g->selEndCol = -1;
@@ -18495,6 +19136,23 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
       if (g->shortcuts[kScOpenImage].matches(mods, vk)) {
         if (!g->busy) openImageDialog();
         return 0;
+      }
+      if (g->layoutBarOpen && !g->busy && g->previewBmp && mods == 0) {
+        if (vk == VK_SPACE) {
+          if (!g->spacePanActive) {
+            g->spacePanActive = true;
+            InvalidateRect(hwnd, nullptr, FALSE);
+          }
+          return 0;
+        }
+        if (vk == VK_DELETE || vk == VK_BACK) {
+          deleteSelectedLayoutBox();
+          return 0;
+        }
+        if (vk >= '1' && vk <= '7') {
+          onCommand(kCtrlLayoutKindBase + (int)(vk - '1'));
+          return 0;
+        }
       }
       if (g->editBarOpen && !g->busy && g->previewBmp && mods == 0) {
         if (vk == VK_SPACE) {
@@ -18795,6 +19453,28 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
             return TRUE;
           }
         }
+        if (g->layoutBarOpen && g->previewBmp && !g->spacePanActive &&
+            ptInRect(g->layout.previewCanvas, dp.x, dp.y) &&
+            !ptInRect(g->layout.previewZoomDock, dp.x, dp.y) &&
+            !ptInRect(g->layout.previewPageDock, dp.x, dp.y)) {
+          AppState::CropDragMode m = g->layoutDragMode;
+          if (!g->layoutDragging) (void)hitLayoutBoxHandle(dp, &m);
+          LPCWSTR cur = IDC_CROSS;
+          switch (m) {
+            case AppState::CropDragMode::TL:
+            case AppState::CropDragMode::BR: cur = IDC_SIZENWSE; break;
+            case AppState::CropDragMode::TR:
+            case AppState::CropDragMode::BL: cur = IDC_SIZENESW; break;
+            case AppState::CropDragMode::Left:
+            case AppState::CropDragMode::Right: cur = IDC_SIZEWE; break;
+            case AppState::CropDragMode::Top:
+            case AppState::CropDragMode::Bottom: cur = IDC_SIZENS; break;
+            case AppState::CropDragMode::Move: cur = IDC_SIZEALL; break;
+            default: cur = IDC_CROSS; break;
+          }
+          SetCursor(LoadCursorW(nullptr, cur));
+          return TRUE;
+        }
         if (g->editBarOpen && g->previewBmp && g->editTool == AppState::EditTool::Crop &&
             ptInRect(g->layout.previewCanvas, dp.x, dp.y) &&
             !ptInRect(g->layout.previewZoomDock, dp.x, dp.y) &&
@@ -18947,6 +19627,32 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
       } else {
         setInfoBar(InfoSeverity::Error, L"转换 Word 失败：" + res->error);
       }
+      InvalidateRect(g->hwnd, nullptr, FALSE);
+      return 0;
+    }
+
+    case WM_APP_LAYOUT_DONE: {
+      std::unique_ptr<AppState::LayoutDetectAsyncResult> res(
+          reinterpret_cast<AppState::LayoutDetectAsyncResult*>(lParam));
+      if (g->layoutWorker.joinable()) g->layoutWorker.join();
+      g->layoutDetecting = false;
+      if (res && res->ok) {
+        pushLayoutUndo();
+        g->docLayoutBoxes.erase(
+            std::remove_if(g->docLayoutBoxes.begin(), g->docLayoutBoxes.end(),
+                           [pg = res->pageIndex](const tr::DocLayoutBox& b) {
+                             return b.pageIndex == pg;
+                           }),
+            g->docLayoutBoxes.end());
+        for (auto& b : res->boxes) g->docLayoutBoxes.push_back(std::move(b));
+        g->selectedLayoutBox = -1;
+        setInfoBar(InfoSeverity::Success,
+                   L"已检测到 " + std::to_wstring(res->boxes.size()) +
+                       L" 个版面区域，可拖拽调整、右键切换类别或增删框后直接转 Word。");
+      } else if (res && !res->error.empty()) {
+        setInfoBar(InfoSeverity::Warning, L"自动版面检测未完成：" + res->error);
+      }
+      syncControlStates();
       InvalidateRect(g->hwnd, nullptr, FALSE);
       return 0;
     }

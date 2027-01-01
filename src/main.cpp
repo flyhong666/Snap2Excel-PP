@@ -68,6 +68,9 @@ struct Args {
   bool verbose = false;         // mirror logs to stderr
   bool docMode = false;         // complex PDF/image -> rich Word (.docx)
   bool editableCharts = true;   // attempt chart data -> native editable Word chart in --doc mode
+  std::string docVlmMode = "auto";      // off | auto | always
+  std::string docSpreadSplit = "auto";  // off | auto | always
+  bool docNativeLists = true;           // emit native Word <w:numPr> lists in --doc mode
   bool useDocOri = true;        // use PP-LCNet_x1_0_doc_ori when present
   bool useLayout = true;        // use PP-DocLayoutV4 / PP-DocLayout_plus-L when present
   bool useSlaNext = true;       // use SLANeXt_wired / SLANeXt_wireless when present
@@ -174,6 +177,9 @@ Args parseArgs(int argc, char** argv) {
     else if (s == "--verbose" || s == "-v") a.verbose = true;
     else if (s == "--doc" || s == "--to-docx") a.docMode = true;
     else if (s == "--no-editable-charts") a.editableCharts = false;
+    else if (s == "--doc-vlm" && i + 1 < argc) a.docVlmMode = argv[++i];
+    else if (s == "--doc-split-spread" && i + 1 < argc) a.docSpreadSplit = argv[++i];
+    else if (s == "--no-native-lists") a.docNativeLists = false;
     else if (!s.empty() && s[0] == '-') {
       if (a.unknownFlag.empty()) a.unknownFlag = s;
     } else if (!s.empty()) {
@@ -660,6 +666,13 @@ int main(int argc, char** argv) {
     tr::DocConvertOptions docOpt;
     docOpt.pdf = dirs.pdf;
     docOpt.tryEditableCharts = args.editableCharts;
+    docOpt.nativeLists = args.docNativeLists;
+    if (args.docVlmMode == "off") docOpt.vlmMode = tr::DocVlmMode::Off;
+    else if (args.docVlmMode == "always") docOpt.vlmMode = tr::DocVlmMode::Always;
+    else docOpt.vlmMode = tr::DocVlmMode::Auto;
+    if (args.docSpreadSplit == "off") docOpt.spreadSplit = tr::DocSpreadSplitMode::Off;
+    else if (args.docSpreadSplit == "always") docOpt.spreadSplit = tr::DocSpreadSplitMode::Always;
+    else docOpt.spreadSplit = tr::DocSpreadSplitMode::Auto;
     if (dirs.pdf.dpi >= 72 && dirs.pdf.dpi <= 600) docOpt.renderDpi = dirs.pdf.dpi;
     for (size_t i = 0; i < args.images.size(); ++i) {
       const std::string& input = args.images[i];

@@ -99,6 +99,22 @@ class VlmEngine {
   bool extractChart(const cv::Mat& chartBgr, DocChart& outChart,
                     const std::atomic<bool>* cancel);
 
+  // Recognizes a mathematical formula crop into clean LaTeX via MinerU2.5-Pro
+  // ("\nFormula Recognition:"). Used as VLM verification/fallback when FormulaNet loops
+  // or hallucinates, or in VLM-first document conversion mode.
+  bool recognizeFormula(const cv::Mat& formulaBgr, std::string& outLatex,
+                        const std::atomic<bool>* cancel);
+
+  // Recognizes a degraded / blurry / handwritten text region via MinerU2.5-Pro
+  // ("\nText Recognition:") for high-fidelity scanned Word reconstruction.
+  bool recognizeTextBlock(const cv::Mat& textBgr, std::string& outText,
+                          const std::atomic<bool>* cancel);
+
+  // Runs MinerU2.5-Pro page-level Layout Detection ("\nLayout Detection:") returning
+  // normalized [0, 1] layout regions and per-block rotation angles.
+  bool detectLayout(const cv::Mat& pageBgr, std::vector<VlmLayoutBlock>& outBlocks,
+                    const std::atomic<bool>* cancel);
+
   // Releases loaded models / shuts down any managed llama-server child process.
   void release();
 

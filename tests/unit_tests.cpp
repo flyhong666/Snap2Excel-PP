@@ -567,6 +567,146 @@ void testDocxScannedRichFeaturesOoxml() {
   CHECK(ftrXml.find("NUMPAGES") != std::string::npos);
   CHECK(relsXml.find("header1.xml") != std::string::npos);
   CHECK(relsXml.find("footer1.xml") != std::string::npos);
+  CHECK(relsXml.find("numbering.xml") == std::string::npos);
+  CHECK(relsXml.find("footnotes.xml") == std::string::npos);
+}
+
+void testDocxCommercialTypographyAndFootnotesOoxml() {
+  namespace fs = std::filesystem;
+  const std::string docxPath = (fs::temp_directory_path() / "s2e_unit_commercial.docx").string();
+  std::error_code ec;
+  fs::remove(docxPath, ec);
+
+  tr::RichDocument doc;
+  doc.defaultFontCjk = "FangSong";
+  doc.defaultFontLatin = "Times New Roman";
+  doc.footnotes.push_back({1, "数据来源：2026 年度国家绿色算力能效白皮书。"});
+
+  // 1) Shaded hero BannerCard with side PNG image
+  {
+    tr::DocBlock b;
+    b.kind = tr::DocBlock::Kind::BannerCard;
+    b.banner.fillHex = "1E4E8C";
+    tr::DocParagraph titleP;
+    titleP.headingLevel = 1;
+    titleP.fontSizePt = 18.0;
+    titleP.bold = true;
+    titleP.text = "Snap2Excel-PP 商业版面还原引擎";
+    titleP.runs.push_back({"Snap2Excel-PP 商业版面还原引擎", 18.0, true, false, false, "FFFFFF", false});
+    b.banner.lines.push_back(std::move(titleP));
+    // Minimal 1x1 PNG header bytes (just verifying media registration & rels/XML wiring)
+    b.banner.sideImage.pngBytes = {0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A};
+    b.banner.sideImage.pixelW = 120;
+    b.banner.sideImage.pixelH = 80;
+    b.banner.sideImage.widthIn = 1.2;
+    b.banner.sideImage.heightIn = 0.8;
+    doc.blocks.push_back(std::move(b));
+  }
+
+  // 2) TOC entry with right-aligned dot-leader tab stop
+  {
+    tr::DocBlock b;
+    b.kind = tr::DocBlock::Kind::Paragraph;
+    b.para.text = "第一章 商业排版保真度评估";
+    b.para.fontFamilyCjk = "SimSun";
+    b.para.tocPageNum = "12";
+    doc.blocks.push_back(std::move(b));
+  }
+
+  // 3) Inline styled runs: bold + crimson accent + subscript + superscript + strike + highlight + footnoteRef
+  {
+    tr::DocBlock b;
+    b.kind = tr::DocBlock::Kind::Paragraph;
+    b.para.text = "备注：CO2 排放降至 35 kWh/m2";
+    tr::DocRun r0; r0.text = "备注："; r0.bold = true;
+    tr::DocRun r1; r1.text = "CO";
+    tr::DocRun r2; r2.text = "2"; r2.subscript = true;
+    tr::DocRun r3; r3.text = " 排放降至 ";
+    tr::DocRun r4; r4.text = "-18.6%"; r4.hexColor = "CC1818"; r4.highlightHex = "FFF2CC";
+    tr::DocRun r5; r5.text = "（旧值）"; r5.strikethrough = true;
+    tr::DocRun r6; r6.text = " 2"; r6.superscript = true;
+    tr::DocRun r7; r7.footnoteId = 1;
+    b.para.runs = {r0, r1, r2, r3, r4, r5, r6, r7};
+    doc.blocks.push_back(std::move(b));
+  }
+
+  // 4) Native Word bulleted & numbered lists
+  {
+    tr::DocBlock b1;
+    b1.kind = tr::DocBlock::Kind::Paragraph;
+    b1.para.text = "项目符号列表第一条";
+    b1.para.listStyle = tr::ListStyle::Bullet;
+    b1.para.listLevel = 0;
+    doc.blocks.push_back(std::move(b1));
+
+    tr::DocBlock b2;
+    b2.kind = tr::DocBlock::Kind::Paragraph;
+    b2.para.text = "自动编号列表第一条";
+    b2.para.listStyle = tr::ListStyle::Decimal;
+    b2.para.listLevel = 1;
+    doc.blocks.push_back(std::move(b2));
+  }
+
+  // 5) Stacked vertical bar chart (ChartType::BarStacked)
+  {
+    tr::DocBlock bc;
+    bc.kind = tr::DocBlock::Kind::Chart;
+    bc.chart.type = tr::ChartType::BarStacked;
+    bc.chart.title = "季度能耗构成";
+    bc.chart.categories = {"Q1", "Q2", "Q3"};
+    bc.chart.series = {{"计算", {40.0, 45.0, 50.0}, "2B6CB0"},
+                       {"制冷", {15.0, 14.0, 12.0}, "DD6B20"}};
+    bc.chart.confidence = 0.88;
+    doc.blocks.push_back(std::move(bc));
+  }
+
+  tr::DocWriteStats stats = tr::writeRichDocx(docxPath, doc);
+  CHECK(stats.headings == 1);
+  CHECK(stats.paragraphs == 4);
+  CHECK(stats.images == 1);
+  CHECK(stats.editableCharts == 1);
+
+  std::ifstream in(docxPath, std::ios::binary);
+  std::string zipBytes((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+  mz_zip_archive za{};
+  CHECK(mz_zip_reader_init_mem(&za, zipBytes.data(), zipBytes.size(), 0) != 0);
+  auto readEntry = [&](const char* name) -> std::string {
+    size_t sz = 0;
+    void* ptr = mz_zip_reader_extract_file_to_heap(&za, name, &sz, 0);
+    if (!ptr) return {};
+    std::string s(static_cast<const char*>(ptr), sz);
+    mz_free(ptr);
+    return s;
+  };
+  const std::string docXml = readEntry("word/document.xml");
+  const std::string numXml = readEntry("word/numbering.xml");
+  const std::string fnXml = readEntry("word/footnotes.xml");
+  const std::string chartXml = readEntry("word/charts/chart1.xml");
+  const std::string relsXml = readEntry("word/_rels/document.xml.rels");
+  const std::string ctXml = readEntry("[Content_Types].xml");
+  mz_zip_reader_end(&za);
+  fs::remove(docxPath, ec);
+
+  CHECK(docXml.find("w:eastAsia=\"FangSong\"") != std::string::npos);
+  CHECK(docXml.find("w:eastAsia=\"SimSun\"") != std::string::npos);
+  CHECK(docXml.find("w:ascii=\"Times New Roman\"") != std::string::npos);
+  CHECK(docXml.find("w:fill=\"1E4E8C\"") != std::string::npos);
+  CHECK(docXml.find("<w:tab w:val=\"right\" w:leader=\"dot\"") != std::string::npos);
+  CHECK(docXml.find("<w:vertAlign w:val=\"subscript\"/>") != std::string::npos);
+  CHECK(docXml.find("<w:vertAlign w:val=\"superscript\"/>") != std::string::npos);
+  CHECK(docXml.find("<w:strike/>") != std::string::npos);
+  CHECK(docXml.find("w:fill=\"FFF2CC\"") != std::string::npos);
+  CHECK(docXml.find("<w:footnoteReference w:id=\"1\"/>") != std::string::npos);
+  CHECK(docXml.find("<w:numPr><w:ilvl w:val=\"0\"/><w:numId w:val=\"1\"/></w:numPr>") != std::string::npos);
+  CHECK(docXml.find("<w:numPr><w:ilvl w:val=\"1\"/><w:numId w:val=\"2\"/></w:numPr>") != std::string::npos);
+  CHECK(numXml.find("<w:numbering") != std::string::npos);
+  CHECK(fnXml.find("国家绿色算力能效白皮书") != std::string::npos);
+  CHECK(chartXml.find("<c:grouping val=\"stacked\"/>") != std::string::npos);
+  CHECK(chartXml.find("<c:overlap val=\"100\"/>") != std::string::npos);
+  CHECK(relsXml.find("numbering.xml") != std::string::npos);
+  CHECK(relsXml.find("footnotes.xml") != std::string::npos);
+  CHECK(ctXml.find("/word/numbering.xml") != std::string::npos);
+  CHECK(ctXml.find("/word/footnotes.xml") != std::string::npos);
 }
 
 void testGithubDirectHostMatching() {
@@ -827,6 +967,7 @@ int main(int argc, char** argv) {
   testDocxLayoutAndSectionSwitching();
   testDocxOmmlFormulaOoxml();
   testDocxScannedRichFeaturesOoxml();
+  testDocxCommercialTypographyAndFootnotesOoxml();
   testGithubDirectHostMatching();
   for (int i = 1; i < argc; ++i) {
     if (std::string(argv[i]) == "--live-github") {

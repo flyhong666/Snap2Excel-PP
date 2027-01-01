@@ -16,10 +16,11 @@
 namespace tr {
 
 enum class ChartType {
-  Bar = 0,       // Clustered vertical column chart (柱状图)
-  BarHoriz = 1,  // Clustered horizontal bar chart (条形图)
-  Line = 2,      // Line chart (折线图)
-  Pie = 3,       // Pie chart (饼图)
+  Bar = 0,         // Clustered vertical column chart (柱状图)
+  BarHoriz = 1,    // Clustered horizontal bar chart (条形图)
+  Line = 2,        // Line chart (折线图)
+  Pie = 3,         // Pie chart (饼图)
+  BarStacked = 4,  // Stacked vertical column chart (堆叠柱状图)
 };
 
 struct ChartSeries {
@@ -62,8 +63,22 @@ struct DocRun {
   bool bold = false;
   bool italic = false;
   bool underline = false;
-  std::string hexColor;  // optional 6-char RGB hex without '#', e.g. "1F4E79"
-  bool isFormula = false;  // true => `text` is LaTeX rendered as inline Word OMML (<m:oMath>)
+  std::string hexColor;      // optional 6-char RGB hex without '#', e.g. "1F4E79"
+  bool isFormula = false;    // true => `text` is LaTeX rendered as inline Word OMML (<m:oMath>)
+  bool superscript = false;  // true => <w:vertAlign w:val="superscript"/>
+  bool subscript = false;    // true => <w:vertAlign w:val="subscript"/>
+  bool strikethrough = false;// true => <w:strike/>
+  std::string highlightHex;  // optional 6-char RGB background highlight (<w:shd w:fill="..."/>)
+  std::string fontFamilyCjk; // optional CJK font override ("SimSun", "SimHei", "FangSong", "KaiTi")
+  std::string fontFamilyLatin; // optional Latin font override ("Times New Roman", "Arial", "Calibri")
+  int footnoteId = 0;        // > 0 => emit native <w:footnoteReference w:id="N"/> after/as run
+};
+
+enum class ListStyle : uint8_t {
+  None = 0,
+  Bullet = 1,        // Native Word bulleted list (• / ◦ / ▪)
+  Decimal = 2,       // Native Word decimal list (1. / 2. / 3.)
+  ParenDecimal = 3,  // Native Word parenthesized list ((1) / (2) / (3))
 };
 
 struct DocParagraph {
@@ -82,6 +97,26 @@ struct DocParagraph {
   bool keepWithNext = false;     // true => emit <w:keepNext/> + <w:keepLines/> (prevents orphan headings)
   std::string bottomBorderHex;   // optional 6-char RGB hex for horizontal divider rule under paragraph
   double bottomBorderPt = 0.0;   // border thickness in points (e.g. 1.5pt for header divider rule)
+  std::string fillHex;           // optional 6-char RGB paragraph shading box (<w:shd w:fill="..."/>)
+  std::string fontFamilyCjk;     // optional CJK font ("SimSun", "SimHei", "FangSong", "KaiTi", "Microsoft YaHei")
+  std::string fontFamilyLatin;   // optional Latin font ("Times New Roman", "Arial", "Calibri")
+  ListStyle listStyle = ListStyle::None;  // native Word <w:numPr> list style
+  int listLevel = 0;             // 0..2 nesting depth for native Word lists
+  std::string tocPageNum;        // non-empty => right-aligned dot-leader tab stop + page number (TOC)
+};
+
+struct DocBannerCard {
+  std::string fillHex;             // 6-char RGB card background fill (e.g. "1E4E8C" or "F4F6FA")
+  std::string borderHex;           // optional subtle outer border color
+  std::vector<DocParagraph> lines; // text paragraphs placed inside the card
+  DocImage sideImage;              // optional side-by-side image/logo inside the card
+  bool imageOnLeft = false;        // false => text left + image right; true => image left + text right
+  double imageColRatio = 0.28;     // fraction of card width reserved for sideImage (0.18..0.48)
+};
+
+struct DocFootnote {
+  int id = 1;
+  std::string text;
 };
 
 enum class TableBorderStyle {
@@ -111,6 +146,7 @@ struct DocBlock {
     Formula = 5,
     SectionColumns = 6,  // continuous section break switching column count (1, 2, or 3)
     ColumnBreak = 7,     // explicit column break inside a multi-column section
+    BannerCard = 8,      // shaded banner / callout card (optionally with side-by-side image/logo)
   };
   Kind kind = Kind::Paragraph;
   DocParagraph para;
@@ -118,6 +154,7 @@ struct DocBlock {
   DocImage image;
   DocChart chart;
   DocFormula formula;
+  DocBannerCard banner;
   double nextPageWidthPt = 0.0;   // optional next-page width for PageBreak section switching
   double nextPageHeightPt = 0.0;  // optional next-page height for PageBreak section switching
   int nextColumnCount = 1;        // column count after SectionColumns (1..3)
@@ -135,6 +172,9 @@ struct RichDocument {
   std::string headerText;        // optional running page header (emits word/header1.xml only when non-empty)
   std::string footerText;        // optional running page footer (emits word/footer1.xml only when non-empty)
   bool showPageNumbers = false;  // true => emit automatic Word PAGE/NUMPAGES field in footer
+  std::string defaultFontCjk;    // optional document-wide default CJK font ("SimSun", "FangSong", etc.)
+  std::string defaultFontLatin;  // optional document-wide default Latin font ("Times New Roman", etc.)
+  std::vector<DocFootnote> footnotes;  // optional native Word footnotes (emits word/footnotes.xml only when non-empty)
   std::vector<DocBlock> blocks;
 };
 struct DocWriteStats {

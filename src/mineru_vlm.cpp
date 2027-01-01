@@ -57,6 +57,8 @@ using json = nlohmann::json;
 constexpr const char* kSystemPrompt = "You are a helpful assistant.";
 constexpr const char* kTablePrompt = "\nTable Recognition:";
 constexpr const char* kLayoutPrompt = "\nLayout Detection:";
+constexpr const char* kFormulaPrompt = "\nFormula Recognition:";
+constexpr const char* kTextPrompt = "\nText Recognition:";
 
 constexpr const char* kOtslNl = "<nl>";
 constexpr const char* kOtslFcel = "<fcel>";
@@ -1901,6 +1903,82 @@ bool VlmEngine::extractChart(const cv::Mat& chartBgr, DocChart& outChart,
   outChart.series = std::move(nonEmptySeries);
   outChart.confidence = 0.85;
   return true;
+}
+
+bool VlmEngine::recognizeFormula(const cv::Mat& formulaBgr, std::string& outLatex,
+                                 const std::atomic<bool>* cancel) {
+  std::lock_guard<std::mutex> lock(impl_->mu);
+  outLatex.clear();
+  if (formulaBgr.empty()) return false;
+  checkCancel(cancel);
+
+  const cv::Mat resized = resizeForVlm(formulaBgr, 640 * 640);
+  std::string raw;
+  try {
+    raw = impl_->runPrompt(resized, kFormulaPrompt, false, nullptr, cancel);
+  } catch (const Cancelled&) {
+    throw;
+  } catch (...) {
+    return false;
+  }
+  std::string s = stripCodeFences(raw);
+  // Strip outer LaTeX math delimiters ($$...$$, \[...\], \(...\), $...$)
+  auto stripPair = [&](const std::string& l, const std::string& r) {
+    if (s.size() >= l.size() + r.size() && startsWith(s, l) &&
+        s.compare(s.size() - r.size(), r.size(), r) == 0) {
+      s = trimAscii(s.substr(l.size(), s.size() - l.size() - r.size()));
+      return true;
+    }
+    return false;
+  };
+  while (stripPair("$$", "$$") || stripPair("\\[", "\\]") || stripPair("\\(", "\\)") ||
+         stripPair("$", "$")) {
+  }
+  if (s.empty() || s.size() > 1600) return false;
+  outLatex = std::move(s);
+  return true;
+}
+
+bool VlmEngine::recognizeTextBlock(const cv::Mat& textBgr, std::string& outText,
+                                   const std::atomic<bool>* cancel) {
+  std::lock_guard<std::mutex> lock(impl_->mu);
+  outText.clear();
+  if (textBgr.empty()) return false;
+  checkCancel(cancel);
+
+  const cv::Mat resized = resizeForVlm(textBgr, 560 * 560);
+  std::string raw;
+  try {
+    raw = impl_->runPrompt(resized, kTextPrompt, false, nullptr, cancel);
+  } catch (const Cancelled&) {
+    throw;
+  } catch (...) {
+    return false;
+  }
+  std::string s = stripCodeFences(raw);
+  if (s.empty()) return false;
+  outText = std::move(s);
+  return true;
+}
+
+bool VlmEngine::detectLayout(const cv::Mat& pageBgr, std::vector<VlmLayoutBlock>& outBlocks,
+                             const std::atomic<bool>* cancel) {
+  std::lock_guard<std::mutex> lock(impl_->mu);
+  outBlocks.clear();
+  if (pageBgr.empty()) return false;
+  checkCancel(cancel);
+
+  const cv::Mat layoutImg = resizeForVlm(pageBgr, 1036 * 1036);
+  std::string raw;
+  try {
+    raw = impl_->runPrompt(layoutImg, kLayoutPrompt, false, nullptr, cancel);
+  } catch (const Cancelled&) {
+    throw;
+  } catch (...) {
+    return false;
+  }
+  outBlocks = parseLayoutBlocks(raw);
+  return !outBlocks.empty();
 }
 
 }  // namespace mineru
