@@ -448,6 +448,127 @@ void testDocxOmmlFormulaOoxml() {
   CHECK(xml.find("\xCE\xB1") != std::string::npos);
 }
 
+void testDocxScannedRichFeaturesOoxml() {
+  const std::string docxPath =
+      (std::filesystem::temp_directory_path() / "snap2excel_unit_test_scanned_rich.docx").string();
+  tr::RichDocument doc;
+  doc.headerText = "Journal of Document Intelligence (2026)";
+  doc.showPageNumbers = true;
+
+  // 1) Heading with outlineLvl, keepWithNext, color, and bottom divider rule.
+  {
+    tr::DocBlock h;
+    h.kind = tr::DocBlock::Kind::Paragraph;
+    h.para.headingLevel = 1;
+    h.para.bold = true;
+    h.para.keepWithNext = true;
+    h.para.align = tr::CellAlign::Center;
+    h.para.fontSizePt = 18.0;
+    h.para.bottomBorderHex = "BC1413";
+    h.para.bottomBorderPt = 1.5;
+    h.para.text = "扫描文档高保真排版测试";
+    h.para.runs.push_back({"扫描文档高保真排版测试", 18.0, true, false, false, "B81515", false});
+    doc.blocks.push_back(std::move(h));
+  }
+  // 2) Mixed paragraph with inline OMML equation + expanded LaTeX commands.
+  {
+    tr::DocBlock p;
+    p.kind = tr::DocBlock::Kind::Paragraph;
+    p.para.fontSizePt = 11.0;
+    p.para.text = "对任意实数空间成立";
+    p.para.runs.push_back({"对任意 ", 11.0, false, false, false, "", false});
+    p.para.runs.push_back({"x \\in \\mathbb{R}, \\binom{n}{k} = \\widehat{y}", 11.0, false, false, false, "", true});
+    p.para.runs.push_back({" 成立。", 11.0, false, false, false, "", false});
+    doc.blocks.push_back(std::move(p));
+  }
+  // 3) Academic three-line booktabs table with custom header fill.
+  {
+    tr::DocBlock t;
+    t.kind = tr::DocBlock::Kind::Table;
+    t.table.borderStyle = tr::TableBorderStyle::ThreeLine;
+    t.table.headerFillHex = "E8F0FA";
+    t.table.grid = {
+        {"模型", "准确率", "耗时"},
+        {"A", "99.1%", "1.2s"},
+        {"B", "99.4%", "1.8s"},
+    };
+    doc.blocks.push_back(std::move(t));
+  }
+  // 4) Continuous 2-column section + explicit column break + tagged display equation.
+  {
+    tr::DocBlock sc;
+    sc.kind = tr::DocBlock::Kind::SectionColumns;
+    sc.nextColumnCount = 2;
+    sc.colSpaceTwips = 360;
+    doc.blocks.push_back(std::move(sc));
+  }
+  {
+    tr::DocBlock l;
+    l.kind = tr::DocBlock::Kind::Paragraph;
+    l.para.text = "左栏正文内容。";
+    doc.blocks.push_back(std::move(l));
+  }
+  {
+    tr::DocBlock cb;
+    cb.kind = tr::DocBlock::Kind::ColumnBreak;
+    doc.blocks.push_back(std::move(cb));
+  }
+  {
+    tr::DocBlock r;
+    r.kind = tr::DocBlock::Kind::Paragraph;
+    r.para.text = "右栏正文内容。";
+    doc.blocks.push_back(std::move(r));
+  }
+  {
+    tr::DocBlock f;
+    f.kind = tr::DocBlock::Kind::Formula;
+    f.formula.display = true;
+    f.formula.latex = "\\overrightarrow{v} = \\underline{x} \\tag{1}";
+    doc.blocks.push_back(std::move(f));
+  }
+
+  tr::DocWriteStats stats = tr::writeRichDocx(docxPath, doc);
+  CHECK(stats.headings == 1);
+  CHECK(stats.paragraphs == 3);
+  CHECK(stats.tables == 1);
+  CHECK(stats.formulas == 2);  // 1 inline + 1 display formula
+
+  std::ifstream in(docxPath, std::ios::binary);
+  std::string zipBytes((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+  mz_zip_archive za{};
+  CHECK(mz_zip_reader_init_mem(&za, zipBytes.data(), zipBytes.size(), 0) != 0);
+  auto readEntry = [&](const char* name) -> std::string {
+    size_t sz = 0;
+    void* ptr = mz_zip_reader_extract_file_to_heap(&za, name, &sz, 0);
+    if (!ptr) return {};
+    std::string s(static_cast<const char*>(ptr), sz);
+    mz_free(ptr);
+    return s;
+  };
+  const std::string docXml = readEntry("word/document.xml");
+  const std::string hdrXml = readEntry("word/header1.xml");
+  const std::string ftrXml = readEntry("word/footer1.xml");
+  const std::string relsXml = readEntry("word/_rels/document.xml.rels");
+  mz_zip_reader_end(&za);
+
+  CHECK(docXml.find("<w:outlineLvl w:val=\"0\"/>") != std::string::npos);
+  CHECK(docXml.find("<w:keepNext/>") != std::string::npos);
+  CHECK(docXml.find("w:color=\"BC1413\"") != std::string::npos);
+  CHECK(docXml.find("<m:oMath>") != std::string::npos);
+  CHECK(docXml.find("\xE2\x84\x9D") != std::string::npos);  // ℝ (\mathbb{R})
+  CHECK(docXml.find("<w:insideV w:val=\"none\"") != std::string::npos);
+  CHECK(docXml.find("w:fill=\"E8F0FA\"") != std::string::npos);
+  CHECK(docXml.find("<w:type w:val=\"continuous\"/>") != std::string::npos);
+  CHECK(docXml.find("<w:cols w:num=\"2\" w:space=\"360\"/>") != std::string::npos);
+  CHECK(docXml.find("<w:br w:type=\"column\"/>") != std::string::npos);
+  CHECK(docXml.find("  (1)") != std::string::npos);
+  CHECK(hdrXml.find("Journal of Document Intelligence") != std::string::npos);
+  CHECK(ftrXml.find("PAGE") != std::string::npos);
+  CHECK(ftrXml.find("NUMPAGES") != std::string::npos);
+  CHECK(relsXml.find("header1.xml") != std::string::npos);
+  CHECK(relsXml.find("footer1.xml") != std::string::npos);
+}
+
 void testGithubDirectHostMatching() {
   CHECK(tr::isGithubDirectHost(L"github.com"));
   CHECK(tr::isGithubDirectHost(L"GitHub.COM"));
@@ -705,6 +826,7 @@ int main(int argc, char** argv) {
   testDocxTableAndChartOoxml();
   testDocxLayoutAndSectionSwitching();
   testDocxOmmlFormulaOoxml();
+  testDocxScannedRichFeaturesOoxml();
   testGithubDirectHostMatching();
   for (int i = 1; i < argc; ++i) {
     if (std::string(argv[i]) == "--live-github") {

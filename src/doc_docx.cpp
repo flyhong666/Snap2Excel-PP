@@ -164,19 +164,47 @@ std::string buildDocxTableXml(const DocTable& tbl, int printableTwips) {
   const int cellFontHalfPt = (maxCols >= 11) ? 16 : ((maxCols >= 8) ? 18 : 19);
   const std::string cellSzStr = std::to_string(cellFontHalfPt);
 
+  auto cleanHexOpt = [](const std::string& raw) -> std::string {
+    std::string out;
+    for (char c : raw) {
+      if ((c >= '0' && c <= '9') || (c >= 'A' && c <= 'F')) out.push_back(c);
+      else if (c >= 'a' && c <= 'f') out.push_back(static_cast<char>(c - 'a' + 'A'));
+    }
+    return out.size() == 6 ? out : std::string();
+  };
+  const std::string customHdrFill = cleanHexOpt(tbl.headerFillHex);
+  const bool isThreeLine = (tbl.borderStyle == TableBorderStyle::ThreeLine);
+  const bool isBorderless = (tbl.borderStyle == TableBorderStyle::Borderless);
+
   std::string xml;
   xml += "<w:tbl><w:tblPr>"
          "<w:tblW w:w=\"" + std::to_string(sumColTwips) + "\" w:type=\"dxa\"/>"
          "<w:jc w:val=\"center\"/>"
          "<w:tblLayout w:type=\"fixed\"/>"
-         "<w:tblBorders>"
-         "<w:top w:val=\"single\" w:sz=\"4\" w:space=\"0\" w:color=\"8C8C8C\"/>"
-         "<w:left w:val=\"single\" w:sz=\"4\" w:space=\"0\" w:color=\"8C8C8C\"/>"
-         "<w:bottom w:val=\"single\" w:sz=\"4\" w:space=\"0\" w:color=\"8C8C8C\"/>"
-         "<w:right w:val=\"single\" w:sz=\"4\" w:space=\"0\" w:color=\"8C8C8C\"/>"
-         "<w:insideH w:val=\"single\" w:sz=\"4\" w:space=\"0\" w:color=\"8C8C8C\"/>"
-         "<w:insideV w:val=\"single\" w:sz=\"4\" w:space=\"0\" w:color=\"8C8C8C\"/>"
-         "</w:tblBorders>"
+         "<w:tblBorders>";
+  if (isThreeLine) {
+    xml += "<w:top w:val=\"single\" w:sz=\"12\" w:space=\"0\" w:color=\"222222\"/>"
+           "<w:left w:val=\"none\" w:sz=\"0\" w:space=\"0\" w:color=\"auto\"/>"
+           "<w:bottom w:val=\"single\" w:sz=\"12\" w:space=\"0\" w:color=\"222222\"/>"
+           "<w:right w:val=\"none\" w:sz=\"0\" w:space=\"0\" w:color=\"auto\"/>"
+           "<w:insideH w:val=\"none\" w:sz=\"0\" w:space=\"0\" w:color=\"auto\"/>"
+           "<w:insideV w:val=\"none\" w:sz=\"0\" w:space=\"0\" w:color=\"auto\"/>";
+  } else if (isBorderless) {
+    xml += "<w:top w:val=\"single\" w:sz=\"6\" w:space=\"0\" w:color=\"BFBFBF\"/>"
+           "<w:left w:val=\"none\" w:sz=\"0\" w:space=\"0\" w:color=\"auto\"/>"
+           "<w:bottom w:val=\"single\" w:sz=\"6\" w:space=\"0\" w:color=\"BFBFBF\"/>"
+           "<w:right w:val=\"none\" w:sz=\"0\" w:space=\"0\" w:color=\"auto\"/>"
+           "<w:insideH w:val=\"single\" w:sz=\"4\" w:space=\"0\" w:color=\"E6E6E6\"/>"
+           "<w:insideV w:val=\"none\" w:sz=\"0\" w:space=\"0\" w:color=\"auto\"/>";
+  } else {
+    xml += "<w:top w:val=\"single\" w:sz=\"4\" w:space=\"0\" w:color=\"8C8C8C\"/>"
+           "<w:left w:val=\"single\" w:sz=\"4\" w:space=\"0\" w:color=\"8C8C8C\"/>"
+           "<w:bottom w:val=\"single\" w:sz=\"4\" w:space=\"0\" w:color=\"8C8C8C\"/>"
+           "<w:right w:val=\"single\" w:sz=\"4\" w:space=\"0\" w:color=\"8C8C8C\"/>"
+           "<w:insideH w:val=\"single\" w:sz=\"4\" w:space=\"0\" w:color=\"8C8C8C\"/>"
+           "<w:insideV w:val=\"single\" w:sz=\"4\" w:space=\"0\" w:color=\"8C8C8C\"/>";
+  }
+  xml += "</w:tblBorders>"
          "<w:tblCellMar>"
          "<w:top w:w=\"55\" w:type=\"dxa\"/><w:bottom w:w=\"55\" w:type=\"dxa\"/>"
          "<w:left w:w=\"85\" w:type=\"dxa\"/><w:right w:w=\"85\" w:type=\"dxa\"/>"
@@ -235,7 +263,16 @@ std::string buildDocxTableXml(const DocTable& tbl, int printableTwips) {
       xml += "<w:tc><w:tcPr><w:tcW w:w=\"" + std::to_string(wSum) + "\" w:type=\"dxa\"/>";
       if (cs > 1) xml += "<w:gridSpan w:val=\"" + std::to_string(cs) + "\"/>";
       if (rs > 1) xml += "<w:vMerge w:val=\"restart\"/>";
-      if (isHeader) xml += "<w:shd w:val=\"clear\" w:color=\"auto\" w:fill=\"F2F4F8\"/>";
+      if (isThreeLine && r == 0) {
+        xml += "<w:tcBorders><w:bottom w:val=\"single\" w:sz=\"6\" w:space=\"0\" w:color=\"444444\"/></w:tcBorders>";
+      }
+      if (isHeader) {
+        if (!customHdrFill.empty()) {
+          xml += "<w:shd w:val=\"clear\" w:color=\"auto\" w:fill=\"" + customHdrFill + "\"/>";
+        } else if (!isThreeLine) {
+          xml += "<w:shd w:val=\"clear\" w:color=\"auto\" w:fill=\"F2F4F8\"/>";
+        }
+      }
       xml += "<w:vAlign w:val=\"center\"/></w:tcPr><w:p><w:pPr><w:spacing w:before=\"0\" w:after=\"0\" w:line=\"260\" w:lineRule=\"auto\"/>";
       if (align == CellAlign::Center ||
           (align == CellAlign::Default && (isHeader || cs > 1 || rs > 1))) {
@@ -515,8 +552,9 @@ std::string mapLatexSymbol(const std::string& cmd) {
       {"div", "\xC3\xB7"}, {"cdot", "\xC2\xB7"}, {"ast", "\xE2\x88\x97"},
       {"star", "\xE2\x8B\x86"}, {"circ", "\xE2\x88\x98"}, {"bullet", "\xE2\x80\xA2"},
       {"oplus", "\xE2\x8A\x95"}, {"otimes", "\xE2\x8A\x97"},
-      {"leq", "\xE2\x89\xA4"}, {"le", "\xE2\x89\xA4"}, {"geq", "\xE2\x89\xA5"},
-      {"ge", "\xE2\x89\xA5"}, {"neq", "\xE2\x89\xA0"}, {"ne", "\xE2\x89\xA0"},
+      {"leq", "\xE2\x89\xA4"}, {"le", "\xE2\x89\xA4"}, {"leqslant", "\xE2\x89\xA4"},
+      {"geq", "\xE2\x89\xA5"}, {"ge", "\xE2\x89\xA5"}, {"geqslant", "\xE2\x89\xA5"},
+      {"neq", "\xE2\x89\xA0"}, {"ne", "\xE2\x89\xA0"}, {"not", "\xC2\xAC"},
       {"approx", "\xE2\x89\x88"}, {"equiv", "\xE2\x89\xA1"}, {"sim", "\xE2\x88\xBC"},
       {"simeq", "\xE2\x89\x83"}, {"cong", "\xE2\x89\x85"}, {"propto", "\xE2\x88\x9D"},
       {"ll", "\xE2\x89\xAA"}, {"gg", "\xE2\x89\xAB"},
@@ -525,17 +563,23 @@ std::string mapLatexSymbol(const std::string& cmd) {
       {"in", "\xE2\x88\x88"}, {"notin", "\xE2\x88\x89"}, {"ni", "\xE2\x88\x8B"},
       {"subset", "\xE2\x8A\x82"}, {"subseteq", "\xE2\x8A\x86"},
       {"supset", "\xE2\x8A\x83"}, {"supseteq", "\xE2\x8A\x87"},
-      {"cup", "\xE2\x88\xAA"}, {"cap", "\xE2\x88\xA9"}, {"emptyset", "\xE2\x88\x85"},
-      {"varnothing", "\xE2\x88\x85"},
-      {"to", "\xE2\x86\x92"}, {"rightarrow", "\xE2\x86\x92"},
-      {"leftarrow", "\xE2\x86\x90"}, {"leftrightarrow", "\xE2\x86\x94"},
-      {"Rightarrow", "\xE2\x87\x92"}, {"Leftarrow", "\xE2\x87\x90"},
+      {"cup", "\xE2\x88\xAA"}, {"cap", "\xE2\x88\xA9"}, {"setminus", "\xE2\x88\x96"},
+      {"emptyset", "\xE2\x88\x85"}, {"varnothing", "\xE2\x88\x85"},
+      {"to", "\xE2\x86\x92"}, {"rightarrow", "\xE2\x86\x92"}, {"longrightarrow", "\xE2\x86\x92"},
+      {"leftarrow", "\xE2\x86\x90"}, {"longleftarrow", "\xE2\x86\x90"},
+      {"leftrightarrow", "\xE2\x86\x94"}, {"iff", "\xE2\x87\x94"},
+      {"Rightarrow", "\xE2\x87\x92"}, {"implies", "\xE2\x87\x92"},
+      {"Leftarrow", "\xE2\x87\x90"},
       {"Leftrightarrow", "\xE2\x87\x94"}, {"mapsto", "\xE2\x86\xA6"},
       {"ldots", "\xE2\x80\xA6"}, {"cdots", "\xE2\x8B\xAF"}, {"dots", "\xE2\x80\xA6"},
       {"vdots", "\xE2\x8B\xAE"}, {"ddots", "\xE2\x8B\xB1"},
       {"angle", "\xE2\x88\xA0"}, {"perp", "\xE2\x8A\xA5"}, {"parallel", "\xE2\x88\xA5"},
       {"therefore", "\xE2\x88\xB4"}, {"because", "\xE2\x88\xB5"},
       {"prime", "\xE2\x80\xB2"}, {"degree", "\xC2\xB0"},
+      {"langle", "\xE2\x9F\xA8"}, {"rangle", "\xE2\x9F\xA9"},
+      {"lfloor", "\xE2\x8C\x8A"}, {"rfloor", "\xE2\x8C\x8B"},
+      {"lceil", "\xE2\x8C\x88"}, {"rceil", "\xE2\x8C\x89"},
+      {"vert", "|"}, {"Vert", "\xE2\x80\x96"}, {"|", "\xE2\x80\x96"},
       {"{", "{"}, {"}", "}"}, {"%", "%"}, {"&", "&"}, {"_", "_"}, {",", " "},
       {";", " "}, {":", " "}, {" ", " "}, {"quad", "  "}, {"qquad", "    "},
   };
@@ -655,10 +699,17 @@ class LatexToOmmlParser {
     }
     if (ch == '\\') {
       const std::string cmd = readCommand();
-      if (cmd == "frac" || cmd == "dfrac" || cmd == "tfrac") {
+      if (cmd == "frac" || cmd == "dfrac" || cmd == "tfrac" || cmd == "cfrac") {
         const std::string num = parseArgOrAtom(depth + 1);
         const std::string den = parseArgOrAtom(depth + 1);
         return "<m:f><m:num>" + num + "</m:num><m:den>" + den + "</m:den></m:f>";
+      }
+      if (cmd == "binom" || cmd == "dbinom" || cmd == "tbinom") {
+        const std::string num = parseArgOrAtom(depth + 1);
+        const std::string den = parseArgOrAtom(depth + 1);
+        return "<m:d><m:dPr><m:begChr m:val=\"(\"/><m:endChr m:val=\")\"/></m:dPr><m:e>"
+               "<m:f><m:fPr><m:type m:val=\"noBar\"/></m:fPr><m:num>" +
+               num + "</m:num><m:den>" + den + "</m:den></m:f></m:e></m:d>";
       }
       if (cmd == "sqrt") {
         skipWs();
@@ -729,26 +780,47 @@ class LatexToOmmlParser {
         if (cmd == "hspace" || cmd == "vspace") (void)readBracedRaw();
         return {};
       }
-      if (cmd == "text" || cmd == "mathrm" || cmd == "textrm" || cmd == "operatorname") {
+      if (cmd == "text" || cmd == "mathrm" || cmd == "textrm" || cmd == "operatorname" ||
+          cmd == "mbox") {
         const std::string raw = readBracedRaw();
         return ommlRun(raw, true);
       }
-      if (cmd == "mathbf" || cmd == "boldsymbol" || cmd == "mathbb" || cmd == "mathcal" ||
-          cmd == "mathit" || cmd == "mathsf") {
+      if (cmd == "mathbb") {
+        const std::string raw = readBracedRaw();
+        if (raw == "R") return ommlRun("\xE2\x84\x9D", true);
+        if (raw == "N") return ommlRun("\xE2\x84\x95", true);
+        if (raw == "Z") return ommlRun("\xE2\x84\xA4", true);
+        if (raw == "Q") return ommlRun("\xE2\x84\x9A", true);
+        if (raw == "C") return ommlRun("\xE2\x84\x82", true);
+        if (raw == "E") return ommlRun("\xF0\x9D\x94\xBC", true);
+        if (raw == "P") return ommlRun("\xE2\x84\x99", true);
+        return ommlRun(raw, true);
+      }
+      if (cmd == "mathbf" || cmd == "boldsymbol" || cmd == "mathcal" ||
+          cmd == "mathit" || cmd == "mathsf" || cmd == "bm" || cmd == "bf") {
         return parseArgOrAtom(depth + 1);
       }
-      if (cmd == "hat" || cmd == "bar" || cmd == "vec" || cmd == "tilde" || cmd == "dot" ||
-          cmd == "overline") {
+      if (cmd == "hat" || cmd == "widehat" || cmd == "bar" || cmd == "vec" ||
+          cmd == "overrightarrow" || cmd == "tilde" || cmd == "widetilde" || cmd == "dot" ||
+          cmd == "ddot" || cmd == "overline" || cmd == "underline") {
         const std::string body = parseArgOrAtom(depth + 1);
         if (cmd == "bar" || cmd == "overline") {
           return "<m:bar><m:barPr><m:pos m:val=\"top\"/></m:barPr><m:e>" + body + "</m:e></m:bar>";
         }
+        if (cmd == "underline") {
+          return "<m:bar><m:barPr><m:pos m:val=\"bot\"/></m:barPr><m:e>" + body + "</m:e></m:bar>";
+        }
         std::string acc = "\xCC\x82";
-        if (cmd == "vec") acc = "\xE2\x83\x97";
-        else if (cmd == "tilde") acc = "\xCC\x83";
+        if (cmd == "vec" || cmd == "overrightarrow") acc = "\xE2\x83\x97";
+        else if (cmd == "tilde" || cmd == "widetilde") acc = "\xCC\x83";
         else if (cmd == "dot") acc = "\xCC\x87";
+        else if (cmd == "ddot") acc = "\xCC\x88";
         return "<m:acc><m:accPr><m:chr m:val=\"" + acc + "\"/></m:accPr><m:e>" + body +
                "</m:e></m:acc>";
+      }
+      if (cmd == "tag") {
+        const std::string raw = readBracedRaw();
+        return ommlRun("  (" + raw + ")", true);
       }
       if (cmd == "begin") {
         const std::string env = readBracedRaw();
@@ -796,6 +868,18 @@ class LatexToOmmlParser {
         }
         if (env == "cases") {
           return "<m:d><m:dPr><m:begChr m:val=\"{\"/><m:endChr m:val=\"\"/></m:dPr><m:e>" +
+                 mXml + "</m:e></m:d>";
+        }
+        if (env == "vmatrix") {
+          return "<m:d><m:dPr><m:begChr m:val=\"|\"/><m:endChr m:val=\"|\"/></m:dPr><m:e>" +
+                 mXml + "</m:e></m:d>";
+        }
+        if (env == "Vmatrix") {
+          return "<m:d><m:dPr><m:begChr m:val=\"\xE2\x80\x96\"/><m:endChr m:val=\"\xE2\x80\x96\"/></m:dPr><m:e>" +
+                 mXml + "</m:e></m:d>";
+        }
+        if (env == "Bmatrix") {
+          return "<m:d><m:dPr><m:begChr m:val=\"{\"/><m:endChr m:val=\"}\"/></m:dPr><m:e>" +
                  mXml + "</m:e></m:d>";
         }
         return mXml;
@@ -852,6 +936,16 @@ std::string stripOuterFormulaDelimiters(std::string s) {
   return s;
 }
 
+std::string buildInlineOmmlXml(const std::string& rawLatex) {
+  const std::string cleaned = stripOuterFormulaDelimiters(ooxml::sanitizeXmlText(rawLatex));
+  if (cleaned.empty()) return {};
+  LatexToOmmlParser parser(cleaned);
+  std::string body = parser.parseSequence();
+  if (body.empty()) body = ommlRun(cleaned, true);
+  return "<m:oMath xmlns:m=\"http://schemas.openxmlformats.org/officeDocument/2006/math\">" + body +
+         "</m:oMath>";
+}
+
 std::string buildOmmlFormulaParagraphXml(const std::string& rawLatex, bool display) {
   const std::string cleaned = stripOuterFormulaDelimiters(ooxml::sanitizeXmlText(rawLatex));
   if (cleaned.empty()) return {};
@@ -877,6 +971,181 @@ std::string buildOmmlFormulaParagraphXml(const std::string& rawLatex, bool displ
   return xml;
 }
 
+std::string sanitizeOptHex6(const std::string& raw) {
+  std::string out;
+  for (char c : raw) {
+    if ((c >= '0' && c <= '9') || (c >= 'A' && c <= 'F')) out.push_back(c);
+    else if (c >= 'a' && c <= 'f') out.push_back(static_cast<char>(c - 'a' + 'A'));
+  }
+  return out.size() == 6 ? out : std::string();
+}
+
+// Serializes a rich paragraph directly as OOXML when advanced paragraph features are needed
+// (inline OMML formulas, heading outline levels, keepNext/keepLines, or bottom divider borders).
+std::string buildRichParagraphXml(const DocParagraph& para, bool hasRunText,
+                                  const std::string& cleanParaText, double effSz, bool effBold) {
+  std::string xml = "<w:p><w:pPr>";
+  const bool keepNext = para.keepWithNext || (para.headingLevel > 0);
+  if (keepNext) xml += "<w:keepNext/><w:keepLines/>";
+
+  const std::string bdrHex = sanitizeOptHex6(para.bottomBorderHex);
+  if (!bdrHex.empty() && para.bottomBorderPt > 0.1) {
+    const int szEighths = std::clamp(static_cast<int>(std::llround(para.bottomBorderPt * 8.0)), 4, 48);
+    xml += "<w:pBdr><w:bottom w:val=\"single\" w:sz=\"" + std::to_string(szEighths) +
+           "\" w:space=\"4\" w:color=\"" + bdrHex + "\"/></w:pBdr>";
+  }
+
+  int beforeTwip = -1;
+  int afterTwip = -1;
+  int lineTwip = 0;
+  if (para.headingLevel == 1) {
+    beforeTwip = para.spaceBeforePt >= 0.0 ? static_cast<int>(std::llround(para.spaceBeforePt * 20.0)) : 200;
+    afterTwip = para.spaceAfterPt >= 0.0 ? static_cast<int>(std::llround(para.spaceAfterPt * 20.0)) : 120;
+  } else if (para.headingLevel == 2) {
+    beforeTwip = para.spaceBeforePt >= 0.0 ? static_cast<int>(std::llround(para.spaceBeforePt * 20.0)) : 160;
+    afterTwip = para.spaceAfterPt >= 0.0 ? static_cast<int>(std::llround(para.spaceAfterPt * 20.0)) : 80;
+  } else if (para.headingLevel == 3) {
+    beforeTwip = para.spaceBeforePt >= 0.0 ? static_cast<int>(std::llround(para.spaceBeforePt * 20.0)) : 120;
+    afterTwip = para.spaceAfterPt >= 0.0 ? static_cast<int>(std::llround(para.spaceAfterPt * 20.0)) : 60;
+  } else {
+    if (para.spaceBeforePt >= 0.0) beforeTwip = static_cast<int>(std::llround(para.spaceBeforePt * 20.0));
+    afterTwip = para.spaceAfterPt >= 0.0 ? static_cast<int>(std::llround(para.spaceAfterPt * 20.0)) : 70;
+    const double mult = (para.lineSpacingMult > 0.5) ? para.lineSpacingMult : 1.25;
+    lineTwip = std::clamp(static_cast<int>(std::llround(mult * 240.0)), 200, 600);
+  }
+  xml += "<w:spacing";
+  if (beforeTwip >= 0) xml += " w:before=\"" + std::to_string(beforeTwip) + "\"";
+  if (afterTwip >= 0) xml += " w:after=\"" + std::to_string(afterTwip) + "\"";
+  if (lineTwip > 0) xml += " w:line=\"" + std::to_string(lineTwip) + "\" w:lineRule=\"auto\"";
+  xml += "/>";
+
+  const double charTwips = std::clamp(effSz, 8.0, 22.0) * 20.0;
+  const bool hasLeft = (para.leftIndentChars > 0.05);
+  const bool hasFirst = (para.firstLineChars > 0.05);
+  const bool hasHang = (para.firstLineChars < -0.05);
+  if (hasLeft || hasFirst || hasHang) {
+    xml += "<w:ind";
+    if (hasLeft) {
+      xml += " w:left=\"" + std::to_string(static_cast<int>(std::llround(para.leftIndentChars * charTwips))) +
+             "\" w:leftChars=\"" + std::to_string(static_cast<int>(std::llround(para.leftIndentChars * 100.0))) + "\"";
+    }
+    if (hasFirst) {
+      xml += " w:firstLine=\"" + std::to_string(static_cast<int>(std::llround(para.firstLineChars * charTwips))) +
+             "\" w:firstLineChars=\"" + std::to_string(static_cast<int>(std::llround(para.firstLineChars * 100.0))) + "\"";
+    } else if (hasHang) {
+      const double hc = -para.firstLineChars;
+      xml += " w:hanging=\"" + std::to_string(static_cast<int>(std::llround(hc * charTwips))) +
+             "\" w:hangingChars=\"" + std::to_string(static_cast<int>(std::llround(hc * 100.0))) + "\"";
+    }
+    xml += "/>";
+  }
+
+  const char* jcVal = "left";
+  if (para.align == CellAlign::Center) jcVal = "center";
+  else if (para.align == CellAlign::Right) jcVal = "right";
+  else if (para.justify && para.headingLevel == 0) jcVal = "both";
+  xml += std::string("<w:jc w:val=\"") + jcVal + "\"/>";
+
+  if (para.headingLevel >= 1 && para.headingLevel <= 3) {
+    xml += "<w:outlineLvl w:val=\"" + std::to_string(para.headingLevel - 1) + "\"/>";
+  }
+  xml += "</w:pPr>";
+
+  auto emitRunXml = [&](const std::string& rawText, double runSz, bool runBold, bool runItalic,
+                        bool runUnderline, const std::string& hexColor) {
+    const double rsz = (runSz > 0.0) ? runSz : effSz;
+    const int halfPt = std::clamp(static_cast<int>(std::llround(rsz * 2.0)), 12, 72);
+    const std::string szStr = std::to_string(halfPt);
+    const std::string cleanHex = sanitizeOptHex6(hexColor);
+    xml += "<w:r><w:rPr>"
+           "<w:rFonts w:ascii=\"Calibri\" w:hAnsi=\"Calibri\" w:eastAsia=\"Microsoft YaHei\"/>";
+    if (runBold) xml += "<w:b/>";
+    if (runItalic) xml += "<w:i/>";
+    if (!cleanHex.empty()) xml += "<w:color w:val=\"" + cleanHex + "\"/>";
+    xml += "<w:sz w:val=\"" + szStr + "\"/><w:szCs w:val=\"" + szStr + "\"/>";
+    if (runUnderline) xml += "<w:u w:val=\"single\"/>";
+    xml += "</w:rPr>";
+    size_t pos = 0;
+    while (pos <= rawText.size()) {
+      const size_t nl = rawText.find('\n', pos);
+      std::string seg =
+          (nl == std::string::npos) ? rawText.substr(pos) : rawText.substr(pos, nl - pos);
+      if (!seg.empty() && seg.back() == '\r') seg.pop_back();
+      if (pos > 0) xml += "<w:br/>";
+      xml += "<w:t xml:space=\"preserve\">" + ooxml::xmlEscape(seg) + "</w:t>";
+      if (nl == std::string::npos) break;
+      pos = nl + 1;
+    }
+    xml += "</w:r>";
+  };
+
+  if (hasRunText) {
+    for (const auto& r : para.runs) {
+      if (r.isFormula) {
+        const std::string mXml = buildInlineOmmlXml(r.text);
+        if (!mXml.empty()) xml += mXml;
+        continue;
+      }
+      const std::string cleanRun = ooxml::sanitizeXmlText(r.text);
+      if (cleanRun.empty()) continue;
+      double runSz = (r.fontSizePt > 0.0) ? r.fontSizePt : effSz;
+      if (para.headingLevel > 0) runSz = std::max(runSz, effSz);
+      const bool runBold = (para.headingLevel > 0) ? true : r.bold;
+      emitRunXml(cleanRun, runSz, runBold, r.italic, r.underline, r.hexColor);
+    }
+  } else {
+    emitRunXml(cleanParaText, effSz, effBold, false, false, "");
+  }
+  xml += "</w:p>";
+  return xml;
+}
+
+std::string buildHeaderXml(const std::string& headerText) {
+  const std::string clean = ooxml::sanitizeXmlText(headerText);
+  return "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n"
+         "<w:hdr xmlns:w=\"http://schemas.openxmlformats.org/wordprocessingml/2006/main\">"
+         "<w:p><w:pPr>"
+         "<w:pBdr><w:bottom w:val=\"single\" w:sz=\"4\" w:space=\"2\" w:color=\"BFBFBF\"/></w:pBdr>"
+         "<w:jc w:val=\"center\"/></w:pPr>"
+         "<w:r><w:rPr>"
+         "<w:rFonts w:ascii=\"Calibri\" w:hAnsi=\"Calibri\" w:eastAsia=\"Microsoft YaHei\"/>"
+         "<w:color w:val=\"666666\"/><w:sz w:val=\"18\"/><w:szCs w:val=\"18\"/>"
+         "</w:rPr><w:t xml:space=\"preserve\">" +
+         ooxml::xmlEscape(clean) + "</w:t></w:r></w:p></w:hdr>";
+}
+
+std::string buildFooterXml(const std::string& footerText, bool showPageNumbers) {
+  const std::string clean = ooxml::sanitizeXmlText(footerText);
+  std::string xml =
+      "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n"
+      "<w:ftr xmlns:w=\"http://schemas.openxmlformats.org/wordprocessingml/2006/main\">"
+      "<w:p><w:pPr><w:jc w:val=\"center\"/></w:pPr>";
+  const std::string rPr =
+      "<w:rPr><w:rFonts w:ascii=\"Calibri\" w:hAnsi=\"Calibri\" w:eastAsia=\"Microsoft YaHei\"/>"
+      "<w:color w:val=\"666666\"/><w:sz w:val=\"18\"/><w:szCs w:val=\"18\"/></w:rPr>";
+  if (!clean.empty()) {
+    xml += "<w:r>" + rPr + "<w:t xml:space=\"preserve\">" + ooxml::xmlEscape(clean) +
+           (showPageNumbers ? "    " : "") + "</w:t></w:r>";
+  }
+  if (showPageNumbers) {
+    xml += "<w:r>" + rPr + "<w:t xml:space=\"preserve\">\xE7\xAC\xAC </w:t></w:r>"
+           "<w:r>" + rPr + "<w:fldChar w:fldCharType=\"begin\"/></w:r>"
+           "<w:r>" + rPr + "<w:instrText xml:space=\"preserve\"> PAGE </w:instrText></w:r>"
+           "<w:r>" + rPr + "<w:fldChar w:fldCharType=\"separate\"/></w:r>"
+           "<w:r>" + rPr + "<w:t>1</w:t></w:r>"
+           "<w:r>" + rPr + "<w:fldChar w:fldCharType=\"end\"/></w:r>"
+           "<w:r>" + rPr + "<w:t xml:space=\"preserve\"> \xE9\xA1\xB5 / \xE5\x85\xB1 </w:t></w:r>"
+           "<w:r>" + rPr + "<w:fldChar w:fldCharType=\"begin\"/></w:r>"
+           "<w:r>" + rPr + "<w:instrText xml:space=\"preserve\"> NUMPAGES </w:instrText></w:r>"
+           "<w:r>" + rPr + "<w:fldChar w:fldCharType=\"separate\"/></w:r>"
+           "<w:r>" + rPr + "<w:t>1</w:t></w:r>"
+           "<w:r>" + rPr + "<w:fldChar w:fldCharType=\"end\"/></w:r>"
+           "<w:r>" + rPr + "<w:t xml:space=\"preserve\"> \xE9\xA1\xB5</w:t></w:r>";
+  }
+  xml += "</w:p></w:ftr>";
+  return xml;
+}
+
 }  // namespace
 
 DocWriteStats writeRichDocx(const std::string& outPath, const RichDocument& doc) {
@@ -897,28 +1166,19 @@ DocWriteStats writeRichDocx(const std::string& outPath, const RichDocument& doc)
   };
   double curPageWPt = clampPagePt(doc.pageWidthPt, 595.28);
   double curPageHPt = clampPagePt(doc.pageHeightPt, 841.89);
+  int curColumnCount = 1;
+  int curColSpaceTwips = 425;
+  bool curSectionContinuous = false;
 
-  auto calcPrintableTwips = [&](double pwPt) -> int {
-    const int pwTwips = static_cast<int>(std::llround(pwPt * 20.0));
-    return std::max(4320, pwTwips - marLeftTwip - marRightTwip);
-  };
-  auto buildSectPrXml = [&](double pwPt, double phPt) -> std::string {
-    const int pwTwips = static_cast<int>(std::llround(pwPt * 20.0));
-    const int phTwips = static_cast<int>(std::llround(phPt * 20.0));
-    const bool landscape = (pwTwips > phTwips);
-    std::string s = "<w:p><w:pPr><w:sectPr><w:pgSz w:w=\"" + std::to_string(pwTwips) +
-                    "\" w:h=\"" + std::to_string(phTwips) + "\"";
-    if (landscape) s += " w:orient=\"landscape\"";
-    s += "/><w:pgMar w:top=\"" + std::to_string(marTopTwip) +
-         "\" w:right=\"" + std::to_string(marRightTwip) +
-         "\" w:bottom=\"" + std::to_string(marBotTwip) +
-         "\" w:left=\"" + std::to_string(marLeftTwip) +
-         "\" w:header=\"720\" w:footer=\"720\" w:gutter=\"0\"/>"
-         "</w:sectPr></w:pPr></w:p>";
-    return s;
-  };
+  const bool hasDocHeader = !ooxml::sanitizeXmlText(doc.headerText).empty();
+  const bool hasDocFooter = !ooxml::sanitizeXmlText(doc.footerText).empty() || doc.showPageNumbers;
 
-  int curPrintableTwips = calcPrintableTwips(curPageWPt);
+  auto calcPrintableTwips = [&](double pwPt, int colCnt, int colGapTwips) -> int {
+    const int pwTwips = static_cast<int>(std::llround(pwPt * 20.0));
+    const int fullW = std::max(4320, pwTwips - marLeftTwip - marRightTwip);
+    if (colCnt <= 1) return fullW;
+    return std::max(2400, (fullW - (colCnt - 1) * std::clamp(colGapTwips, 180, 720)) / colCnt);
+  };
 
   std::vector<ooxml::ZipEntry> extraEntries;
   std::string extraDocRels;
@@ -929,6 +1189,61 @@ DocWriteStats writeRichDocx(const std::string& outPath, const RichDocument& doc)
   int nextDocPrId = 1;
   int imageIdx = 0;
   int chartIdx = 0;
+
+  std::string headerRelId;
+  std::string footerRelId;
+  if (hasDocHeader) {
+    headerRelId = "rId" + std::to_string(nextRelId++);
+    extraEntries.push_back({"word/header1.xml", buildHeaderXml(doc.headerText)});
+    extraDocRels += "<Relationship Id=\"" + headerRelId +
+                    "\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/header\" "
+                    "Target=\"header1.xml\"/>";
+    extraContentTypes += "<Override PartName=\"/word/header1.xml\" "
+                         "ContentType=\"application/vnd.openxmlformats-officedocument.wordprocessingml.header+xml\"/>";
+  }
+  if (hasDocFooter) {
+    footerRelId = "rId" + std::to_string(nextRelId++);
+    extraEntries.push_back({"word/footer1.xml", buildFooterXml(doc.footerText, doc.showPageNumbers)});
+    extraDocRels += "<Relationship Id=\"" + footerRelId +
+                    "\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/footer\" "
+                    "Target=\"footer1.xml\"/>";
+    extraContentTypes += "<Override PartName=\"/word/footer1.xml\" "
+                         "ContentType=\"application/vnd.openxmlformats-officedocument.wordprocessingml.footer+xml\"/>";
+  }
+
+  std::string sectHdrFtrRefs;
+  if (!headerRelId.empty()) {
+    sectHdrFtrRefs += "<w:headerReference w:type=\"default\" r:id=\"" + headerRelId + "\"/>";
+  }
+  if (!footerRelId.empty()) {
+    sectHdrFtrRefs += "<w:footerReference w:type=\"default\" r:id=\"" + footerRelId + "\"/>";
+  }
+
+  auto buildSectPrXml = [&](double pwPt, double phPt, int colCnt, int colGapTwips,
+                            bool continuous) -> std::string {
+    const int pwTwips = static_cast<int>(std::llround(pwPt * 20.0));
+    const int phTwips = static_cast<int>(std::llround(phPt * 20.0));
+    const bool landscape = (pwTwips > phTwips);
+    std::string s = "<w:p><w:pPr><w:sectPr>" + sectHdrFtrRefs;
+    if (continuous) s += "<w:type w:val=\"continuous\"/>";
+    s += "<w:pgSz w:w=\"" + std::to_string(pwTwips) + "\" w:h=\"" + std::to_string(phTwips) + "\"";
+    if (landscape) s += " w:orient=\"landscape\"";
+    s += "/><w:pgMar w:top=\"" + std::to_string(marTopTwip) +
+         "\" w:right=\"" + std::to_string(marRightTwip) +
+         "\" w:bottom=\"" + std::to_string(marBotTwip) +
+         "\" w:left=\"" + std::to_string(marLeftTwip) +
+         "\" w:header=\"720\" w:footer=\"720\" w:gutter=\"0\"/>";
+    if (colCnt > 1) {
+      s += "<w:cols w:num=\"" + std::to_string(std::clamp(colCnt, 2, 3)) +
+           "\" w:space=\"" + std::to_string(std::clamp(colGapTwips, 180, 720)) + "\"/>";
+    } else {
+      s += "<w:cols w:space=\"425\"/>";
+    }
+    s += "</w:sectPr></w:pPr></w:p>";
+    return s;
+  };
+
+  int curPrintableTwips = calcPrintableTwips(curPageWPt, curColumnCount, curColSpaceTwips);
 
   auto appendImageBytes = [&](const std::vector<uint8_t>& png, double widthIn, double heightIn,
                               const std::string& caption) {
@@ -966,59 +1281,65 @@ DocWriteStats writeRichDocx(const std::string& outPath, const RichDocument& doc)
     switch (blk.kind) {
       case DocBlock::Kind::Paragraph: {
         bool hasRunText = false;
+        bool hasInlineFormula = false;
         for (const auto& r : blk.para.runs) {
-          if (!ooxml::sanitizeXmlText(r.text).empty()) {
+          if (r.isFormula) {
+            if (!ooxml::sanitizeXmlText(r.text).empty()) {
+              hasRunText = true;
+              hasInlineFormula = true;
+            }
+          } else if (!ooxml::sanitizeXmlText(r.text).empty()) {
             hasRunText = true;
-            break;
           }
         }
         const std::string cleanParaText = ooxml::sanitizeXmlText(blk.para.text);
         if (!hasRunText && cleanParaText.empty()) break;
-        docx::Paragraph p = md.AppendParagraph();
+
         double sz = blk.para.fontSizePt;
         bool bold = blk.para.bold;
         if (blk.para.headingLevel == 1) {
           sz = std::max(sz, 16.0);
           bold = true;
-          p.SetBeforeSpacing(blk.para.spaceBeforePt >= 0.0
-                                 ? static_cast<int>(std::llround(blk.para.spaceBeforePt * 20.0))
-                                 : 200);
-          p.SetAfterSpacing(blk.para.spaceAfterPt >= 0.0
-                                ? static_cast<int>(std::llround(blk.para.spaceAfterPt * 20.0))
-                                : 120);
           ++stats.headings;
         } else if (blk.para.headingLevel == 2) {
           sz = std::max(sz, 13.5);
           bold = true;
-          p.SetBeforeSpacing(blk.para.spaceBeforePt >= 0.0
-                                 ? static_cast<int>(std::llround(blk.para.spaceBeforePt * 20.0))
-                                 : 160);
-          p.SetAfterSpacing(blk.para.spaceAfterPt >= 0.0
-                                ? static_cast<int>(std::llround(blk.para.spaceAfterPt * 20.0))
-                                : 80);
           ++stats.headings;
         } else if (blk.para.headingLevel == 3) {
           sz = std::max(sz, 11.5);
           bold = true;
-          p.SetBeforeSpacing(blk.para.spaceBeforePt >= 0.0
-                                 ? static_cast<int>(std::llround(blk.para.spaceBeforePt * 20.0))
-                                 : 120);
-          p.SetAfterSpacing(blk.para.spaceAfterPt >= 0.0
-                                ? static_cast<int>(std::llround(blk.para.spaceAfterPt * 20.0))
-                                : 60);
           ++stats.headings;
         } else {
           if (sz <= 0.0) sz = 10.5;
-          if (blk.para.spaceBeforePt >= 0.0) {
-            p.SetBeforeSpacing(static_cast<int>(std::llround(blk.para.spaceBeforePt * 20.0)));
-          }
-          p.SetAfterSpacing(blk.para.spaceAfterPt >= 0.0
-                                ? static_cast<int>(std::llround(blk.para.spaceAfterPt * 20.0))
-                                : 70);
-          const double mult = (blk.para.lineSpacingMult > 0.5) ? blk.para.lineSpacingMult : 1.25;
-          p.SetLineSpacingLines(mult);
           ++stats.paragraphs;
         }
+        if (hasInlineFormula) {
+          for (const auto& r : blk.para.runs) {
+            if (r.isFormula && !ooxml::sanitizeXmlText(r.text).empty()) ++stats.formulas;
+          }
+        }
+
+        const bool useRawRichPara =
+            hasInlineFormula || blk.para.headingLevel > 0 || blk.para.keepWithNext ||
+            (!blk.para.bottomBorderHex.empty() && blk.para.bottomBorderPt > 0.1);
+        if (useRawRichPara) {
+          const std::string pXml =
+              buildRichParagraphXml(blk.para, hasRunText, cleanParaText, sz, bold);
+          if (!md.AppendRawBodyXml(pXml)) {
+            throw std::runtime_error("写入 Word 富文本段落 XML 节点失败");
+          }
+          break;
+        }
+
+        docx::Paragraph p = md.AppendParagraph();
+        if (blk.para.spaceBeforePt >= 0.0) {
+          p.SetBeforeSpacing(static_cast<int>(std::llround(blk.para.spaceBeforePt * 20.0)));
+        }
+        p.SetAfterSpacing(blk.para.spaceAfterPt >= 0.0
+                              ? static_cast<int>(std::llround(blk.para.spaceAfterPt * 20.0))
+                              : 70);
+        const double mult = (blk.para.lineSpacingMult > 0.5) ? blk.para.lineSpacingMult : 1.25;
+        p.SetLineSpacingLines(mult);
 
         if (blk.para.align == CellAlign::Center) {
           p.SetAlignment(docx::Paragraph::Alignment::Centered);
@@ -1076,9 +1397,7 @@ DocWriteStats writeRichDocx(const std::string& outPath, const RichDocument& doc)
             const std::string cleanRun = ooxml::sanitizeXmlText(r.text);
             if (cleanRun.empty()) continue;
             double runSz = (r.fontSizePt > 0.0) ? r.fontSizePt : sz;
-            if (blk.para.headingLevel > 0) runSz = std::max(runSz, sz);
-            const bool runBold = (blk.para.headingLevel > 0) ? true : r.bold;
-            emitStyledText(cleanRun, runSz, runBold, r.italic, r.underline, r.hexColor);
+            emitStyledText(cleanRun, runSz, r.bold, r.italic, r.underline, r.hexColor);
           }
         } else {
           emitStyledText(cleanParaText, sz, bold, false, false, "");
@@ -1165,6 +1484,31 @@ DocWriteStats writeRichDocx(const std::string& outPath, const RichDocument& doc)
         break;
       }
 
+      case DocBlock::Kind::SectionColumns: {
+        const int targetCols = std::clamp(blk.nextColumnCount, 1, 3);
+        const int targetGap = std::clamp(blk.colSpaceTwips, 180, 720);
+        if (targetCols != curColumnCount) {
+          // Close the preceding section with its own start-type & column count, then start a
+          // continuous section with `targetCols` columns.
+          if (!md.AppendRawBodyXml(buildSectPrXml(curPageWPt, curPageHPt, curColumnCount,
+                                                  curColSpaceTwips, curSectionContinuous))) {
+            throw std::runtime_error("写入 Word 多栏连续分节符 XML 节点失败");
+          }
+          curColumnCount = targetCols;
+          curColSpaceTwips = targetGap;
+          curSectionContinuous = true;
+          curPrintableTwips = calcPrintableTwips(curPageWPt, curColumnCount, curColSpaceTwips);
+        }
+        break;
+      }
+
+      case DocBlock::Kind::ColumnBreak: {
+        if (!md.AppendRawBodyXml("<w:p><w:r><w:br w:type=\"column\"/></w:r></w:p>")) {
+          throw std::runtime_error("写入 Word 分栏符 XML 节点失败");
+        }
+        break;
+      }
+
       case DocBlock::Kind::PageBreak: {
         const double nextW = (blk.nextPageWidthPt >= 200.0 && blk.nextPageWidthPt <= 2400.0)
                                  ? blk.nextPageWidthPt
@@ -1174,13 +1518,17 @@ DocWriteStats writeRichDocx(const std::string& outPath, const RichDocument& doc)
                                  : curPageHPt;
         const bool sizeChanged =
             (std::fabs(nextW - curPageWPt) > 36.0 || std::fabs(nextH - curPageHPt) > 36.0);
-        if (sizeChanged) {
-          if (!md.AppendRawBodyXml(buildSectPrXml(curPageWPt, curPageHPt))) {
+        if (sizeChanged || curColumnCount > 1 || curSectionContinuous) {
+          if (!md.AppendRawBodyXml(buildSectPrXml(curPageWPt, curPageHPt, curColumnCount,
+                                                  curColSpaceTwips, curSectionContinuous))) {
             throw std::runtime_error("写入 Word 分节符 XML 节点失败");
           }
           curPageWPt = nextW;
           curPageHPt = nextH;
-          curPrintableTwips = calcPrintableTwips(curPageWPt);
+          curColumnCount = 1;
+          curColSpaceTwips = 425;
+          curSectionContinuous = false;
+          curPrintableTwips = calcPrintableTwips(curPageWPt, curColumnCount, curColSpaceTwips);
         } else {
           docx::Paragraph bp = md.AppendParagraph();
           bp.AppendPageBreak();
@@ -1191,7 +1539,7 @@ DocWriteStats writeRichDocx(const std::string& outPath, const RichDocument& doc)
     }
   }
 
-  // Finalize the trailing document section with the active page size, orientation, and margins.
+  // Finalize the trailing document section with the active page size, orientation, columns, and margins.
   docx::Section sec = md.LastSection();
   if (sec) {
     const int pwTwips = static_cast<int>(std::llround(curPageWPt * 20.0));
@@ -1203,6 +1551,31 @@ DocWriteStats writeRichDocx(const std::string& outPath, const RichDocument& doc)
       sec.SetPageSize(pwTwips, phTwips);
     }
     sec.SetPageMargin(marTopTwip, marBotTwip, marLeftTwip, marRightTwip);
+  }
+  std::string docXml = md.GetDocumentXml();
+  const size_t lastSect = docXml.rfind("<w:sectPr>");
+  if (lastSect != std::string::npos) {
+    if (curColumnCount > 1) {
+      const std::string colsTag = "<w:cols w:num=\"" +
+                                  std::to_string(std::clamp(curColumnCount, 2, 3)) +
+                                  "\" w:space=\"" +
+                                  std::to_string(std::clamp(curColSpaceTwips, 180, 720)) + "\"/>";
+      const size_t colsPos = docXml.find("<w:cols", lastSect);
+      if (colsPos != std::string::npos) {
+        const size_t colsEnd = docXml.find("/>", colsPos);
+        if (colsEnd != std::string::npos) {
+          docXml.replace(colsPos, (colsEnd + 2) - colsPos, colsTag);
+        }
+      } else {
+        const size_t sectClose = docXml.find("</w:sectPr>", lastSect);
+        if (sectClose != std::string::npos) docXml.insert(sectClose, colsTag);
+      }
+    }
+    if (!sectHdrFtrRefs.empty() || curSectionContinuous) {
+      std::string prefix = sectHdrFtrRefs;
+      if (curSectionContinuous) prefix += "<w:type w:val=\"continuous\"/>";
+      docXml.insert(lastSect + std::strlen("<w:sectPr>"), prefix);
+    }
   }
   // Assemble the complete OOXML .docx package from minidocx's serialized DOM + media/chart parts
   const std::string rootRels =
@@ -1243,7 +1616,7 @@ DocWriteStats writeRichDocx(const std::string& outPath, const RichDocument& doc)
   entries.push_back({"[Content_Types].xml", contentTypes});
   entries.push_back({"_rels/.rels", rootRels});
   entries.push_back({"word/_rels/document.xml.rels", docRels});
-  entries.push_back({"word/document.xml", md.GetDocumentXml()});
+  entries.push_back({"word/document.xml", std::move(docXml)});
   entries.push_back({"word/settings.xml", md.GetSettingsXml()});
   for (auto& e : extraEntries) entries.push_back(std::move(e));
 

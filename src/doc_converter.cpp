@@ -32,11 +32,14 @@
 #include "image_editor.h"
 #include "mineru_vlm.h"
 #include "models.h"
+#include "orientation.h"
 #include "pdf_merge.h"
 #include "pdf_render.h"
 #include "pdf_text.h"
 #include "pipeline.h"
 #include "preprocess.h"
+#include "profile.h"
+#include "vlm_policy.h"
 #include "win_path.h"
 
 namespace tr {
@@ -237,6 +240,20 @@ struct TextLine {
   bool bold = false;
   std::string text;
   std::vector<DocRun> runs;
+  // Optional visual & semantic metadata populated by the scanned-page pipeline:
+  std::string semanticLabel;  // PP-DocLayoutV4 class hint ("doc_title", "paragraph_title", etc.)
+  std::string hexColor;       // dominant foreground ink color (6-char RGB hex, empty = black)
+  double relStroke = 0.0;     // relative stroke thickness (strokePx / inkH) for bold calibration
+  double inkFill = 0.0;       // ink density inside tight ink bbox
+  int readingOrder = -1;
+};
+
+struct PageDividerRule {
+  double y = 0.0;
+  double x0 = 0.0;
+  double x1 = 0.0;
+  double thicknessPx = 1.5;
+  std::string hexColor;
 };
 
 struct VectorBar {
@@ -259,6 +276,24 @@ bool encodeMatToPng(const cv::Mat& bgr, std::vector<uint8_t>& out) {
   return cv::imencode(".png", bgr, out);
 }
 
+// Detects whether a raster chart crop contains genuine Cartesian X and Y axis lines.
+bool detectRasterChartAxes(const cv::Mat& cropBgr) {
+  if (cropBgr.empty() || cropBgr.cols < 80 || cropBgr.rows < 60) return false;
+  cv::Mat gray, dark;
+  cv::cvtColor(cropBgr, gray, cv::COLOR_BGR2GRAY);
+  cv::threshold(gray, dark, 185, 255, cv::THRESH_BINARY_INV);
+  const int w = cropBgr.cols;
+  const int h = cropBgr.rows;
+  const int hk = std::max(32, w / 3);
+  const int vk = std::max(28, h / 3);
+  cv::Mat hMask, vMask;
+  cv::morphologyEx(dark, hMask, cv::MORPH_OPEN,
+                   cv::getStructuringElement(cv::MORPH_RECT, cv::Size(hk, 1)));
+  cv::morphologyEx(dark, vMask, cv::MORPH_OPEN,
+                   cv::getStructuringElement(cv::MORPH_RECT, cv::Size(1, vk)));
+  return cv::countNonZero(hMask) >= hk && cv::countNonZero(vMask) >= vk;
+}
+
 // ---------------------------------------------------------------------------
 // Chart Data Extraction (Vector + CV + Text Labels -> Editable Word Chart)
 // ---------------------------------------------------------------------------
@@ -273,18 +308,19 @@ DocChart tryExtractEditableChart(const RectD& region, const std::vector<TextLine
 
   if (region.w() < 40.0 || region.h() < 40.0) return chart;
 
-  // 1) Collect candidate bars: prefer exact PDF vector bars; otherwise detect colored bars via CV
+  // 1) Collect candidate bars & legend swatches: prefer exact PDF vector bars; otherwise detect via CV
   std::vector<VectorBar> rawBars = vecBars;
   if (rawBars.size() < 2 && !cropBgr.empty() && cropBgr.cols >= 80 && cropBgr.rows >= 60) {
     cv::Mat hsv;
     cv::cvtColor(cropBgr, hsv, cv::COLOR_BGR2HSV);
     cv::Mat satMask;
-    cv::inRange(hsv, cv::Scalar(0, 55, 45), cv::Scalar(180, 255, 245), satMask);
+    cv::inRange(hsv, cv::Scalar(0, 42, 35), cv::Scalar(180, 255, 245), satMask);
     cv::Mat kOpen = cv::getStructuringElement(cv::MORPH_RECT, cv::Size(3, 3));
-    cv::morphologyEx(satMask, satMask, cv::MORPH_OPEN, kOpen);
+    cv::Mat solidMask;
+    cv::morphologyEx(satMask, solidMask, cv::MORPH_OPEN, kOpen);
 
     std::vector<std::vector<cv::Point>> contours;
-    cv::findContours(satMask, contours, cv::RETR_EXTERNAL, cv::CHAIN_APPROX_SIMPLE);
+    cv::findContours(solidMask, contours, cv::RETR_EXTERNAL, cv::CHAIN_APPROX_SIMPLE);
     const double sx = region.w() / static_cast<double>(cropBgr.cols);
     const double sy = region.h() / static_cast<double>(cropBgr.rows);
     for (const auto& cnt : contours) {
@@ -294,7 +330,31 @@ DocChart tryExtractEditableChart(const RectD& region, const std::vector<TextLine
       const double area = cv::contourArea(cnt);
       const double fillRatio =
           area / std::max(1.0, static_cast<double>(rc.width) * static_cast<double>(rc.height));
-      if (fillRatio < 0.72) continue;
+      if (fillRatio < 0.68) continue;
+      const cv::Scalar meanBgr = cv::mean(cropBgr(rc), solidMask(rc));
+      VectorBar vb;
+      vb.box = {region.x0 + rc.x * sx, region.y0 + rc.y * sy,
+                region.x0 + (rc.x + rc.width) * sx, region.y0 + (rc.y + rc.height) * sy};
+      vb.b = static_cast<unsigned int>(std::clamp(std::round(meanBgr[0]), 0.0, 255.0));
+      vb.g = static_cast<unsigned int>(std::clamp(std::round(meanBgr[1]), 0.0, 255.0));
+      vb.r = static_cast<unsigned int>(std::clamp(std::round(meanBgr[2]), 0.0, 255.0));
+      rawBars.push_back(vb);
+    }
+
+    // Also extract thin colored horizontal line-chart legend swatches (e.g. "— 2025") that
+    // 3x3 MORPH_OPEN erodes away on 2-4pt strokes in raster/scanned charts.
+    std::vector<std::vector<cv::Point>> rawContours;
+    cv::findContours(satMask, rawContours, cv::RETR_EXTERNAL, cv::CHAIN_APPROX_SIMPLE);
+    for (const auto& cnt : rawContours) {
+      const cv::Rect rc = cv::boundingRect(cnt);
+      const double ptW = rc.width * sx;
+      const double ptH = rc.height * sy;
+      if (ptW < 7.0 || ptW > 30.0 || ptH < 0.8 || ptH > 5.0) continue;
+      if (ptW < ptH * 2.0) continue;
+      const double area = cv::contourArea(cnt);
+      const double fillRatio =
+          area / std::max(1.0, static_cast<double>(rc.width) * static_cast<double>(rc.height));
+      if (fillRatio < 0.45) continue;
       const cv::Scalar meanBgr = cv::mean(cropBgr(rc), satMask(rc));
       VectorBar vb;
       vb.box = {region.x0 + rc.x * sx, region.y0 + rc.y * sy,
@@ -338,7 +398,14 @@ DocChart tryExtractEditableChart(const RectD& region, const std::vector<TextLine
         }
       }
       if (!legName.empty()) {
-        legendEntries.push_back({vb.r, vb.g, vb.b, legName, vb.box});
+        bool dupLeg = false;
+        for (const auto& ex : legendEntries) {
+          if (ex.name == legName) {
+            dupLeg = true;
+            break;
+          }
+        }
+        if (!dupLeg) legendEntries.push_back({vb.r, vb.g, vb.b, legName, vb.box});
       }
       // Small square swatches are never data bars.
       continue;
@@ -829,9 +896,21 @@ DocChart tryExtractEditableChart(const RectD& region, const std::vector<TextLine
 
     std::vector<TextLine> xLabels;
     if (hasYScale) {
+      double maxTickX1 = region.x0;
+      for (const auto& tl : labels) {
+        if (tl.box.x1 <= region.x0 + region.w() * 0.24 && tl.box.cy() > titleBottomY) {
+          double v = 0.0;
+          if (parseNumericLabel(tl.text, v)) maxTickX1 = std::max(maxTickX1, tl.box.x1);
+        }
+      }
       for (const auto& tl : labels) {
         if (isLegendLabel(tl)) continue;
-        if (tl.box.y0 >= yBot - 4.0 && tl.box.x0 >= region.x0 + region.w() * 0.14) {
+        double dv = 0.0;
+        const bool isNumTick =
+            (tl.box.x1 <= region.x0 + region.w() * 0.22 && parseNumericLabel(tl.text, dv));
+        if (isNumTick) continue;
+        if (tl.box.y0 >= yBot - 4.0 &&
+            (tl.box.cx() >= maxTickX1 - 2.0 || tl.box.x0 >= region.x0 + region.w() * 0.10)) {
           xLabels.push_back(tl);
         }
       }
@@ -1314,7 +1393,8 @@ void inspectPdfObjectRecursive(FPDF_PAGEOBJECT obj, const Affine2D& parentCtm, c
                                double pageW, double pageH, std::vector<RectD>& imageRects,
                                std::vector<RectD>& vectorGraphicRects,
                                std::vector<VectorBar>& vectorBars,
-                               std::vector<AxisRuleSeg>& axisLines, int depth) {
+                               std::vector<AxisRuleSeg>& axisLines, int depth,
+                               bool* hasFullPageImage = nullptr) {
   if (!obj || depth > 8) return;
   const int otype = FPDFPageObj_GetType(obj);
 
@@ -1330,7 +1410,7 @@ void inspectPdfObjectRecursive(FPDF_PAGEOBJECT obj, const Affine2D& parentCtm, c
     for (int i = 0; i < cnt; ++i) {
       inspectPdfObjectRecursive(FPDFFormObj_GetObject(obj, static_cast<unsigned long>(i)), ctm, ptd,
                                 pageW, pageH, imageRects, vectorGraphicRects, vectorBars, axisLines,
-                                depth + 1);
+                                depth + 1, hasFullPageImage);
     }
     return;
   }
@@ -1343,6 +1423,9 @@ void inspectPdfObjectRecursive(FPDF_PAGEOBJECT obj, const Affine2D& parentCtm, c
   if (rc.w() < 0.5 && rc.h() < 0.5) return;
 
   if (otype == FPDF_PAGEOBJ_IMAGE) {
+    if (rc.w() >= pageW * 0.72 && rc.h() >= pageH * 0.72 && hasFullPageImage) {
+      *hasFullPageImage = true;
+    }
     if (rc.w() >= 48.0 && rc.h() >= 36.0 && !(rc.w() > pageW * 0.95 && rc.h() > pageH * 0.95)) {
       imageRects.push_back(rc);
     }
@@ -1521,27 +1604,21 @@ bool isCaptionLine(const std::string& raw) {
 }
 
 // Band-wise XY-cut reading-order sort: keeps full-width spanning elements in top-to-bottom
-// order while emitting side-by-side multi-column bands column-by-column (left col then right col).
+// order while emitting side-by-side multi-column bands strictly column-by-column (left col
+// then right col), preventing PP-DocLayoutV4 D^2RO from zig-zagging across a clean column gutter.
 void sortPageItemsReadingOrder(std::vector<PageBlockItem>& items, double pageW) {
   if (items.size() <= 1) return;
   auto cmpYX = [](const PageBlockItem& a, const PageBlockItem& b) {
     if (std::fabs(a.sortY - b.sortY) > 6.0) return a.sortY < b.sortY;
     return a.sortX < b.sortX;
   };
-  // Prefer PP-DocLayoutV4 neural pointer-network reading order when available on most blocks.
-  size_t orderedCnt = 0;
-  for (const auto& it : items) {
-    if (it.readingOrder >= 0) ++orderedCnt;
-  }
-  if (orderedCnt >= items.size() * 2 / 3 && orderedCnt >= 2) {
-    std::stable_sort(items.begin(), items.end(), [&](const PageBlockItem& a, const PageBlockItem& b) {
-      if (a.readingOrder >= 0 && b.readingOrder >= 0 && a.readingOrder != b.readingOrder) {
-        return a.readingOrder < b.readingOrder;
-      }
-      return cmpYX(a, b);
-    });
-    return;
-  }
+  auto cmpWithinCol = [&](const PageBlockItem& a, const PageBlockItem& b) {
+    if (std::fabs(a.sortY - b.sortY) > 8.0) return a.sortY < b.sortY;
+    if (a.readingOrder >= 0 && b.readingOrder >= 0 && a.readingOrder != b.readingOrder) {
+      return a.readingOrder < b.readingOrder;
+    }
+    return a.sortX < b.sortX;
+  };
   std::sort(items.begin(), items.end(), cmpYX);
   if (pageW <= 1.0) return;
 
@@ -1589,7 +1666,7 @@ void sortPageItemsReadingOrder(std::vector<PageBlockItem>& items, double pageW) 
       }
       if (!crosses && leftCnt >= 1 && rightCnt >= 1 && (leftCnt + rightCnt) >= 3) {
         const double gutter = minRightX - maxLeftX;
-        if (gutter >= std::max(10.0, pageW * 0.016) && gutter > bestGutter) {
+        if (gutter >= std::max(10.0, pageW * 0.015) && gutter > bestGutter) {
           bestGutter = gutter;
           bestSplit = mid;
         }
@@ -1605,12 +1682,25 @@ void sortPageItemsReadingOrder(std::vector<PageBlockItem>& items, double pageW) 
           rightCol.push_back(std::move(it));
         }
       }
-      std::sort(leftCol.begin(), leftCol.end(), cmpYX);
-      std::sort(rightCol.begin(), rightCol.end(), cmpYX);
+      std::sort(leftCol.begin(), leftCol.end(), cmpWithinCol);
+      std::sort(rightCol.begin(), rightCol.end(), cmpWithinCol);
       for (auto& it : leftCol) result.push_back(std::move(it));
       for (auto& it : rightCol) result.push_back(std::move(it));
     } else {
-      std::sort(band.begin(), band.end(), cmpYX);
+      size_t orderedCnt = 0;
+      for (const auto& it : band) {
+        if (it.readingOrder >= 0) ++orderedCnt;
+      }
+      if (orderedCnt >= band.size() * 2 / 3 && orderedCnt >= 2) {
+        std::stable_sort(band.begin(), band.end(), [&](const PageBlockItem& a, const PageBlockItem& b) {
+          if (a.readingOrder >= 0 && b.readingOrder >= 0 && a.readingOrder != b.readingOrder) {
+            return a.readingOrder < b.readingOrder;
+          }
+          return cmpYX(a, b);
+        });
+      } else {
+        std::sort(band.begin(), band.end(), cmpYX);
+      }
       for (auto& it : band) result.push_back(std::move(it));
     }
     band.clear();
@@ -1627,6 +1717,155 @@ void sortPageItemsReadingOrder(std::vector<PageBlockItem>& items, double pageW) 
   }
   flushBand(curBand);
   items = std::move(result);
+}
+
+// Emits a page's sorted items into `outBlocks`, inserting genuine continuous 2-column Word
+// sections (<w:cols w:num="2"/> + column break) ONLY when a clean multi-block two-column prose
+// band is present (e.g. academic journals / newsletters).
+void emitPageItemsWithColumns(std::vector<PageBlockItem>& items, double pageW, double pageH,
+                              bool enableTrueTwoCol, std::vector<DocBlock>& outBlocks) {
+  sortPageItemsReadingOrder(items, pageW);
+  if (!enableTrueTwoCol || items.size() < 4 || pageW <= 1.0 || pageH <= 1.0) {
+    for (auto& it : items) outBlocks.push_back(std::move(it.block));
+    return;
+  }
+
+  auto isFullWidthSpan = [&](const PageBlockItem& it) -> bool {
+    const double w = it.box.w();
+    if (w <= 0.0) return true;
+    return (w >= pageW * 0.52 && it.box.x0 < pageW * 0.44 && it.box.x1 > pageW * 0.56);
+  };
+  auto cmpWithinCol = [](const PageBlockItem& a, const PageBlockItem& b) {
+    if (std::fabs(a.sortY - b.sortY) > 8.0) return a.sortY < b.sortY;
+    return a.sortX < b.sortX;
+  };
+  auto blockTextChars = [](const PageBlockItem& it) -> size_t {
+    if (it.block.kind != DocBlock::Kind::Paragraph) return 0;
+    return countCodepoints(it.block.para.text);
+  };
+
+  int activeCols = 1;
+  auto switchCols = [&](int targetCols, int gapTwips) {
+    if (targetCols == activeCols) return;
+    DocBlock sb;
+    sb.kind = DocBlock::Kind::SectionColumns;
+    sb.nextColumnCount = targetCols;
+    sb.colSpaceTwips = gapTwips;
+    outBlocks.push_back(std::move(sb));
+    activeCols = targetCols;
+  };
+
+  auto flushBand = [&](std::vector<PageBlockItem>& band) {
+    if (band.empty()) return;
+    if (band.size() < 4) {
+      switchCols(1, 425);
+      for (auto& b : band) outBlocks.push_back(std::move(b.block));
+      band.clear();
+      return;
+    }
+    std::vector<double> edges;
+    for (const auto& it : band) {
+      edges.push_back(it.box.x0);
+      edges.push_back(it.box.x1);
+    }
+    std::sort(edges.begin(), edges.end());
+    double bestSplit = -1.0;
+    double bestGutter = 0.0;
+    for (size_t i = 0; i + 1 < edges.size(); ++i) {
+      const double mid = 0.5 * (edges[i] + edges[i + 1]);
+      if (mid < pageW * 0.36 || mid > pageW * 0.64) continue;
+      bool crosses = false;
+      int leftCnt = 0, rightCnt = 0;
+      double maxLeftX = -1e18, minRightX = 1e18;
+      for (const auto& it : band) {
+        if (it.box.x0 < mid - 2.0 && it.box.x1 > mid + 2.0) {
+          crosses = true;
+          break;
+        }
+        if (it.box.cx() < mid) {
+          ++leftCnt;
+          maxLeftX = std::max(maxLeftX, it.box.x1);
+        } else {
+          ++rightCnt;
+          minRightX = std::min(minRightX, it.box.x0);
+        }
+      }
+      if (!crosses && leftCnt >= 2 && rightCnt >= 2) {
+        const double gutter = minRightX - maxLeftX;
+        if (gutter >= std::max(10.0, pageW * 0.015) && gutter > bestGutter) {
+          bestGutter = gutter;
+          bestSplit = mid;
+        }
+      }
+    }
+
+    bool useTwoCol = false;
+    std::vector<PageBlockItem> leftCol, rightCol;
+    if (bestSplit > 0.0) {
+      double minY = 1e18, maxY = -1e18;
+      size_t leftChars = 0, rightChars = 0;
+      bool hasWideTable = false;
+      for (const auto& it : band) {
+        minY = std::min(minY, it.box.y0);
+        maxY = std::max(maxY, it.box.y1);
+        if (it.block.kind == DocBlock::Kind::Table && it.box.w() > pageW * 0.50) {
+          hasWideTable = true;
+        }
+        if (it.box.cx() < bestSplit) leftChars += blockTextChars(it);
+        else rightChars += blockTextChars(it);
+      }
+      const double bandH = maxY - minY;
+      if (!hasWideTable && bandH >= pageH * 0.22 && leftChars >= 40 && rightChars >= 40) {
+        useTwoCol = true;
+      }
+    }
+
+    if (useTwoCol) {
+      for (auto& it : band) {
+        if (it.box.cx() < bestSplit) leftCol.push_back(std::move(it));
+        else rightCol.push_back(std::move(it));
+      }
+      std::sort(leftCol.begin(), leftCol.end(), cmpWithinCol);
+      std::sort(rightCol.begin(), rightCol.end(), cmpWithinCol);
+      // Scale gutter twips proportionally from detected column gap (clamped to 240..640 twips).
+      const int gapTwips = std::clamp(
+          static_cast<int>(std::llround((bestGutter / pageW) * 11906.0)), 240, 640);
+      switchCols(2, gapTwips);
+      for (auto& it : leftCol) {
+        if (it.block.kind == DocBlock::Kind::Table) it.block.table.widthRatio = 1.0;
+        if (it.block.kind == DocBlock::Kind::Image) {
+          it.block.image.widthIn = std::min(it.block.image.widthIn, 2.9);
+        }
+        outBlocks.push_back(std::move(it.block));
+      }
+      DocBlock cb;
+      cb.kind = DocBlock::Kind::ColumnBreak;
+      outBlocks.push_back(std::move(cb));
+      for (auto& it : rightCol) {
+        if (it.block.kind == DocBlock::Kind::Table) it.block.table.widthRatio = 1.0;
+        if (it.block.kind == DocBlock::Kind::Image) {
+          it.block.image.widthIn = std::min(it.block.image.widthIn, 2.9);
+        }
+        outBlocks.push_back(std::move(it.block));
+      }
+    } else {
+      switchCols(1, 425);
+      for (auto& it : band) outBlocks.push_back(std::move(it.block));
+    }
+    band.clear();
+  };
+
+  std::vector<PageBlockItem> curBand;
+  for (auto& it : items) {
+    if (isFullWidthSpan(it)) {
+      flushBand(curBand);
+      switchCols(1, 425);
+      outBlocks.push_back(std::move(it.block));
+    } else {
+      curBand.push_back(std::move(it));
+    }
+  }
+  flushBand(curBand);
 }
 
 // Normalizes a candidate running header/footer string by lowercasing ASCII, collapsing
@@ -2136,58 +2375,1211 @@ void buildParagraphBlocks(const std::vector<TextLine>& linesIn, double pageW,
   }
 }
 // ---------------------------------------------------------------------------
-// Scanned PDF / Standalone Image Page Analyzer (Full DL: DocOri + UVDoc +
-// PP-DocLayoutV4 + PP-FormulaNet + TextlineOri + PP-OCR + Table Rec + VLM Chart)
+// Scanned PDF / Standalone Image Page Analyzer (Full DL + Dual-Stream Preprocess +
+// OcrPipeline + Pixel Typography + Layout Fusion + Inline OMML + Raster Charts)
 // ---------------------------------------------------------------------------
 
-void processRasterPage(const cv::Mat& pageBgrIn, const DocConvertOptions& opt,
-                       DetModel* detModel, RecModel* recModel, ClsModel* docOriModel,
-                       LayoutDetModel* layoutModel, TextlineOriModel* textlineOriModel,
-                       FormulaRecModel* formulaModel, mineru::VlmEngine* vlmChartEngine,
-                       Recognizer* tableRec, bool preferDeepLearning,
-                       const std::atomic<bool>* cancel, std::vector<PageBlockItem>& outItems) {
-  if (pageBgrIn.empty()) return;
+// Replaces narrow (< 3.5%) pitch-dark flatbed scanner-lid outer borders with paper color
+// so deskew, margin estimation, and grid detection are not distracted by black scan edges.
+void neutralizeDarkScanBorders(cv::Mat& bgr) {
+  if (bgr.empty() || bgr.type() != CV_8UC3 || bgr.rows < 200 || bgr.cols < 200) return;
+  const int H = bgr.rows;
+  const int W = bgr.cols;
+  cv::Mat gray;
+  cv::cvtColor(bgr, gray, cv::COLOR_BGR2GRAY);
 
-  // 0) Optional document orientation correction (PP-LCNet_x1_0_doc_ori)
-  cv::Mat pageBgr = pageBgrIn;
+  // Sample interior luminance to confirm this is a bright-paper document (not dark-mode).
+  std::vector<uchar> samples;
+  samples.reserve(4096);
+  const int sy = std::max(1, H / 64);
+  const int sx = std::max(1, W / 64);
+  for (int y = H / 8; y < (H * 7) / 8; y += sy) {
+    const uchar* p = gray.ptr<uchar>(y);
+    for (int x = W / 8; x < (W * 7) / 8; x += sx) samples.push_back(p[x]);
+  }
+  if (samples.size() < 64) return;
+  const size_t i85 = (samples.size() * 85) / 100;
+  std::nth_element(samples.begin(), samples.begin() + static_cast<ptrdiff_t>(i85), samples.end());
+  const uchar paperLum = samples[i85];
+  if (paperLum < 175) return;  // dark-mode page: never touch borders
+  const cv::Scalar fillCol(paperLum, paperLum, paperLum);
+
+  const int maxStripY = std::max(4, static_cast<int>(H * 0.035));
+  const int maxStripX = std::max(4, static_cast<int>(W * 0.035));
+  auto rowDarkFrac = [&](int y) {
+    const uchar* p = gray.ptr<uchar>(y);
+    int dark = 0;
+    for (int x = 0; x < W; x += 2) {
+      if (p[x] < 55) ++dark;
+    }
+    return static_cast<double>(dark) / std::max(1.0, static_cast<double>((W + 1) / 2));
+  };
+  auto colDarkFrac = [&](int x) {
+    int dark = 0;
+    for (int y = 0; y < H; y += 2) {
+      if (gray.at<uchar>(y, x) < 55) ++dark;
+    }
+    return static_cast<double>(dark) / std::max(1.0, static_cast<double>((H + 1) / 2));
+  };
+
+  int top = 0;
+  while (top < maxStripY && rowDarkFrac(top) >= 0.68) ++top;
+  if (top > 0) bgr(cv::Rect(0, 0, W, std::min(H, top + 2))).setTo(fillCol);
+
+  int bot = 0;
+  while (bot < maxStripY && rowDarkFrac(H - 1 - bot) >= 0.68) ++bot;
+  if (bot > 0) {
+    const int y0 = std::max(0, H - bot - 2);
+    bgr(cv::Rect(0, y0, W, H - y0)).setTo(fillCol);
+  }
+
+  int lft = 0;
+  while (lft < maxStripX && colDarkFrac(lft) >= 0.68) ++lft;
+  if (lft > 0) bgr(cv::Rect(0, 0, std::min(W, lft + 2), H)).setTo(fillCol);
+
+  int rgt = 0;
+  while (rgt < maxStripX && colDarkFrac(W - 1 - rgt) >= 0.68) ++rgt;
+  if (rgt > 0) {
+    const int x0 = std::max(0, W - rgt - 2);
+    bgr(cv::Rect(x0, 0, W - x0, H)).setTo(fillCol);
+  }
+}
+
+// Inspects a raster table crop to classify border style (FullGrid vs ThreeLine booktabs vs
+// Borderless) and extract optional pastel header shading hex color.
+void detectRasterTableStyle(const cv::Mat& visualCrop, const std::string& tableCls,
+                            const std::vector<double>& rowPx, TableBorderStyle* outStyle,
+                            std::string* outHeaderFillHex) {
+  if (outStyle) *outStyle = TableBorderStyle::FullGrid;
+  if (outHeaderFillHex) outHeaderFillHex->clear();
+  if (visualCrop.empty() || visualCrop.rows < 32 || visualCrop.cols < 64) return;
+
+  const int h = visualCrop.rows;
+  const int w = visualCrop.cols;
+  cv::Mat gray;
+  cv::cvtColor(visualCrop, gray, cv::COLOR_BGR2GRAY);
+  cv::Mat dark, adp, rulesSrc;
+  cv::threshold(gray, dark, 210, 255, cv::THRESH_BINARY_INV);
+  cv::adaptiveThreshold(gray, adp, 255, cv::ADAPTIVE_THRESH_MEAN_C, cv::THRESH_BINARY_INV, 15, 7);
+  cv::bitwise_or(dark, adp, rulesSrc);
+
+  const int hk = std::max(36, w / 3);
+  const int vk = std::max(28, h / 3);
+  cv::Mat hMask, vMask;
+  cv::morphologyEx(rulesSrc, hMask, cv::MORPH_OPEN,
+                   cv::getStructuringElement(cv::MORPH_RECT, cv::Size(hk, 1)));
+  cv::morphologyEx(rulesSrc, vMask, cv::MORPH_OPEN,
+                   cv::getStructuringElement(cv::MORPH_RECT, cv::Size(1, vk)));
+
+  int hRuleBands = 0;
+  bool inBand = false;
+  for (int y = 0; y < h; ++y) {
+    const int nz = cv::countNonZero(hMask.row(y));
+    if (nz >= static_cast<int>(w * 0.50)) {
+      if (!inBand) {
+        ++hRuleBands;
+        inBand = true;
+      }
+    } else {
+      inBand = false;
+    }
+  }
+  int vRuleBands = 0;
+  inBand = false;
+  for (int x = 0; x < w; ++x) {
+    const int nz = cv::countNonZero(vMask.col(x));
+    if (nz >= static_cast<int>(h * 0.42)) {
+      if (!inBand) {
+        ++vRuleBands;
+        inBand = true;
+      }
+    } else {
+      inBand = false;
+    }
+  }
+
+  if (outStyle) {
+    if (hRuleBands >= 2 && vRuleBands == 0) {
+      *outStyle = TableBorderStyle::ThreeLine;
+    } else if (hRuleBands == 0 && vRuleBands == 0 && tableCls == "wireless_table") {
+      *outStyle = TableBorderStyle::Borderless;
+    } else {
+      *outStyle = TableBorderStyle::FullGrid;
+    }
+  }
+
+  // Sample header row background fill color (light tint such as #E6F0FA or #F2F4F8).
+  if (outHeaderFillHex) {
+    int hdrH = std::clamp(h / 5, 16, 96);
+    if (!rowPx.empty() && rowPx[0] >= 12.0 && rowPx[0] < h * 0.45) {
+      hdrH = std::clamp(static_cast<int>(std::lround(rowPx[0])), 14, h / 2);
+    }
+    const int y0 = std::min(h - 1, std::max(2, hdrH / 6));
+    const int y1 = std::min(h, std::max(y0 + 4, hdrH - hdrH / 6));
+    const int x0 = std::min(w - 1, std::max(4, w / 25));
+    const int x1 = std::min(w, std::max(x0 + 8, w - w / 25));
+    std::vector<uchar> rs, gs, bs;
+    int bgTotal = 0;
+    int tinted = 0;
+    for (int y = y0; y < y1; y += 2) {
+      const uchar* p = visualCrop.ptr<uchar>(y);
+      const uchar* gp = gray.ptr<uchar>(y);
+      for (int x = x0; x < x1; x += 2) {
+        if (gp[x] < 165) continue;  // skip text & border ink
+        ++bgTotal;
+        const int b = p[3 * x], g = p[3 * x + 1], r = p[3 * x + 2];
+        const int mn = std::min({b, g, r});
+        const int mx = std::max({b, g, r});
+        if (mn < 245 && (mx - mn >= 8 || mx < 238)) {
+          ++tinted;
+          bs.push_back(static_cast<uchar>(b));
+          gs.push_back(static_cast<uchar>(g));
+          rs.push_back(static_cast<uchar>(r));
+        }
+      }
+    }
+    if (bgTotal >= 40 && tinted * 100 >= bgTotal * 45 && !rs.empty()) {
+      std::nth_element(rs.begin(), rs.begin() + static_cast<ptrdiff_t>(rs.size() / 2), rs.end());
+      std::nth_element(gs.begin(), gs.begin() + static_cast<ptrdiff_t>(gs.size() / 2), gs.end());
+      std::nth_element(bs.begin(), bs.begin() + static_cast<ptrdiff_t>(bs.size() / 2), bs.end());
+      *outHeaderFillHex = rgbToHex(rs[rs.size() / 2], gs[gs.size() / 2], bs[bs.size() / 2]);
+    }
+  }
+}
+
+// Detects standalone horizontal divider rules (e.g. crimson official header rule or blue
+// section separator under a page title) outside tables/charts/images.
+std::vector<PageDividerRule> detectPageHorizontalRules(const cv::Mat& visualBgr,
+                                                       const std::vector<RectD>& blockedRects) {
+  std::vector<PageDividerRule> rules;
+  if (visualBgr.empty() || visualBgr.rows < 200 || visualBgr.cols < 200) return rules;
+  const int H = visualBgr.rows;
+  const int W = visualBgr.cols;
+  cv::Mat gray;
+  cv::cvtColor(visualBgr, gray, cv::COLOR_BGR2GRAY);
+
+  // Estimate paper luminance (p90).
+  std::vector<uchar> bgSamples;
+  bgSamples.reserve(2048);
+  const int sy = std::max(1, H / 48);
+  const int sx = std::max(1, W / 48);
+  for (int y = 0; y < H; y += sy) {
+    const uchar* p = gray.ptr<uchar>(y);
+    for (int x = 0; x < W; x += sx) bgSamples.push_back(p[x]);
+  }
+  if (bgSamples.empty()) return rules;
+  const size_t i90 = (bgSamples.size() * 90) / 100;
+  std::nth_element(bgSamples.begin(), bgSamples.begin() + static_cast<ptrdiff_t>(i90),
+                   bgSamples.end());
+  const int paperLum = static_cast<int>(bgSamples[i90]);
+  if (paperLum < 185) return rules;
+
+  const int minRuleW = std::max(120, static_cast<int>(W * 0.38));
+  int y = 8;
+  while (y < H - 8) {
+    // Find longest contiguous non-paper run on row y.
+    const uchar* gp = gray.ptr<uchar>(y);
+    const uchar* bp = visualBgr.ptr<uchar>(y);
+    int bestX0 = -1, bestX1 = -1;
+    int curX0 = -1;
+    int gapTol = 0;
+    for (int x = 0; x < W; ++x) {
+      const int b = bp[3 * x], g = bp[3 * x + 1], r = bp[3 * x + 2];
+      const int chroma = std::max({b, g, r}) - std::min({b, g, r});
+      const bool nonPaper = (paperLum - static_cast<int>(gp[x]) >= 36) || (chroma >= 45);
+      if (nonPaper) {
+        if (curX0 < 0) curX0 = x;
+        gapTol = 0;
+      } else if (curX0 >= 0) {
+        if (++gapTol > 2) {
+          const int xEnd = x - gapTol;
+          if (xEnd - curX0 > bestX1 - bestX0) {
+            bestX0 = curX0;
+            bestX1 = xEnd;
+          }
+          curX0 = -1;
+          gapTol = 0;
+        }
+      }
+    }
+    if (curX0 >= 0 && W - curX0 > bestX1 - bestX0) {
+      bestX0 = curX0;
+      bestX1 = W - 1;
+    }
+    if (bestX1 - bestX0 + 1 < minRuleW) {
+      ++y;
+      continue;
+    }
+
+    // Measure vertical thickness of this contiguous horizontal rule.
+    int yEnd = y;
+    const int spanW = bestX1 - bestX0 + 1;
+    while (yEnd + 1 < H - 4 && (yEnd - y) < 16) {
+      const uchar* ngp = gray.ptr<uchar>(yEnd + 1);
+      const uchar* nbp = visualBgr.ptr<uchar>(yEnd + 1);
+      int hits = 0;
+      for (int x = bestX0; x <= bestX1; x += 2) {
+        const int b = nbp[3 * x], g = nbp[3 * x + 1], r = nbp[3 * x + 2];
+        const int chroma = std::max({b, g, r}) - std::min({b, g, r});
+        if ((paperLum - static_cast<int>(ngp[x]) >= 32) || (chroma >= 40)) ++hits;
+      }
+      if (hits * 2 < static_cast<int>(spanW * 0.72)) break;
+      ++yEnd;
+    }
+    const int thick = yEnd - y + 1;
+    if (thick >= 1 && thick <= 14) {
+      // Confirm clean whitespace immediately above and below the rule (reject banner edges).
+      auto bandIsClean = [&](int ry0, int ry1) {
+        int nonP = 0, tot = 0;
+        for (int ry = std::max(0, ry0); ry < std::min(H, ry1); ++ry) {
+          const uchar* rgp = gray.ptr<uchar>(ry);
+          for (int x = bestX0; x <= bestX1; x += 4) {
+            ++tot;
+            if (paperLum - static_cast<int>(rgp[x]) >= 35) ++nonP;
+          }
+        }
+        return tot > 0 && nonP * 100 <= tot * 8;
+      };
+      if (bandIsClean(y - 5, y - 1) && bandIsClean(yEnd + 2, yEnd + 6)) {
+        const RectD rBox = {static_cast<double>(bestX0), static_cast<double>(y),
+                            static_cast<double>(bestX1), static_cast<double>(yEnd + 1)};
+        bool blocked = false;
+        for (const auto& br : blockedRects) {
+          if (rectsOverlap(rBox, br, 6.0)) {
+            blocked = true;
+            break;
+          }
+        }
+        if (!blocked) {
+          std::vector<uchar> rs, gs, bs;
+          const int midY = (y + yEnd) / 2;
+          const uchar* mbp = visualBgr.ptr<uchar>(midY);
+          for (int x = bestX0; x <= bestX1; x += 3) {
+            bs.push_back(mbp[3 * x]);
+            gs.push_back(mbp[3 * x + 1]);
+            rs.push_back(mbp[3 * x + 2]);
+          }
+          std::nth_element(rs.begin(), rs.begin() + static_cast<ptrdiff_t>(rs.size() / 2), rs.end());
+          std::nth_element(gs.begin(), gs.begin() + static_cast<ptrdiff_t>(gs.size() / 2), gs.end());
+          std::nth_element(bs.begin(), bs.begin() + static_cast<ptrdiff_t>(bs.size() / 2), bs.end());
+          PageDividerRule rule;
+          rule.y = 0.5 * (y + yEnd);
+          rule.x0 = static_cast<double>(bestX0);
+          rule.x1 = static_cast<double>(bestX1);
+          rule.thicknessPx = static_cast<double>(thick);
+          rule.hexColor = rgbToHex(rs[rs.size() / 2], gs[gs.size() / 2], bs[bs.size() / 2]);
+          rules.push_back(std::move(rule));
+        }
+      }
+    }
+    y = yEnd + 4;
+  }
+  return rules;
+}
+
+// Rejects empty or hallucinated decoder loops from PP-FormulaNet_plus-M.
+bool isSaneFormulaLatex(const std::string& latex) {
+  const std::string s = trimUtf8(latex);
+  if (s.empty() || s.size() > 1600) return false;
+  // Detect pathological token repetition (e.g. same 3-12 char chunk repeated >= 10 times).
+  if (s.size() >= 60) {
+    for (size_t period = 2; period <= 16; ++period) {
+      size_t run = 1;
+      for (size_t i = period; i + period <= s.size(); i += period) {
+        if (s.compare(i, period, s, i - period, period) == 0) {
+          if (++run >= 10) return false;
+        } else {
+          run = 1;
+        }
+      }
+    }
+  }
+  return true;
+}
+
+// Measures true glyph-ink height, relative stroke width (for bold detection), and foreground
+// ink RGB color directly from the scanned page pixels for a detected OCR line.
+void analyzeTextLineVisuals(const cv::Mat& ocrBgr, const cv::Mat& visualBgr,
+                            double effDpi, TextLine& tl) {
+  if (ocrBgr.empty() || visualBgr.empty() || effDpi <= 1.0) return;
+  const int W = ocrBgr.cols;
+  const int H = ocrBgr.rows;
+  const int x0 = std::clamp(static_cast<int>(std::floor(tl.box.x0)), 0, W - 1);
+  const int y0 = std::clamp(static_cast<int>(std::floor(tl.box.y0)), 0, H - 1);
+  const int x1 = std::clamp(static_cast<int>(std::ceil(tl.box.x1)), x0 + 1, W);
+  const int y1 = std::clamp(static_cast<int>(std::ceil(tl.box.y1)), y0 + 1, H);
+  const int cw = x1 - x0;
+  const int ch = y1 - y0;
+  if (cw < 4 || ch < 6) return;
+
+  cv::Mat cropGray;
+  cv::cvtColor(ocrBgr(cv::Rect(x0, y0, cw, ch)), cropGray, cv::COLOR_BGR2GRAY);
+
+  std::vector<uchar> vals;
+  vals.reserve(static_cast<size_t>(cw * ch));
+  for (int y = 0; y < ch; ++y) {
+    const uchar* p = cropGray.ptr<uchar>(y);
+    vals.insert(vals.end(), p, p + cw);
+  }
+  if (vals.size() < 16) return;
+  const size_t i90 = (vals.size() * 90) / 100;
+  const size_t i05 = (vals.size() * 5) / 100;
+  std::nth_element(vals.begin(), vals.begin() + static_cast<ptrdiff_t>(i90), vals.end());
+  const int p90 = static_cast<int>(vals[i90]);
+  std::nth_element(vals.begin(), vals.begin() + static_cast<ptrdiff_t>(i05),
+                   vals.begin() + static_cast<ptrdiff_t>(i90));
+  const int p05 = static_cast<int>(vals[i05]);
+  const int contrast = p90 - p05;
+  if (contrast < 22) return;
+
+  // Support both normal dark-on-light text and inverted light-on-dark banner text.
+  const double meanLum = cv::mean(cropGray)[0];
+  const bool darkInk = (meanLum >= 0.5 * (p05 + p90));
+  const int inkDelta = std::max(22, static_cast<int>(std::lround(contrast * 0.36)));
+
+  cv::Mat inkMask = cv::Mat::zeros(ch, cw, CV_8UC1);
+  std::vector<int> rowInk(static_cast<size_t>(ch), 0);
+  int maxRowInk = 0;
+  int totalInk = 0;
+  int inkMinX = cw, inkMaxX = -1;
+  for (int y = 0; y < ch; ++y) {
+    const uchar* gp = cropGray.ptr<uchar>(y);
+    uchar* mp = inkMask.ptr<uchar>(y);
+    int rCnt = 0;
+    for (int x = 0; x < cw; ++x) {
+      const bool isInk = darkInk ? (p90 - static_cast<int>(gp[x]) >= inkDelta)
+                                 : (static_cast<int>(gp[x]) - p05 >= inkDelta);
+      if (isInk) {
+        mp[x] = 255;
+        ++rCnt;
+        if (x < inkMinX) inkMinX = x;
+        if (x > inkMaxX) inkMaxX = x;
+      }
+    }
+    rowInk[static_cast<size_t>(y)] = rCnt;
+    maxRowInk = std::max(maxRowInk, rCnt);
+    totalInk += rCnt;
+  }
+  if (totalInk < 10 || maxRowInk < 2 || inkMaxX < inkMinX) return;
+
+  // Trim vertical empty / DBNet-unclip padding rows to measure true glyph ink height.
+  const int rowFloor = std::max(2, static_cast<int>(std::lround(maxRowInk * 0.05)));
+  int inkY0 = 0;
+  while (inkY0 < ch - 1 && rowInk[static_cast<size_t>(inkY0)] < rowFloor) ++inkY0;
+  int inkY1 = ch - 1;
+  while (inkY1 > inkY0 && rowInk[static_cast<size_t>(inkY1)] < rowFloor) --inkY1;
+  const int inkH = std::max(6, inkY1 - inkY0 + 1);
+  const int inkW = std::max(4, inkMaxX - inkMinX + 1);
+
+  // Estimate CJK vs Latin fraction to map ink height -> true typographic point size.
+  int cjkCnt = 0, asciiCnt = 0;
+  for (size_t i = 0; i < tl.text.size();) {
+    const unsigned char b = static_cast<unsigned char>(tl.text[i]);
+    if (b >= 0xE0 && i + 2 < tl.text.size()) {
+      ++cjkCnt;
+      i += 3;
+    } else if (b >= 0xC0 && i + 1 < tl.text.size()) {
+      ++asciiCnt;
+      i += 2;
+    } else {
+      if (b > ' ') ++asciiCnt;
+      ++i;
+    }
+  }
+  const int totGlyph = std::max(1, cjkCnt + asciiCnt);
+  const double cjkFrac = static_cast<double>(cjkCnt) / static_cast<double>(totGlyph);
+  const double emFactor = 0.87 * cjkFrac + 0.74 * (1.0 - cjkFrac);
+  const double estPt = (static_cast<double>(inkH) * 72.0 / effDpi) / emFactor;
+  tl.fontSize = std::clamp(estPt, 7.5, 30.0);
+
+  // Tighten box vertically toward actual ink with small 2px breathing room so inter-line
+  // gap measurements reflect real leading instead of inflated DBNet unclip polygons.
+  const double tightY0 = static_cast<double>(std::max(y0, y0 + inkY0 - 2));
+  const double tightY1 = static_cast<double>(std::min(y1, y0 + inkY1 + 3));
+  if (tightY1 > tightY0 + 4.0) {
+    tl.box.y0 = tightY0;
+    tl.box.y1 = tightY1;
+  }
+
+  // Relative stroke thickness via Euclidean distance transform (bold vs regular calibration).
+  cv::Mat dist;
+  cv::distanceTransform(inkMask, dist, cv::DIST_L2, 3);
+  std::vector<float> strokeVals;
+  strokeVals.reserve(static_cast<size_t>(totalInk));
+  for (int y = inkY0; y <= inkY1; ++y) {
+    const float* dp = dist.ptr<float>(y);
+    const uchar* mp = inkMask.ptr<uchar>(y);
+    for (int x = inkMinX; x <= inkMaxX; ++x) {
+      if (mp[x] && dp[x] > 0.0f) strokeVals.push_back(dp[x] * 2.0f);
+    }
+  }
+  if (!strokeVals.empty()) {
+    const size_t i75 = (strokeVals.size() * 75) / 100;
+    std::nth_element(strokeVals.begin(), strokeVals.begin() + static_cast<ptrdiff_t>(i75),
+                     strokeVals.end());
+    tl.relStroke = static_cast<double>(strokeVals[i75]) / static_cast<double>(inkH);
+  }
+  tl.inkFill = static_cast<double>(totalInk) /
+               std::max(1.0, static_cast<double>(inkW) * static_cast<double>(inkH));
+
+  // Sample foreground color on visualBgr (original color stream) over the deepest ink core.
+  if (darkInk && x1 <= visualBgr.cols && y1 <= visualBgr.rows) {
+    const int deepDelta = std::max(inkDelta, static_cast<int>(std::lround(contrast * 0.58)));
+    cv::Mat visCrop = visualBgr(cv::Rect(x0, y0, cw, ch));
+    cv::Mat visGray;
+    cv::cvtColor(visCrop, visGray, cv::COLOR_BGR2GRAY);
+    std::vector<uchar> rs, gs, bs;
+    rs.reserve(static_cast<size_t>(totalInk / 2 + 8));
+    gs.reserve(static_cast<size_t>(totalInk / 2 + 8));
+    bs.reserve(static_cast<size_t>(totalInk / 2 + 8));
+    for (int y = inkY0; y <= inkY1; ++y) {
+      const uchar* mp = inkMask.ptr<uchar>(y);
+      const uchar* vp = visCrop.ptr<uchar>(y);
+      const uchar* vgp = visGray.ptr<uchar>(y);
+      for (int x = inkMinX; x <= inkMaxX; ++x) {
+        if (!mp[x]) continue;
+        if (p90 - static_cast<int>(vgp[x]) < deepDelta) continue;
+        bs.push_back(vp[3 * x]);
+        gs.push_back(vp[3 * x + 1]);
+        rs.push_back(vp[3 * x + 2]);
+      }
+    }
+    if (rs.size() >= 12) {
+      const size_t mid = rs.size() / 2;
+      std::nth_element(rs.begin(), rs.begin() + static_cast<ptrdiff_t>(mid), rs.end());
+      std::nth_element(gs.begin(), gs.begin() + static_cast<ptrdiff_t>(mid), gs.end());
+      std::nth_element(bs.begin(), bs.begin() + static_cast<ptrdiff_t>(mid), bs.end());
+      const unsigned int r = rs[mid], g = gs[mid], b = bs[mid];
+      const unsigned int maxC = std::max({r, g, b});
+      const unsigned int minC = std::min({r, g, b});
+      const unsigned int chroma = maxC - minC;
+      // Keep distinctly colored headings/accents (e.g. navy blue, crimson red, dark green)
+      // or clearly intentional muted gray subtitles/metadata (#595959..#999999).
+      if ((chroma >= 30 && maxC >= 52 && minC <= 210) ||
+          (chroma < 30 && minC >= 82 && maxC <= 172)) {
+        tl.hexColor = rgbToHex(r, g, b);
+      }
+    }
+  }
+}
+
+// Smart CJK/English line-joining helper with English end-of-line hyphenation removal.
+bool smartJoinParagraphText(std::string& dstText, std::vector<DocRun>& dstRuns,
+                            const TextLine& nxt, double fallbackFs) {
+  std::string nxtText = nxt.text;
+  std::vector<DocRun> nxtRuns = nxt.runs;
+  if (nxtRuns.empty() && !nxtText.empty()) {
+    DocRun r;
+    r.text = nxtText;
+    r.fontSizePt = std::clamp(nxt.fontSize > 0.0 ? nxt.fontSize : fallbackFs, 7.5, 28.0);
+    r.bold = nxt.bold;
+    r.hexColor = nxt.hexColor;
+    nxtRuns.push_back(std::move(r));
+  }
+
+  // Preserve any pre-existing plain-text content in dstRuns before appending nxtRuns so
+  // the first line of a paragraph is never lost when dstRuns starts empty.
+  if (dstRuns.empty() && !dstText.empty()) {
+    DocRun seed;
+    seed.text = dstText;
+    seed.fontSizePt = std::clamp(fallbackFs, 7.5, 28.0);
+    dstRuns.push_back(std::move(seed));
+  }
+
+  // De-hyphenate wrapped English words: e.g. "recogni-" + "tion" -> "recognition".
+  if (dstText.size() >= 2 && dstText.back() == '-' &&
+      std::isalpha(static_cast<unsigned char>(dstText[dstText.size() - 2])) &&
+      !nxtText.empty() && std::islower(static_cast<unsigned char>(nxtText.front()))) {
+    dstText.pop_back();
+    if (!dstRuns.empty() && !dstRuns.back().isFormula && !dstRuns.back().text.empty() &&
+        dstRuns.back().text.back() == '-') {
+      dstRuns.back().text.pop_back();
+    }
+    dstText += nxtText;
+    appendRunsCoalesced(dstRuns, nxtRuns, /*addSpace=*/false);
+    return false;
+  }
+
+  bool needSpace = false;
+  if (!dstText.empty() && !nxtText.empty()) {
+    const unsigned char lastCh = static_cast<unsigned char>(dstText.back());
+    const unsigned char firstCh = static_cast<unsigned char>(nxtText.front());
+    const bool lastAsciiAlnum = (lastCh < 0x80 && (std::isalnum(lastCh) || lastCh == ',' ||
+                                                   lastCh == '.' || lastCh == ';' || lastCh == ':' ||
+                                                   lastCh == ')' || lastCh == '%'));
+    const bool firstAsciiAlnum = (firstCh < 0x80 && (std::isalnum(firstCh) || firstCh == '(' ||
+                                                     firstCh == '[' || firstCh == '$'));
+    if (lastAsciiAlnum && firstAsciiAlnum && lastCh != '-') needSpace = true;
+  }
+  if (needSpace) dstText.push_back(' ');
+  dstText += nxtText;
+  if (!dstRuns.empty()) {
+    appendRunsCoalesced(dstRuns, nxtRuns, needSpace);
+  } else {
+    dstRuns = std::move(nxtRuns);
+  }
+  return needSpace;
+}
+
+double quantizeFontPtHalf(double pt) {
+  return std::clamp(std::round(pt * 2.0) / 2.0, 8.0, 28.0);
+}
+
+// Reconstructs structured headings, body paragraphs, lists, captions, inline-formula paragraphs,
+// and divider borders from scanned OCR lines (with optional PP-DocLayoutV4 semantic hints)
+// operating accurately inside either a full-page width or a single column slice.
+void buildScannedParagraphBlocks(std::vector<TextLine> lines, double colX0, double colX1,
+                                 double pageW, double pageH, double pageBodyFs,
+                                 double pageMedLineGap,
+                                 const std::vector<PageDividerRule>& dividerRules,
+                                 std::vector<PageBlockItem>& outItems) {
+  if (lines.empty()) return;
+  const double colW = std::max(1.0, colX1 - colX0);
+  const bool isNarrowCol = (pageW > 1.0 && colW < pageW * 0.54);
+
+  // 0) Sort lines vertically and stitch same-Y horizontal fragments:
+  //    (a) Directly adjacent fragments of the same line (e.g. inline bold "如表1" + "所示...",
+  //        inline math formulas, or DBNet-split runs separated by <= 2.2 ems), preserving each
+  //        fragment's individual DocRun style (bold / color / formula).
+  //    (b) Spaced centered titles ("通  知") or compact metadata rows ("文档编号：... 发布日期：...").
+  std::sort(lines.begin(), lines.end(), [](const TextLine& a, const TextLine& b) {
+    if (std::fabs(a.box.cy() - b.box.cy()) > 4.0) return a.box.cy() < b.box.cy();
+    return a.box.x0 < b.box.x0;
+  });
+  {
+    auto mergeTwoHorizontal = [&](TextLine& dst, const TextLine& rhs, const std::string& sep) {
+      if (dst.runs.empty() && !dst.text.empty()) {
+        dst.runs.push_back({dst.text, dst.fontSize, dst.bold, false, false, dst.hexColor, false});
+      }
+      if (!rhs.runs.empty()) {
+        if (!dst.runs.empty() && !dst.runs.back().isFormula && !rhs.runs.front().isFormula &&
+            !sep.empty()) {
+          dst.runs.back().text += sep;
+        }
+        appendRunsCoalesced(dst.runs, rhs.runs, /*addSpace=*/false);
+      } else if (!rhs.text.empty()) {
+        DocRun nr{rhs.text, rhs.fontSize, rhs.bold, false, false, rhs.hexColor, false};
+        if (!dst.runs.empty() && !dst.runs.back().isFormula && !sep.empty()) {
+          dst.runs.back().text += sep;
+        }
+        appendRunsCoalesced(dst.runs, {nr}, /*addSpace=*/false);
+      }
+      if (!dst.text.empty() && !rhs.text.empty() && !sep.empty()) dst.text += sep;
+      dst.text += rhs.text;
+      dst.box = rectUnion(dst.box, rhs.box);
+      // If a short bold lead-in ("如表1", "注意：") stitched with regular prose, follow the
+      // regular prose semantic & bold weight while keeping the bold lead-in DocRun intact.
+      if (dst.semanticLabel == "paragraph_title" &&
+          (rhs.semanticLabel == "text" || rhs.semanticLabel == "abstract" ||
+           countCodepoints(rhs.text) >= 10)) {
+        dst.semanticLabel = rhs.semanticLabel.empty() ? "text" : rhs.semanticLabel;
+      } else if (dst.semanticLabel.empty() || dst.semanticLabel == "text") {
+        if (!rhs.semanticLabel.empty() && rhs.semanticLabel != "text") {
+          dst.semanticLabel = rhs.semanticLabel;
+        }
+      }
+      if (dst.readingOrder < 0 ||
+          (rhs.readingOrder >= 0 && rhs.readingOrder < dst.readingOrder)) {
+        dst.readingOrder = rhs.readingOrder;
+      }
+      size_t boldCp = 0, totalCp = 0;
+      for (const auto& r : dst.runs) {
+        if (r.isFormula) continue;
+        const size_t n = countCodepoints(r.text);
+        totalCp += n;
+        if (r.bold) boldCp += n;
+      }
+      if (totalCp > 0) dst.bold = (boldCp * 2 > totalCp);
+    };
+
+    std::vector<TextLine> stitched;
+    stitched.reserve(lines.size());
+    size_t idx = 0;
+    while (idx < lines.size()) {
+      size_t j = idx + 1;
+      const double refCy = lines[idx].box.cy();
+      const double refH = std::max(8.0, lines[idx].box.h());
+      const double refFs = lines[idx].fontSize;
+      while (j < lines.size() &&
+             std::fabs(lines[j].box.cy() - refCy) <= std::max(5.0, refH * 0.48) &&
+             std::fabs(lines[j].fontSize - refFs) <= std::max(3.0, refFs * 0.28)) {
+        ++j;
+      }
+      const size_t cnt = j - idx;
+      if (cnt >= 2) {
+        std::sort(lines.begin() + static_cast<ptrdiff_t>(idx),
+                  lines.begin() + static_cast<ptrdiff_t>(j),
+                  [](const TextLine& a, const TextLine& b) { return a.box.x0 < b.box.x0; });
+
+        // Pass 0a: merge directly adjacent fragments on the same line (gap <= 2.2 * refH)
+        // or fragments containing inline formulas.
+        std::vector<TextLine> rowItems;
+        rowItems.reserve(cnt);
+        rowItems.push_back(std::move(lines[idx]));
+        for (size_t k = idx + 1; k < j; ++k) {
+          TextLine& prev = rowItems.back();
+          const TextLine& cur = lines[k];
+          const double gap = cur.box.x0 - prev.box.x1;
+          bool hasForm = false;
+          for (const auto& r : prev.runs) if (r.isFormula) hasForm = true;
+          for (const auto& r : cur.runs) if (r.isFormula) hasForm = true;
+          const bool tightAdj = (gap >= -refH * 0.5 && gap <= std::max(16.0, refH * 2.2));
+          const bool formulaAdj = (hasForm && gap >= -refH * 0.5 && gap <= colW * 0.25);
+          if (tightAdj || formulaAdj) {
+            bool needSpace = false;
+            if (!hasForm && gap > std::max(4.0, refH * 0.35)) {
+              needSpace = true;
+            } else if (!hasForm && !prev.text.empty() && !cur.text.empty()) {
+              const unsigned char lc = static_cast<unsigned char>(prev.text.back());
+              const unsigned char fc = static_cast<unsigned char>(cur.text.front());
+              if (lc < 0x80 && fc < 0x80 && (std::isalnum(lc) || lc == ':') &&
+                  (std::isalnum(fc) || fc == '*')) {
+                needSpace = true;
+              }
+            }
+            mergeTwoHorizontal(prev, cur, needSpace ? " " : "");
+          } else {
+            rowItems.push_back(std::move(lines[k]));
+          }
+        }
+
+        // Pass 0b: stitch remaining wider-spaced metadata fields or spaced centered titles.
+        if (rowItems.size() >= 2 && rowItems.size() <= 8) {
+          bool allShort = true;
+          bool allVeryShort = true;
+          bool reasonableGaps = true;
+          bool hasHeadingOrProse = false;
+          for (size_t k = 0; k < rowItems.size(); ++k) {
+            const size_t cp = countCodepoints(rowItems[k].text);
+            if (cp > 20) allShort = false;
+            if (cp > 5) allVeryShort = false;
+            if (rowItems[k].semanticLabel == "paragraph_title" ||
+                rowItems[k].semanticLabel == "doc_title" ||
+                startsWithSectionPrefix(rowItems[k].text) ||
+                (!isNarrowCol && rowItems[k].box.w() > colW * 0.34)) {
+              hasHeadingOrProse = true;
+            }
+            if (k > 0) {
+              const double gap = rowItems[k].box.x0 - rowItems[k - 1].box.x1;
+              if (gap > std::min(colW * 0.16, refH * 5.0)) reasonableGaps = false;
+            }
+          }
+          const double spanX0 = rowItems.front().box.x0;
+          const double spanX1 = rowItems.back().box.x1;
+          const double spanCx = 0.5 * (spanX0 + spanX1);
+          const bool centeredSpaced =
+              (allVeryShort && std::fabs(spanCx - 0.5 * (colX0 + colX1)) < colW * 0.10 &&
+               (spanX1 - spanX0) < colW * 0.72);
+          const bool metadataRow =
+              (allShort && !hasHeadingOrProse && reasonableGaps && rowItems.size() <= 5);
+          if (centeredSpaced || metadataRow) {
+            TextLine merged = std::move(rowItems[0]);
+            for (size_t k = 1; k < rowItems.size(); ++k) {
+              const double gap = rowItems[k].box.x0 - merged.box.x1;
+              const std::string sep = (gap > std::max(18.0, refH * 1.6)) ? "    " : " ";
+              mergeTwoHorizontal(merged, rowItems[k], sep);
+            }
+            stitched.push_back(std::move(merged));
+            idx = j;
+            continue;
+          }
+        }
+        for (auto& ri : rowItems) stitched.push_back(std::move(ri));
+        idx = j;
+        continue;
+      }
+      stitched.push_back(std::move(lines[idx]));
+      idx = j;
+    }
+    lines = std::move(stitched);
+  }
+
+  std::sort(lines.begin(), lines.end(), [](const TextLine& a, const TextLine& b) {
+    if (std::fabs(a.box.y0 - b.box.y0) > 4.0) return a.box.y0 < b.box.y0;
+    return a.box.x0 < b.box.x0;
+  });
+
+  // 1) Infer real left/right body bounds inside this column slice.
+  std::vector<double> longLefts, longRights;
+  for (const auto& l : lines) {
+    if (l.box.w() >= colW * 0.42 &&
+        std::fabs(l.fontSize - pageBodyFs) <= std::max(2.5, pageBodyFs * 0.25)) {
+      longLefts.push_back(l.box.x0);
+      longRights.push_back(l.box.x1);
+    }
+  }
+  double bodyLeft = colX0;
+  double bodyRight = colX1;
+  if (longLefts.size() >= 2) {
+    std::sort(longLefts.begin(), longLefts.end());
+    std::sort(longRights.begin(), longRights.end());
+    bodyLeft = longLefts[longLefts.size() * 15 / 100];
+    bodyRight = longRights[std::min(longRights.size() - 1, longRights.size() * 85 / 100)];
+  } else if (longLefts.size() == 1) {
+    bodyLeft = longLefts[0];
+    bodyRight = longRights[0];
+  } else if (lines.size() >= 2) {
+    double minX = 1e18, maxX = -1e18;
+    for (const auto& l : lines) {
+      minX = std::min(minX, l.box.x0);
+      maxX = std::max(maxX, l.box.x1);
+    }
+    if (maxX - minX >= colW * 0.30) {
+      bodyLeft = minX;
+      bodyRight = maxX;
+    }
+  }
+  const double bodyWidth = std::max(colW * 0.48, bodyRight - bodyLeft);
+  const double bodyCenter = 0.5 * (bodyLeft + bodyRight);
+
+  // 2) Sanitize PP-DocLayoutV4 false semantic labels using real visual & textual evidence:
+  //    - Demote false `paragraph_title` fragments like "如表 1" sitting inline right above body text.
+  //    - Promote false `figure_title` labels on genuine large/bold page titles or section headings.
+  for (size_t i = 0; i < lines.size(); ++i) {
+    auto& tl = lines[i];
+    if (tl.semanticLabel == "paragraph_title") {
+      const bool looksLikeHeading =
+          tl.bold || tl.fontSize >= pageBodyFs * 1.12 || startsWithSectionPrefix(tl.text) ||
+          tl.text == "\xE5\x8F\x82\xE8\x80\x83\xE6\x96\x87\xE7\x8C\xAE" ||  // 参考文献
+          tl.text == "References" || tl.text == "Abstract";
+      if (!looksLikeHeading && i + 1 < lines.size()) {
+        const auto& nxt = lines[i + 1];
+        const double gapY = nxt.box.y0 - tl.box.y1;
+        const double lineH = std::max(10.0, tl.box.h());
+        const bool sameLeft = std::fabs(nxt.box.x0 - tl.box.x0) <= lineH * 1.2;
+        if (gapY >= -lineH * 0.3 && gapY <= std::max(lineH * 1.1, pageMedLineGap * 1.4) &&
+            sameLeft && !endsWithSentencePunct(tl.text) &&
+            (nxt.semanticLabel == "text" || nxt.semanticLabel == "abstract" ||
+             nxt.semanticLabel.empty())) {
+          tl.semanticLabel = "text";
+        }
+      }
+    } else if (tl.semanticLabel == "figure_title") {
+      if (!isCaptionLine(tl.text)) {
+        const bool nearTop = (pageH > 1.0 && tl.box.y0 < pageH * 0.14 && i == 0);
+        if (nearTop && (tl.fontSize >= pageBodyFs * 1.18 || tl.bold)) {
+          tl.semanticLabel = "doc_title";
+        } else if (tl.bold || tl.fontSize >= pageBodyFs * 1.15 ||
+                   startsWithSectionPrefix(tl.text)) {
+          tl.semanticLabel = "paragraph_title";
+        }
+      }
+    }
+  }
+
+  auto classifyAlign = [&](const TextLine& tl) -> CellAlign {
+    const double lu = std::max(tl.box.h(), 10.0);
+    const double w = tl.box.w();
+    const double marginPad = std::max(lu * 1.4, bodyWidth * 0.065);
+    const bool narrower = (w < bodyWidth * 0.80);
+    const bool insetBoth = (tl.box.x0 > bodyLeft + marginPad && tl.box.x1 < bodyRight - marginPad);
+    const bool nearCenter =
+        (std::fabs(tl.box.cx() - bodyCenter) < std::max(lu * 1.3, bodyWidth * 0.065)) ||
+        (!isNarrowCol && pageW > 1.0 &&
+         std::fabs(tl.box.cx() - pageW * 0.5) < std::max(lu * 1.3, pageW * 0.045));
+    const bool longProse =
+        (countCodepoints(tl.text) > 20 && endsWithSentencePunct(tl.text) &&
+         tl.fontSize <= pageBodyFs * 1.08);
+    if (narrower && insetBoth && nearCenter && !longProse) {
+      return CellAlign::Center;
+    }
+    // Also recognize dead-center page titles/authors even when body lines below are narrower.
+    if (!isNarrowCol && pageW > 1.0 && !longProse &&
+        w < pageW * 0.78 && tl.box.x0 > pageW * 0.12 && tl.box.x1 < pageW * 0.88 &&
+        std::fabs(tl.box.cx() - pageW * 0.5) < std::max(lu * 1.2, pageW * 0.035)) {
+      return CellAlign::Center;
+    }
+    if (w < bodyWidth * 0.58 && tl.box.x0 > bodyLeft + bodyWidth * 0.34 &&
+        tl.box.x1 >= bodyRight - std::max(lu * 3.0, bodyWidth * 0.14)) {
+      return CellAlign::Right;
+    }
+    return CellAlign::Left;
+  };
+
+  auto detectHeading = [&](const TextLine& tl, CellAlign align) -> int {
+    const size_t cp = countCodepoints(tl.text);
+    if (cp == 0 || cp > 72) return 0;
+    if (tl.semanticLabel == "figure_title" && isCaptionLine(tl.text)) return 0;
+    if (tl.semanticLabel == "footnote" || tl.semanticLabel == "vision_footnote" ||
+        tl.semanticLabel == "reference_content") {
+      return 0;
+    }
+    if (tl.semanticLabel == "doc_title") {
+      return (tl.fontSize >= pageBodyFs * 1.15 || cp <= 45) ? 1 : 2;
+    }
+    if (tl.semanticLabel == "paragraph_title") {
+      if (tl.fontSize >= pageBodyFs * 1.36) return 1;
+      return (tl.fontSize >= pageBodyFs * 1.12 || startsWithSectionPrefix(tl.text)) ? 2 : 3;
+    }
+    if (tl.fontSize >= pageBodyFs * 1.38 && cp <= 55) return 1;
+    if (tl.fontSize >= pageBodyFs * 1.18 && cp <= 55 && !endsWithSentencePunct(tl.text)) return 2;
+    if (tl.bold && cp <= 36 && tl.box.w() < bodyWidth * 0.90 &&
+        (tl.fontSize >= pageBodyFs * 1.04 || startsWithSectionPrefix(tl.text)) &&
+        !endsWithSentencePunct(tl.text) && align != CellAlign::Right) {
+      return 3;
+    }
+    return 0;
+  };
+
+  const double qBodyFs = quantizeFontPtHalf(pageBodyFs);
+  const size_t baseOutIdx = outItems.size();
+  std::vector<char> used(lines.size(), 0);
+  for (size_t i = 0; i < lines.size(); ++i) {
+    if (used[i]) continue;
+    used[i] = 1;
+    const TextLine& first = lines[i];
+    const double lineH = std::max(10.0, first.box.h());
+
+    const CellAlign firstAlign = classifyAlign(first);
+    const int heading = detectHeading(first, firstAlign);
+    const bool firstIsCaption =
+        (first.semanticLabel == "figure_title" && isCaptionLine(first.text)) ||
+        (isCaptionLine(first.text) && countCodepoints(first.text) <= 48 && heading == 0);
+    const bool firstIsFootnote =
+        (first.semanticLabel == "footnote" || first.semanticLabel == "vision_footnote");
+
+    // Snap font sizes near pageBodyFs to one clean quantized body size for uniform Word typography.
+    auto snapFontPt = [&](double rawPt, int hLvl, bool isCap, bool isFn) {
+      if (hLvl == 0 && !isCap && !isFn && std::fabs(rawPt - pageBodyFs) <= pageBodyFs * 0.14) {
+        return qBodyFs;
+      }
+      if (isCap) return std::clamp(quantizeFontPtHalf(rawPt), 8.5, 10.5);
+      if (isFn) return std::clamp(quantizeFontPtHalf(rawPt), 8.0, 9.5);
+      return quantizeFontPtHalf(rawPt);
+    };
+
+    const double paraFs = snapFontPt(first.fontSize, heading, firstIsCaption, firstIsFootnote);
+    DocBlock blk;
+    blk.kind = DocBlock::Kind::Paragraph;
+    blk.para.headingLevel = heading;
+    blk.para.fontSizePt = paraFs;
+    blk.para.bold = first.bold || (heading > 0);
+    blk.para.align = firstAlign;
+    blk.para.keepWithNext = (heading > 0) || firstIsCaption;
+    blk.para.text = first.text;
+
+    if (!first.runs.empty()) {
+      blk.para.runs = first.runs;
+      for (auto& r : blk.para.runs) {
+        if (!r.isFormula) {
+          r.fontSizePt = snapFontPt(r.fontSizePt > 0.0 ? r.fontSizePt : first.fontSize,
+                                    heading, firstIsCaption, firstIsFootnote);
+          if (heading > 0) r.bold = true;
+          if (r.hexColor.empty() && !first.hexColor.empty()) r.hexColor = first.hexColor;
+        }
+      }
+    } else if (!first.text.empty()) {
+      blk.para.runs.push_back(
+          {first.text, paraFs, blk.para.bold, false, false, first.hexColor, false});
+    }
+
+    // Highlight standard Chinese "摘要：" / "关键词：" inline label in bold when leading an abstract.
+    if (heading == 0 && first.semanticLabel == "abstract") {
+      static const char* kLeadLabels[] = {"\xE6\x91\x98\xE8\xA6\x81\xEF\xBC\x9A", "摘要:",
+                                          "Abstract:"};
+      for (const char* lbl : kLeadLabels) {
+        const size_t n = std::strlen(lbl);
+        if (first.text.size() > n && first.text.compare(0, n, lbl) == 0 &&
+            (blk.para.runs.empty() || !blk.para.runs[0].isFormula)) {
+          blk.para.runs.clear();
+          blk.para.runs.push_back({first.text.substr(0, n), paraFs, true, false, false,
+                                   first.hexColor, false});
+          blk.para.runs.push_back({first.text.substr(n), paraFs, false, false, false,
+                                   first.hexColor, false});
+          break;
+        }
+      }
+    }
+
+    bool firstIndented = false;
+    const double firstIndentPx = first.box.x0 - bodyLeft;
+    const double emPx = std::max(10.0, lineH * 0.92);
+    if (heading == 0 && firstAlign == CellAlign::Left && !firstIsCaption) {
+      if (startsWithListMarker(first.text) || first.semanticLabel == "reference_content") {
+        const double indentCh =
+            (firstIndentPx > emPx * 0.8 && firstIndentPx < emPx * 4.5)
+                ? std::clamp(std::round((firstIndentPx / emPx) * 2.0) / 2.0, 1.5, 4.0)
+                : 2.0;
+        blk.para.leftIndentChars = indentCh;
+        blk.para.firstLineChars = -2.0;
+      } else if (firstIndentPx >= emPx * 1.15 && firstIndentPx <= emPx * 3.8) {
+        firstIndented = true;
+        const double chars = std::round((firstIndentPx / emPx) * 2.0) / 2.0;
+        blk.para.firstLineChars = std::clamp(chars, 1.5, 3.0);
+      }
+    }
+
+    RectD paraBox = first.box;
+    double curBottom = first.box.y1;
+    double lastLineRight = first.box.x1;
+    double curMinX = first.box.x0;
+    double curMaxX = first.box.x1;
+    int mergedLineCount = 1;
+    int fullWidthLines =
+        (first.box.x1 >= bodyRight - std::max(emPx * 2.2, bodyWidth * 0.11)) ? 1 : 0;
+    bool allSubsequentIndented = true;
+
+    const double maxMergeGap = std::max(lineH * 1.38, pageMedLineGap * 1.55);
+    const bool allowMerge =
+        (heading == 0 && firstAlign == CellAlign::Left && !firstIsCaption &&
+         first.semanticLabel != "reference_content");
+
+    if (allowMerge) {
+      for (size_t j = i + 1; j < lines.size(); ++j) {
+        if (used[j]) continue;
+        const TextLine& nxt = lines[j];
+        const double gapY = nxt.box.y0 - curBottom;
+        if (gapY > maxMergeGap) break;
+        if (gapY < -lineH * 0.45) continue;
+
+        // Do not cross a detected horizontal divider rule.
+        bool ruleBetween = false;
+        for (const auto& dr : dividerRules) {
+          if (dr.y > curBottom - 2.0 && dr.y < nxt.box.y0 + 2.0 &&
+              dr.x0 < curMaxX && dr.x1 > curMinX) {
+            ruleBetween = true;
+            break;
+          }
+        }
+        if (ruleBetween) break;
+
+        // Stop if previous line ended noticeably short of the right margin with sentence end.
+        // When the previous line did NOT end with sentence punctuation (e.g. a mid-sentence wrap
+        // before a wide English token), only break if it was truly super-short (< 40% of column)
+        // or followed by a genuine paragraph-sized vertical gap.
+        const bool prevEndedShort =
+            (lastLineRight < bodyRight - std::max(emPx * 2.4, bodyWidth * 0.13));
+        const bool prevSuperShort =
+            (lastLineRight < bodyLeft + bodyWidth * 0.40);
+        const bool wideGap = (gapY > std::max(lineH * 1.15, pageMedLineGap * 1.75));
+        if (prevEndedShort &&
+            (endsWithSentencePunct(blk.para.text) || prevSuperShort ||
+             (wideGap && lastLineRight < bodyRight - std::max(emPx * 4.0, bodyWidth * 0.22)))) {
+          break;
+        }
+
+        // Stop if next line begins a new first-line-indented paragraph.
+        const double nxtIndentPx = nxt.box.x0 - bodyLeft;
+        const bool nxtFirstIndented = (nxtIndentPx >= emPx * 1.15 && nxtIndentPx <= emPx * 3.8);
+        if (nxtFirstIndented &&
+            (mergedLineCount >= 2 || !firstIndented || endsWithSentencePunct(blk.para.text) ||
+             std::fabs(nxt.box.x0 - first.box.x0) > emPx * 0.8)) {
+          break;
+        }
+
+        const CellAlign nxtAlign = classifyAlign(nxt);
+        if (nxtAlign == CellAlign::Center || nxtAlign == CellAlign::Right) break;
+        if (detectHeading(nxt, nxtAlign) > 0) break;
+        if (startsWithListMarker(nxt.text)) break;
+        if (nxt.semanticLabel == "reference_content" || nxt.semanticLabel == "footnote" ||
+            nxt.semanticLabel == "vision_footnote") {
+          break;
+        }
+        if (isCaptionLine(nxt.text) && countCodepoints(nxt.text) <= 48) break;
+
+        const double refLeft = std::min(curMinX, bodyLeft);
+        if (std::fabs(nxt.box.x0 - refLeft) > emPx * 3.6 &&
+            std::fabs(nxt.box.x0 - curMinX) > emPx * 2.5) {
+          break;
+        }
+        if (std::fabs(nxt.fontSize - first.fontSize) > std::max(2.6, first.fontSize * 0.24)) break;
+        const bool curTailBold = !blk.para.runs.empty() ? blk.para.runs.back().bold : first.bold;
+        const bool nxtHeadBold = !nxt.runs.empty() ? nxt.runs.front().bold : nxt.bold;
+        if (nxtHeadBold != curTailBold) break;
+
+        TextLine nxtSnapped = nxt;
+        nxtSnapped.fontSize = paraFs;
+        for (auto& r : nxtSnapped.runs) {
+          if (!r.isFormula) r.fontSizePt = paraFs;
+        }
+        smartJoinParagraphText(blk.para.text, blk.para.runs, nxtSnapped, paraFs);
+        paraBox = rectUnion(paraBox, nxt.box);
+        curBottom = std::max(curBottom, nxt.box.y1);
+        lastLineRight = nxt.box.x1;
+        curMinX = std::min(curMinX, nxt.box.x0);
+        curMaxX = std::max(curMaxX, nxt.box.x1);
+        ++mergedLineCount;
+        if (nxt.box.x1 >= bodyRight - std::max(emPx * 2.2, bodyWidth * 0.11)) {
+          ++fullWidthLines;
+        }
+        if (nxtIndentPx < emPx * 1.15) allSubsequentIndented = false;
+        used[j] = 1;
+      }
+    }
+
+    if (firstIndented && mergedLineCount >= 2 && allSubsequentIndented) {
+      blk.para.leftIndentChars = blk.para.firstLineChars;
+      blk.para.firstLineChars = 0.0;
+    }
+
+    if (heading == 0 && firstAlign == CellAlign::Left && !firstIsCaption &&
+        mergedLineCount >= 2 && fullWidthLines >= 1) {
+      blk.para.justify = true;
+    }
+
+    outItems.push_back({paraBox.y0, paraBox.x0, paraBox, std::move(blk), first.readingOrder});
+  }
+
+  // Attach each horizontal divider rule to at most ONE paragraph: the closest paragraph sitting
+  // directly above the rule (preventing a rule under a subtitle from duplicating on the title).
+  for (const auto& dr : dividerRules) {
+    int bestIdx = -1;
+    double bestGap = 1e18;
+    for (size_t k = baseOutIdx; k < outItems.size(); ++k) {
+      const auto& it = outItems[k];
+      if (it.block.kind != DocBlock::Kind::Paragraph) continue;
+      if (dr.x0 >= it.box.x1 + 80.0 || dr.x1 <= it.box.x0 - 80.0) continue;
+      const double gap = dr.y - it.box.y1;
+      const double maxGap = std::max(36.0, std::min(120.0, it.box.h() * 2.0));
+      if (gap >= -4.0 && gap <= maxGap && gap < bestGap) {
+        bestGap = gap;
+        bestIdx = static_cast<int>(k);
+      }
+    }
+    if (bestIdx >= 0) {
+      auto& para = outItems[static_cast<size_t>(bestIdx)].block.para;
+      if (para.bottomBorderHex.empty()) {
+        para.bottomBorderHex = dr.hexColor;
+        para.bottomBorderPt = std::clamp(dr.thicknessPx * 0.55, 0.75, 3.0);
+      }
+    }
+  }
+}
+
+// Validates a recognized raster table so degenerate empty / 1-column chart-grid artifacts
+// never overwrite charts, diagrams, or body text.
+bool isValidScannedTable(const TableResult& t) {
+  if (t.grid.size() < 2) return false;
+  size_t maxCols = 0;
+  int nonEmptyCells = 0;
+  size_t totalChars = 0;
+  for (const auto& row : t.grid) {
+    maxCols = std::max(maxCols, row.size());
+    for (const auto& cell : row) {
+      const std::string trimmed = trimUtf8(cell);
+      if (!trimmed.empty()) {
+        ++nonEmptyCells;
+        totalChars += countCodepoints(trimmed);
+      }
+    }
+  }
+  if (maxCols < 2 && nonEmptyCells < 3) return false;
+  if (nonEmptyCells < 2 || totalChars < 2) return false;
+  return true;
+}
+
+// Verified whole-page orientation correction (0/90/180/270 deg) for scanned pages.
+int verifyAndCorrectPageOrientation(cv::Mat& pageBgr, ClsModel* docOriModel,
+                                    OcrPipeline* ocrPipe, const std::atomic<bool>* cancel) {
+  if (pageBgr.empty()) return 0;
+  int cwFix = 0;
   if (docOriModel) {
     try {
       const auto [oriLbl, oriScore] = docOriModel->classifyWithScore(pageBgr);
-      if (oriScore >= 0.80) {
-        if (oriLbl == "90") {
-          cv::Mat rot;
-          cv::rotate(pageBgr, rot, cv::ROTATE_90_COUNTERCLOCKWISE);
-          pageBgr = std::move(rot);
-        } else if (oriLbl == "180") {
-          cv::Mat rot;
-          cv::rotate(pageBgr, rot, cv::ROTATE_180);
-          pageBgr = std::move(rot);
-        } else if (oriLbl == "270") {
-          cv::Mat rot;
-          cv::rotate(pageBgr, rot, cv::ROTATE_90_CLOCKWISE);
-          pageBgr = std::move(rot);
+      const int predAngle = std::atoi(oriLbl.c_str());
+      const int candFix = (predAngle == 90 || predAngle == 180 || predAngle == 270)
+                              ? ((360 - predAngle) % 360)
+                              : 0;
+      if (candFix != 0 && oriScore >= 0.80) {
+        bool confirmed = (oriScore >= 0.96);
+        if (!confirmed && ocrPipe) {
+          const cv::Mat probe = orientation::downscaleToLongSide(pageBgr, 1280);
+          orientation::Config cfg;
+          cfg.recSampleK = 6;
+          auto detFn = [&](const cv::Mat& img, std::vector<double>* sc) {
+            return ocrPipe->detectOnly(img, sc, cancel, /*keepDetLoaded=*/true);
+          };
+          auto recFn = [&](const std::vector<cv::Mat>& crops) {
+            return ocrPipe->recognizeCrops(crops, cancel, /*deferRelease=*/true);
+          };
+          const double cOrig = orientation::recConfidence(probe, 0, detFn, recFn, cfg, cancel);
+          const double cRot = orientation::recConfidence(probe, candFix, detFn, recFn, cfg, cancel);
+          confirmed = (cRot >= 0.0 && (cOrig < 0.0 || cRot >= cOrig + 0.05));
         }
+        if (confirmed) cwFix = candFix;
       }
+    } catch (const Cancelled&) {
+      throw;
+    } catch (...) {
+    }
+  } else if (ocrPipe) {
+    try {
+      orientation::Config cfg;
+      cfg.probeMaxSide = 1280;
+      auto detFn = [&](const cv::Mat& img, std::vector<double>* sc) {
+        return ocrPipe->detectOnly(img, sc, cancel, /*keepDetLoaded=*/true);
+      };
+      auto recFn = [&](const std::vector<cv::Mat>& crops) {
+        return ocrPipe->recognizeCrops(crops, cancel, /*deferRelease=*/true);
+      };
+      const auto dec = orientation::decideOrientation(pageBgr, detFn, recFn, cfg, cancel);
+      cwFix = dec.degrees;
+    } catch (const Cancelled&) {
+      throw;
     } catch (...) {
     }
   }
+  if (cwFix == 90 || cwFix == 180 || cwFix == 270) {
+    pageBgr = orientation::rotateMat(pageBgr, cwFix);
+    return cwFix;
+  }
+  return 0;
+}
 
-  // 0b) Optional neural document geometric unwarping (UVDoc) when clear perspective
-  //     skew/curvature is detected on photographed pages.
+struct RasterPageResult {
+  std::vector<PageBlockItem> items;
+  double pageW = 0.0;
+  double pageH = 0.0;
+  RectD contentBox{};
+  bool hasContentBox = false;
+  bool hadStandalonePageNum = false;
+  std::vector<std::string> topMarginTexts;
+  std::vector<std::string> botMarginTexts;
+};
+
+RasterPageResult processRasterPage(
+    const cv::Mat& pageBgrIn, const DocConvertOptions& opt, OcrPipeline* ocrPipe,
+    ClsModel* docOriModel, LayoutDetModel* layoutModel,
+    const std::function<FormulaRecModel*()>& getLazyFormulaModel,
+    const std::function<mineru::VlmEngine*()>& getLazyVlmChartEngine,
+    const std::function<Recognizer*()>& getLazyTableRec,
+    bool preferDeepLearning, const std::atomic<bool>* cancel) {
+  RasterPageResult pageRes;
+  if (pageBgrIn.empty()) return pageRes;
+  const double effDpi = (opt.renderDpi >= 72 && opt.renderDpi <= 600) ? opt.renderDpi : 240.0;
+
+  // -------------------------------------------------------------------------
+  // Stage 0: Verified orientation + geometric alignment (visualBgr) +
+  //          illumination/noise normalization (illuBgr)
+  // -------------------------------------------------------------------------
+  cv::Mat visualBgr = pageBgrIn.clone();
+  verifyAndCorrectPageOrientation(visualBgr, docOriModel, ocrPipe, cancel);
+  neutralizeDarkScanBorders(visualBgr);
+
   if (preferDeepLearning && hasNeuralUnwarpModel()) {
     std::array<cv::Point2f, 4> quad;
-    if (preprocess_detail::probePerspectiveQuad(pageBgr, &quad)) {
+    if (preprocess_detail::probePerspectiveQuad(visualBgr, &quad)) {
       cv::Mat unwarped;
-      if (tryNeuralUnwarp(pageBgr, unwarped) && !unwarped.empty()) {
-        pageBgr = std::move(unwarped);
+      if (tryNeuralUnwarp(visualBgr, unwarped) && !unwarped.empty()) {
+        visualBgr = std::move(unwarped);
       }
     }
   }
+  visualBgr = preprocess_detail::maybeDeskew(visualBgr, nullptr);
 
-  const int W = pageBgr.cols;
-  const int H = pageBgr.rows;
+  cv::Mat illuBgr = visualBgr.clone();
+  illuBgr = preprocess_detail::maybeNormalizeScannedPage(illuBgr, nullptr);
+  illuBgr = preprocess_detail::maybeDenoiseSpeckle(illuBgr, nullptr);
+  illuBgr = preprocess_detail::maybeBoostFadedInk(illuBgr, nullptr);
 
-  // 1) Full 25-class layout & reading-order detection (PP-DocLayoutV4 / PP-DocLayout_plus-L).
+  const int W = visualBgr.cols;
+  const int H = visualBgr.rows;
+  pageRes.pageW = static_cast<double>(W);
+  pageRes.pageH = static_cast<double>(H);
+
+  // -------------------------------------------------------------------------
+  // Stage 1: Full 25-class PP-DocLayoutV4 detection + Cross-Class Conflict Resolution
+  // -------------------------------------------------------------------------
   struct OrderedRect {
     RectD rect;
     double score = 0.0;
@@ -2196,54 +3588,73 @@ void processRasterPage(const cv::Mat& pageBgrIn, const DocConvertOptions& opt,
   };
   std::vector<OrderedRect> tableRegions;
   std::vector<OrderedRect> formulaRegions;
+  std::vector<OrderedRect> formulaNumberRegions;
   std::vector<OrderedRect> layoutGraphicRegions;
   std::vector<OrderedRect> semanticTextRegions;
-  std::vector<RectD> excludedRegions;  // headers, footers, page numbers, seals
+  std::vector<OrderedRect> marginHeaderRegions;
+  std::vector<OrderedRect> marginFooterRegions;
+  std::vector<RectD> sealRegions;
+  std::vector<RectD> strictExcludedRegions;  // header_image, footer_image, confirmed page number
   bool usedLayoutModel = false;
+
   if (layoutModel) {
     try {
-      auto regions = layoutModel->detect(pageBgr, 0.35);
+      StageTimer lt("run_layout");
+      auto regions = layoutModel->detect(illuBgr, 0.35);
       usedLayoutModel = true;
       std::vector<OrderedRect> candTables, candFormulas, candGraphics, candTexts;
+      std::vector<OrderedRect> candHeaders, candFooters, candNumbers;
+
       for (const auto& reg : regions) {
         RectD r = {std::clamp(reg.box.x1, 0.0, static_cast<double>(W)),
                    std::clamp(reg.box.y1, 0.0, static_cast<double>(H)),
                    std::clamp(reg.box.x2, 0.0, static_cast<double>(W)),
                    std::clamp(reg.box.y2, 0.0, static_cast<double>(H))};
-        if (r.w() < 16.0 || r.h() < 12.0) continue;
+        if (r.w() < 12.0 || r.h() < 10.0) continue;
         OrderedRect oreg{r, reg.score, reg.readingOrder, reg.label};
-        if (reg.label == "table" && reg.score >= 0.45 && r.w() >= 24.0 && r.h() >= 20.0) {
+        if (reg.label == "table" && reg.score >= 0.42 && r.w() >= 24.0 && r.h() >= 20.0) {
           candTables.push_back(std::move(oreg));
         } else if ((reg.label == "display_formula" || reg.label == "inline_formula") &&
-                   reg.score >= 0.40) {
+                   reg.score >= 0.38) {
           candFormulas.push_back(std::move(oreg));
-        } else if ((reg.label == "chart" || reg.label == "image") && reg.score >= 0.45) {
+        } else if (reg.label == "formula_number" && reg.score >= 0.38) {
+          formulaNumberRegions.push_back(std::move(oreg));
+        } else if ((reg.label == "chart" || reg.label == "image") && reg.score >= 0.42) {
           if (!(r.w() > W * 0.95 && r.h() > H * 0.92)) {
             candGraphics.push_back(std::move(oreg));
           }
-        } else if ((reg.label == "header" || reg.label == "footer" ||
-                    reg.label == "header_image" || reg.label == "footer_image" ||
-                    reg.label == "number" || reg.label == "seal" ||
-                    reg.label == "formula_number") &&
-                   reg.score >= 0.45) {
-          excludedRegions.push_back(r);
+        } else if (reg.label == "header" && reg.score >= 0.42) {
+          candHeaders.push_back(std::move(oreg));
+        } else if (reg.label == "footer" && reg.score >= 0.42) {
+          candFooters.push_back(std::move(oreg));
+        } else if (reg.label == "number" && reg.score >= 0.45) {
+          candNumbers.push_back(std::move(oreg));
+        } else if (reg.label == "seal" && reg.score >= 0.45) {
+          sealRegions.push_back(r);
+        } else if ((reg.label == "header_image" || reg.label == "footer_image") &&
+                   reg.score >= 0.50) {
+          strictExcludedRegions.push_back(r);
         } else if ((reg.label == "doc_title" || reg.label == "paragraph_title" ||
                     reg.label == "figure_title" || reg.label == "text" ||
                     reg.label == "abstract" || reg.label == "content" ||
-                    reg.label == "reference_content" || reg.label == "footnote" ||
-                    reg.label == "aside_text" || reg.label == "vertical_text") &&
-                   reg.score >= 0.40) {
+                    reg.label == "reference" || reg.label == "reference_content" ||
+                    reg.label == "footnote" || reg.label == "vision_footnote" ||
+                    reg.label == "aside_text" || reg.label == "algorithm" ||
+                    reg.label == "vertical_text") &&
+                   reg.score >= 0.38) {
           candTexts.push_back(std::move(oreg));
         }
       }
+
       auto nmsPush = [](std::vector<OrderedRect>& cands, std::vector<OrderedRect>& dst) {
         std::sort(cands.begin(), cands.end(),
                   [](const OrderedRect& a, const OrderedRect& b) { return a.score > b.score; });
         for (auto& kv : cands) {
           bool dup = false;
           for (const auto& ex : dst) {
-            if (rectOverlapRatio(kv.rect, ex.rect) > 0.55 ||
-                rectOverlapRatio(ex.rect, kv.rect) > 0.55) {
+            const double o1 = rectOverlapRatio(kv.rect, ex.rect);
+            const double o2 = rectOverlapRatio(ex.rect, kv.rect);
+            if (o1 > 0.55 || o2 > 0.55) {
               dup = true;
               break;
             }
@@ -2251,42 +3662,143 @@ void processRasterPage(const cv::Mat& pageBgrIn, const DocConvertOptions& opt,
           if (!dup) dst.push_back(std::move(kv));
         }
       };
-      nmsPush(candTables, tableRegions);
+
+      // Cross-class table vs chart/image arbitration: never let a weaker table box eat a chart!
+      std::vector<OrderedRect> filteredTables;
+      for (auto& tb : candTables) {
+        bool beatenByGraphic = false;
+        for (const auto& gr : candGraphics) {
+          if ((rectOverlapRatio(tb.rect, gr.rect) > 0.50 ||
+               rectOverlapRatio(gr.rect, tb.rect) > 0.50) &&
+              gr.score >= tb.score - 0.05) {
+            beatenByGraphic = true;
+            break;
+          }
+        }
+        if (!beatenByGraphic) filteredTables.push_back(std::move(tb));
+      }
+      nmsPush(filteredTables, tableRegions);
       nmsPush(candFormulas, formulaRegions);
       nmsPush(candGraphics, layoutGraphicRegions);
-      nmsPush(candTexts, semanticTextRegions);
-      auto sortOrdered = [](std::vector<OrderedRect>& v) {
-        std::sort(v.begin(), v.end(), [](const OrderedRect& a, const OrderedRect& b) {
-          if (a.readingOrder >= 0 && b.readingOrder >= 0 && a.readingOrder != b.readingOrder) {
-            return a.readingOrder < b.readingOrder;
+
+      // Resolve `number` boxes: only exclude genuine top/bottom margin page numbers.
+      for (const auto& nb : candNumbers) {
+        const double ny = nb.rect.cy() / static_cast<double>(H);
+        if ((ny < 0.11 || ny > 0.89) && nb.rect.w() < W * 0.35) {
+          strictExcludedRegions.push_back(nb.rect);
+          pageRes.hadStandalonePageNum = true;
+        }
+      }
+
+      // Resolve `header` / `footer` conservatively: NEVER drop a large/prominent Page 1 title
+      // or substantive text just because DocLayout labeled it `header`! Promote headers that
+      // overlap a doc_title/paragraph_title or sit prominently at top of page with tall height.
+      for (auto& hb : candHeaders) {
+        bool overlapsTitle = false;
+        for (const auto& tx : candTexts) {
+          if ((tx.label == "doc_title" || tx.label == "paragraph_title") &&
+              (rectOverlapRatio(hb.rect, tx.rect) > 0.45 ||
+               rectOverlapRatio(tx.rect, hb.rect) > 0.45)) {
+            overlapsTitle = true;
+            break;
           }
-          if (std::fabs(a.rect.y0 - b.rect.y0) > 16.0) return a.rect.y0 < b.rect.y0;
-          return a.rect.x0 < b.rect.x0;
-        });
+        }
+        if (overlapsTitle) continue;  // let the overlapping doc_title/paragraph_title keep it
+        const double relH = hb.rect.h() / static_cast<double>(H);
+        const double ny = hb.rect.cy() / static_cast<double>(H);
+        // Tall top box (>= 2.1% of page height) or below 8% margin is very likely a real title/subtitle.
+        if (relH >= 0.021 || ny >= 0.085) {
+          OrderedRect promoted = hb;
+          promoted.label = (relH >= 0.022) ? "doc_title" : "text";
+          candTexts.push_back(std::move(promoted));
+        } else {
+          marginHeaderRegions.push_back(std::move(hb));
+        }
+      }
+      for (auto& fb : candFooters) {
+        const double ny = fb.rect.cy() / static_cast<double>(H);
+        if (ny <= 0.90) {
+          OrderedRect promoted = fb;
+          promoted.label = "footnote";
+          candTexts.push_back(std::move(promoted));
+        } else {
+          marginFooterRegions.push_back(std::move(fb));
+        }
+      }
+
+      // Cross-class text NMS: prioritize more specific labels (doc_title > paragraph_title >
+      // abstract > figure_title > reference_content > text > vision_footnote) while avoiding
+      // letting a small fragment (e.g. "摘要：") suppress an enclosing abstract box.
+      auto textPriority = [](const std::string& lbl) -> int {
+        if (lbl == "doc_title") return 7;
+        if (lbl == "abstract") return 6;
+        if (lbl == "paragraph_title") return 5;
+        if (lbl == "figure_title") return 4;
+        if (lbl == "reference_content") return 4;
+        if (lbl == "text" || lbl == "content" || lbl == "algorithm") return 3;
+        if (lbl == "footnote" || lbl == "aside_text") return 2;
+        if (lbl == "reference") return 1;  // prefer finer reference_content children over container
+        return 1;
       };
-      sortOrdered(tableRegions);
-      sortOrdered(formulaRegions);
-      sortOrdered(layoutGraphicRegions);
-      sortOrdered(semanticTextRegions);
+      std::sort(candTexts.begin(), candTexts.end(),
+                [&](const OrderedRect& a, const OrderedRect& b) {
+                  const int pa = textPriority(a.label), pb = textPriority(b.label);
+                  if (std::fabs(a.score - b.score) > 0.25) return a.score > b.score;
+                  if (pa != pb) return pa > pb;
+                  return a.score > b.score;
+                });
+      for (auto& kv : candTexts) {
+        // Keep finer reference_content lines rather than enclosing `reference` container.
+        if (kv.label == "reference") {
+          bool hasChildren = false;
+          for (const auto& other : candTexts) {
+            if (other.label == "reference_content" && rectOverlapRatio(other.rect, kv.rect) > 0.50) {
+              hasChildren = true;
+              break;
+            }
+          }
+          if (hasChildren) continue;
+        }
+        bool dup = false;
+        for (const auto& ex : semanticTextRegions) {
+          const double oIn = rectOverlapRatio(kv.rect, ex.rect);
+          const double oEx = rectOverlapRatio(ex.rect, kv.rect);
+          if (oIn > 0.60 && oEx > 0.60) {
+            dup = true;
+            break;
+          }
+          // Avoid tiny overlapping paragraph_title ("摘要：") colliding with abstract.
+          if (kv.label == "paragraph_title" && ex.label == "abstract" && oIn > 0.60) {
+            dup = true;
+            break;
+          }
+        }
+        if (!dup) semanticTextRegions.push_back(std::move(kv));
+      }
     } catch (...) {
       usedLayoutModel = false;
       tableRegions.clear();
       formulaRegions.clear();
+      formulaNumberRegions.clear();
       layoutGraphicRegions.clear();
       semanticTextRegions.clear();
-      excludedRegions.clear();
+      marginHeaderRegions.clear();
+      marginFooterRegions.clear();
+      sealRegions.clear();
+      strictExcludedRegions.clear();
     }
   }
 
-  // Morphological fallback when layout model is unavailable or detected no tables
+  // Safe morphological table fallback ONLY when layout model is absent, OR as a strict
+  // safety net outside all detected chart/image/formula regions (requiring >= 3x3 closed grid).
   if (tableRegions.empty()) {
     cv::Mat gray, bin;
-    cv::cvtColor(pageBgr, gray, cv::COLOR_BGR2GRAY);
+    cv::cvtColor(illuBgr, gray, cv::COLOR_BGR2GRAY);
     cv::adaptiveThreshold(~gray, bin, 255, cv::ADAPTIVE_THRESH_MEAN_C, cv::THRESH_BINARY, 15, -6);
     cv::Mat hLines = bin.clone();
     cv::Mat vLines = bin.clone();
-    const int hSize = std::max(25, W / 22);
-    const int vSize = std::max(25, H / 28);
+    const int hSize = std::max(30, W / 18);
+    const int vSize = std::max(30, H / 24);
     cv::Mat hKern = cv::getStructuringElement(cv::MORPH_RECT, cv::Size(hSize, 1));
     cv::Mat vKern = cv::getStructuringElement(cv::MORPH_RECT, cv::Size(1, vSize));
     cv::erode(hLines, hLines, hKern);
@@ -2303,29 +3815,79 @@ void processRasterPage(const cv::Mat& pageBgrIn, const DocConvertOptions& opt,
     cv::findContours(gridMask, contours, cv::RETR_EXTERNAL, cv::CHAIN_APPROX_SIMPLE);
     for (const auto& cnt : contours) {
       const cv::Rect rc = cv::boundingRect(cnt);
-      if (rc.width < W * 0.25 || rc.height < 60) continue;
-      const int jointCount = cv::countNonZero(joints(rc));
-      if (jointCount < 6) continue;
-      tableRegions.push_back({{static_cast<double>(rc.x), static_cast<double>(rc.y),
-                               static_cast<double>(rc.x + rc.width),
-                               static_cast<double>(rc.y + rc.height)},
-                              1.0, -1, "table"});
+      if (rc.width < W * 0.25 || rc.height < 64) continue;
+      const int minJoints = usedLayoutModel ? 9 : 6;
+      if (cv::countNonZero(joints(rc)) < minJoints) continue;
+      const RectD candR = {static_cast<double>(rc.x), static_cast<double>(rc.y),
+                           static_cast<double>(rc.x + rc.width),
+                           static_cast<double>(rc.y + rc.height)};
+      bool hitsGraphicOrFormula = false;
+      for (const auto& gr : layoutGraphicRegions) {
+        if (rectOverlapRatio(candR, gr.rect) > 0.20 || rectOverlapRatio(gr.rect, candR) > 0.20) {
+          hitsGraphicOrFormula = true;
+          break;
+        }
+      }
+      if (!hitsGraphicOrFormula) {
+        for (const auto& fr : formulaRegions) {
+          if (rectOverlapRatio(fr.rect, candR) > 0.30) {
+            hitsGraphicOrFormula = true;
+            break;
+          }
+        }
+      }
+      if (!hitsGraphicOrFormula) {
+        tableRegions.push_back({candR, 0.80, -1, "table"});
+      }
     }
-    std::sort(tableRegions.begin(), tableRegions.end(),
-              [](const OrderedRect& a, const OrderedRect& b) {
-                if (std::fabs(a.rect.y0 - b.rect.y0) > 16.0) return a.rect.y0 < b.rect.y0;
-                return a.rect.x0 < b.rect.x0;
-              });
   }
 
-  // Run reusable Recognizer directly in memory via runMat (zero temporary disk files or reloads).
+  // -------------------------------------------------------------------------
+  // Stage 2: Build interference-cleaned OCR stream (ocrBgr) preserving chart/image colors
+  // -------------------------------------------------------------------------
+  cv::Mat ocrBgr = illuBgr.clone();
+  {
+    PreprocessInfo pi{};
+    ocrBgr = preprocess_detail::maybeRemoveDiagonalWatermark(ocrBgr, &pi);
+    ocrBgr = preprocess_detail::maybeRemoveWatermark(ocrBgr, &pi);
+    ocrBgr = preprocess_detail::maybeRemoveRedStamp(ocrBgr, &pi);
+    ocrBgr = preprocess_detail::maybeRemoveColoredOverlays(ocrBgr, &pi);
+    // Clean any PP-DocLayoutV4-detected seal boxes on ocrBgr so underlying text is readable.
+    for (const auto& sr : sealRegions) {
+      const int sx0 = std::clamp(static_cast<int>(std::floor(sr.x0)) - 8, 0, W - 1);
+      const int sy0 = std::clamp(static_cast<int>(std::floor(sr.y0)) - 8, 0, H - 1);
+      const int sx1 = std::clamp(static_cast<int>(std::ceil(sr.x1)) + 8, sx0 + 1, W);
+      const int sy1 = std::clamp(static_cast<int>(std::ceil(sr.y1)) + 8, sy0 + 1, H);
+      cv::Rect roi(sx0, sy0, sx1 - sx0, sy1 - sy0);
+      if (roi.width >= 32 && roi.height >= 32) {
+        cv::Mat patch = ocrBgr(roi).clone();
+        if (editor_detail::detectAndCleanChromaStamps(patch, /*probeOnly=*/false)) {
+          patch.copyTo(ocrBgr(roi));
+        }
+      }
+    }
+    // Restore untouched illuBgr inside chart/image boxes so colors are never degraded.
+    for (const auto& gr : layoutGraphicRegions) {
+      const int gx0 = std::clamp(static_cast<int>(std::floor(gr.rect.x0)), 0, W - 1);
+      const int gy0 = std::clamp(static_cast<int>(std::floor(gr.rect.y0)), 0, H - 1);
+      const int gx1 = std::clamp(static_cast<int>(std::ceil(gr.rect.x1)), gx0 + 1, W);
+      const int gy1 = std::clamp(static_cast<int>(std::ceil(gr.rect.y1)), gy0 + 1, H);
+      illuBgr(cv::Rect(gx0, gy0, gx1 - gx0, gy1 - gy0))
+          .copyTo(ocrBgr(cv::Rect(gx0, gy0, gx1 - gx0, gy1 - gy0)));
+    }
+  }
+
+  // -------------------------------------------------------------------------
+  // Stage 3: Table Recognition (PDF-mode runMat + Sanity Validator + Border/Fill Style)
+  // -------------------------------------------------------------------------
   std::vector<RectD> confirmedTableRects;
-  if (!tableRegions.empty() && tableRec) {
-    for (const OrderedRect& oreg : tableRegions) {
+  if (!tableRegions.empty() && getLazyTableRec) {
+    Recognizer* tableRec = getLazyTableRec();
+    if (tableRec) for (const OrderedRect& oreg : tableRegions) {
       const RectD& trc = oreg.rect;
       if (cancel && cancel->load()) throw Cancelled();
-      const int padX = 10;
-      const int padY = 10;
+      const int padX = 12;
+      const int padY = 12;
       const int x0 = std::max(0, static_cast<int>(std::floor(trc.x0)) - padX);
       const int y0 = std::max(0, static_cast<int>(std::floor(trc.y0)) - padY);
       const int x1 = std::min(W, static_cast<int>(std::ceil(trc.x1)) + padX);
@@ -2333,79 +3895,42 @@ void processRasterPage(const cv::Mat& pageBgrIn, const DocConvertOptions& opt,
       if (x1 - x0 < 32 || y1 - y0 < 24) continue;
       const RectD paddedRect = {static_cast<double>(x0), static_cast<double>(y0),
                                 static_cast<double>(x1), static_cast<double>(y1)};
-      cv::Mat crop = pageBgr(cv::Rect(x0, y0, x1 - x0, y1 - y0)).clone();
+      cv::Mat ocrCrop = ocrBgr(cv::Rect(x0, y0, x1 - x0, y1 - y0)).clone();
+      cv::Mat visCrop = visualBgr(cv::Rect(x0, y0, x1 - x0, y1 - y0));
       try {
-        auto tables = tableRec->runMat(crop, nullptr, cancel);
+        auto tables = tableRec->runMat(ocrCrop, nullptr, cancel, /*isPdfPage=*/true);
         bool anyAdded = false;
         for (auto& t : tables) {
-          if (t.grid.empty()) continue;
+          if (!isValidScannedTable(t)) continue;
           DocBlock blk;
           blk.kind = DocBlock::Kind::Table;
+          TableBorderStyle bStyle = TableBorderStyle::FullGrid;
+          std::string hdrFill;
+          detectRasterTableStyle(visCrop, t.tableCls, t.rowPx, &bStyle, &hdrFill);
+          blk.table.borderStyle = bStyle;
+          blk.table.headerFillHex = std::move(hdrFill);
           blk.table.grid = std::move(t.grid);
           blk.table.spans = std::move(t.spans);
           blk.table.aligns = std::move(t.aligns);
           blk.table.colPx = std::move(t.colPx);
           blk.table.rowPx = std::move(t.rowPx);
-          outItems.push_back({paddedRect.y0, paddedRect.x0, paddedRect, std::move(blk),
-                              oreg.readingOrder});
+          const double tblFrac = paddedRect.w() / std::max(1.0, static_cast<double>(W));
+          blk.table.widthRatio = (tblFrac >= 0.72) ? 1.0 : std::clamp(tblFrac / 0.78, 0.58, 1.0);
+          pageRes.items.push_back({paddedRect.y0, paddedRect.x0, paddedRect, std::move(blk),
+                                   oreg.readingOrder});
           anyAdded = true;
         }
         if (anyAdded) confirmedTableRects.push_back(paddedRect);
       } catch (const Cancelled&) {
         throw;
       } catch (...) {
-        // Unrecognized grid region remains eligible for OCR/image fallback below.
       }
     }
   }
 
-  // 1b) Neural Formula Recognition (PP-FormulaNet_plus-M -> native Word OMML equations)
-  std::vector<RectD> consumedFormulaRects;
-  for (const OrderedRect& freg : formulaRegions) {
-    if (cancel && cancel->load()) throw Cancelled();
-    const RectD& fr = freg.rect;
-    bool inTable = false;
-    for (const auto& trc : confirmedTableRects) {
-      if (rectOverlapRatio(fr, trc) > 0.35) {
-        inTable = true;
-        break;
-      }
-    }
-    if (inTable) continue;
-    const int pad = 4;
-    const int x0 = std::clamp(static_cast<int>(std::floor(fr.x0)) - pad, 0, W - 1);
-    const int y0 = std::clamp(static_cast<int>(std::floor(fr.y0)) - pad, 0, H - 1);
-    const int x1 = std::clamp(static_cast<int>(std::ceil(fr.x1)) + pad, x0 + 1, W);
-    const int y1 = std::clamp(static_cast<int>(std::ceil(fr.y1)) + pad, y0 + 1, H);
-    if (x1 - x0 < 12 || y1 - y0 < 10) continue;
-    cv::Mat crop = pageBgr(cv::Rect(x0, y0, x1 - x0, y1 - y0)).clone();
-
-    std::string latex;
-    if (formulaModel) {
-      try {
-        latex = formulaModel->recognize(crop);
-      } catch (...) {
-        latex.clear();
-      }
-    }
-    const double widthIn = std::clamp((fr.w() / static_cast<double>(W)) * 6.0, 0.8, 5.8);
-    const double heightIn =
-        std::clamp(widthIn * (static_cast<double>(crop.rows) / std::max(1.0, static_cast<double>(crop.cols))),
-                   0.3, 2.5);
-    DocBlock blk;
-    blk.kind = DocBlock::Kind::Formula;
-    blk.formula.latex = std::move(latex);
-    blk.formula.display = (freg.label != "inline_formula");
-    blk.formula.widthIn = widthIn;
-    blk.formula.heightIn = heightIn;
-    encodeMatToPng(crop, blk.formula.fallbackPng);
-    outItems.push_back({fr.y0, fr.x0, fr, std::move(blk), freg.readingOrder});
-    consumedFormulaRects.push_back(fr);
-  }
-
-  // 2) Graphic / chart regions outside confirmed tables:
-  //    Use PP-DocLayoutV4 chart/image boxes when available (avoids turning colored headers
-  //    or red seals into images); fall back to HSV saturation grouping only without layout model.
+  // -------------------------------------------------------------------------
+  // Stage 4: Graphic / Chart Regions outside confirmed tables
+  // -------------------------------------------------------------------------
   std::vector<OrderedRect> graphicRegions;
   if (usedLayoutModel) {
     for (const auto& oreg : layoutGraphicRegions) {
@@ -2420,7 +3945,7 @@ void processRasterPage(const cv::Mat& pageBgrIn, const DocConvertOptions& opt,
     }
   } else {
     cv::Mat hsv, satMask;
-    cv::cvtColor(pageBgr, hsv, cv::COLOR_BGR2HSV);
+    cv::cvtColor(visualBgr, hsv, cv::COLOR_BGR2HSV);
     cv::inRange(hsv, cv::Scalar(0, 48, 40), cv::Scalar(180, 255, 245), satMask);
     for (const auto& trc : confirmedTableRects) {
       cv::Rect rc(static_cast<int>(trc.x0), static_cast<int>(trc.y0),
@@ -2431,9 +3956,8 @@ void processRasterPage(const cv::Mat& pageBgrIn, const DocConvertOptions& opt,
     }
     const int dilX = std::max(18, W / 28);
     const int dilY = std::max(14, H / 36);
-    cv::Mat kDil = cv::getStructuringElement(cv::MORPH_RECT, cv::Size(dilX, dilY));
     cv::Mat grouped;
-    cv::dilate(satMask, grouped, kDil);
+    cv::dilate(satMask, grouped, cv::getStructuringElement(cv::MORPH_RECT, cv::Size(dilX, dilY)));
     std::vector<std::vector<cv::Point>> contours;
     cv::findContours(grouped, contours, cv::RETR_EXTERNAL, cv::CHAIN_APPROX_SIMPLE);
     std::vector<RectD> rawG;
@@ -2452,104 +3976,402 @@ void processRasterPage(const cv::Mat& pageBgrIn, const DocConvertOptions& opt,
     for (const auto& gr : rawG) graphicRegions.push_back({gr, 1.0, -1, "chart"});
   }
 
-  // 3) Run local OCR (with neural textline orientation) to recover body text & chart labels
+  // -------------------------------------------------------------------------
+  // Stage 5: High-Accuracy Multi-Worker OCR Pipeline (OcrPipeline with 2D Tiling,
+  //          Low-Conf Super-Res Refinement, TextlineOri & HighAccRec Escalation)
+  // -------------------------------------------------------------------------
   std::vector<TextLine> ocrLines;
-  if (detModel && recModel) {
-    std::vector<double> detScores;
-    auto polys = detModel->run(pageBgr, &detScores, false);
-    std::vector<cv::Mat> crops;
-    std::vector<RectD> boxes;
-    crops.reserve(polys.size());
-    boxes.reserve(polys.size());
-    for (const auto& poly : polys) {
-      cv::Rect rc = cv::boundingRect(poly);
-      rc &= cv::Rect(0, 0, W, H);
-      if (rc.width < 4 || rc.height < 6) continue;
-      const RectD rb = {static_cast<double>(rc.x), static_cast<double>(rc.y),
-                        static_cast<double>(rc.x + rc.width),
-                        static_cast<double>(rc.y + rc.height)};
+  if (ocrPipe) {
+    // Mask confirmed table interiors to paper-white before whole-page body OCR so DBNet
+    // doesn't waste time detecting & recognizing hundreds of already-extracted table cells.
+    cv::Mat ocrMasked = ocrBgr.clone();
+    for (const auto& trc : confirmedTableRects) {
+      const int tx0 = std::clamp(static_cast<int>(std::floor(trc.x0)) + 2, 0, W);
+      const int ty0 = std::clamp(static_cast<int>(std::floor(trc.y0)) + 2, 0, H);
+      const int tx1 = std::clamp(static_cast<int>(std::ceil(trc.x1)) - 2, tx0, W);
+      const int ty1 = std::clamp(static_cast<int>(std::ceil(trc.y1)) - 2, ty0, H);
+      if (tx1 > tx0 && ty1 > ty0) {
+        ocrMasked(cv::Rect(tx0, ty0, tx1 - tx0, ty1 - ty0)).setTo(cv::Scalar(255, 255, 255));
+      }
+    }
+
+    OcrPipeline::RunOptions ropt;
+    ropt.isPdfPage = true;
+    ropt.pdfDetLimit = 1600;
+    ropt.pdfRefineThresh = 0.88;
+    ropt.pdfRefineMaxBoxes = 32;
+    // Never auto-trigger 2D vertical-seam tiling on full-page prose: vertical tile seams
+    // bisect wide text sentences and produce duplicate/chopped fragments. Single-pass DBNet
+    // at limitSideLen>=1600 handles A4/Letter prose cleanly in one fast pass.
+    ropt.enable2dTiling = false;
+    ropt.force2dTiling = (opt.pdf.detTiling == DetTilingMode::Always);
+    auto boxes = ocrPipe->run(ocrMasked, nullptr, cancel, nullptr, ropt);
+
+    auto isDiagonalWatermarkBox = [&](const OcrBox& ob, const RectD& rb) -> bool {
+      if (ob.poly.size() < 4) return false;
+      const double dx01 = static_cast<double>(ob.poly[1].x - ob.poly[0].x);
+      const double dy01 = static_cast<double>(ob.poly[1].y - ob.poly[0].y);
+      const double dx12 = static_cast<double>(ob.poly[2].x - ob.poly[1].x);
+      const double dy12 = static_cast<double>(ob.poly[2].y - ob.poly[1].y);
+      const double len01 = std::hypot(dx01, dy01);
+      const double len12 = std::hypot(dx12, dy12);
+      const double longDx = (len01 >= len12) ? dx01 : dx12;
+      const double longDy = (len01 >= len12) ? dy01 : dy12;
+      const double minEdge = std::min(len01, len12);
+      const double maxEdge = std::max(len01, len12);
+      if (maxEdge < 20.0 || maxEdge < minEdge * 1.15) return false;
+      double deg = std::fabs(std::atan2(longDy, longDx) * (180.0 / 3.14159265358979323846));
+      if (deg > 90.0) deg = 180.0 - deg;
+      if (deg < 16.0 || deg > 74.0) return false;
+      // On an already-deskewed scanned page, diagonal text that is oversized or low-contrast
+      // on the original visual image is background watermark residue (not real document prose).
+      if (minEdge >= 36.0) return true;
+      const int x0 = std::clamp(static_cast<int>(std::floor(rb.x0)), 0, W - 1);
+      const int y0 = std::clamp(static_cast<int>(std::floor(rb.y0)), 0, H - 1);
+      const int x1 = std::clamp(static_cast<int>(std::ceil(rb.x1)), x0 + 1, W);
+      const int y1 = std::clamp(static_cast<int>(std::ceil(rb.y1)), y0 + 1, H);
+      cv::Mat g;
+      cv::cvtColor(visualBgr(cv::Rect(x0, y0, x1 - x0, y1 - y0)), g, cv::COLOR_BGR2GRAY);
+      std::vector<uchar> v(g.datastart, g.dataend);
+      if (v.size() >= 16) {
+        const size_t i05 = (v.size() * 5) / 100;
+        const size_t i90 = (v.size() * 90) / 100;
+        std::nth_element(v.begin(), v.begin() + static_cast<ptrdiff_t>(i90), v.end());
+        const int p90 = v[i90];
+        std::nth_element(v.begin(), v.begin() + static_cast<ptrdiff_t>(i05),
+                         v.begin() + static_cast<ptrdiff_t>(i90));
+        const int p05 = v[i05];
+        if (p90 >= 190 && (p05 >= 110 || (p90 - p05) <= 135)) return true;
+      }
+      return false;
+    };
+
+    auto isRedSealText = [&](const RectD& rb, const std::string& hexCol) -> bool {
+      bool inSeal = false;
+      for (const auto& sr : sealRegions) {
+        if (rectOverlapRatio(rb, sr) > 0.50) {
+          inSeal = true;
+          break;
+        }
+      }
+      if (!inSeal) return false;
+      if (hexCol.size() == 6) {
+        const unsigned int r = static_cast<unsigned int>(std::strtoul(hexCol.substr(0, 2).c_str(), nullptr, 16));
+        const unsigned int g = static_cast<unsigned int>(std::strtoul(hexCol.substr(2, 2).c_str(), nullptr, 16));
+        const unsigned int b = static_cast<unsigned int>(std::strtoul(hexCol.substr(4, 2).c_str(), nullptr, 16));
+        if (r >= g + 26 && r >= b + 26) return true;
+      }
+      // Also check dominant red pixel ratio inside the seal box on original visualBgr.
+      const int x0 = std::clamp(static_cast<int>(std::floor(rb.x0)), 0, W - 1);
+      const int y0 = std::clamp(static_cast<int>(std::floor(rb.y0)), 0, H - 1);
+      const int x1 = std::clamp(static_cast<int>(std::ceil(rb.x1)), x0 + 1, W);
+      const int y1 = std::clamp(static_cast<int>(std::ceil(rb.y1)), y0 + 1, H);
+      int redInk = 0, darkNeutral = 0;
+      for (int y = y0; y < y1; ++y) {
+        const uchar* p = visualBgr.ptr<uchar>(y);
+        for (int x = x0; x < x1; ++x) {
+          const int b = p[3 * x], g = p[3 * x + 1], r = p[3 * x + 2];
+          if (r >= g + 30 && r >= b + 30 && std::min({r, g, b}) < 215) ++redInk;
+          else if (std::max({r, g, b}) < 115 && std::max({r, g, b}) - std::min({r, g, b}) < 25) ++darkNeutral;
+        }
+      }
+      return redInk >= 20 && redInk > darkNeutral * 2;
+    };
+
+    ocrLines.reserve(boxes.size());
+    for (auto& ob : boxes) {
+      std::string txt = trimUtf8(ob.text);
+      TR_LOG_DEBUG("docx", "ocr box (%.0f,%.0f,%.0f,%.0f) sc=%.3f txt=[%s]",
+                   ob.rect.x1, ob.rect.y1, ob.rect.x2, ob.rect.y2, ob.score, txt.c_str());
+      if (txt.empty() || ob.score < 0.35) continue;
+      const RectD rb = {std::clamp(ob.rect.x1, 0.0, static_cast<double>(W)),
+                        std::clamp(ob.rect.y1, 0.0, static_cast<double>(H)),
+                        std::clamp(ob.rect.x2, 0.0, static_cast<double>(W)),
+                        std::clamp(ob.rect.y2, 0.0, static_cast<double>(H))};
+      if (rb.w() < 3.0 || rb.h() < 5.0) continue;
+      if (isDiagonalWatermarkBox(ob, rb)) continue;
       bool skip = false;
       for (const auto& trc : confirmedTableRects) {
-        if (rectOverlapRatio(rb, trc) > 0.35) { skip = true; break; }
-      }
-      if (!skip) {
-        for (const auto& fr : consumedFormulaRects) {
-          if (rectOverlapRatio(rb, fr) > 0.45) { skip = true; break; }
+        if (rectOverlapRatio(rb, trc) > 0.35) {
+          skip = true;
+          break;
         }
       }
       if (!skip) {
-        for (const auto& ex : excludedRegions) {
-          if (rectOverlapRatio(rb, ex) > 0.50) { skip = true; break; }
+        for (const auto& ex : strictExcludedRegions) {
+          if (rectOverlapRatio(rb, ex) > 0.50) {
+            skip = true;
+            break;
+          }
         }
       }
       if (skip) continue;
-      crops.push_back(pageBgr(rc).clone());
-      boxes.push_back(rb);
-    }
-    if (!crops.empty()) {
-      if (textlineOriModel) {
-        try {
-          auto oriPreds = textlineOriModel->classifyBatch(crops);
-          for (size_t k = 0; k < oriPreds.size() && k < crops.size(); ++k) {
-            if (oriPreds[k].first == 180 && oriPreds[k].second >= 0.90) {
-              cv::Mat flipped;
-              cv::rotate(crops[k], flipped, cv::ROTATE_180);
-              crops[k] = std::move(flipped);
-            }
-          }
-        } catch (...) {
-        }
-      }
-      auto recs = recModel->recognizeMany(crops, cancel);
-      const double effDpi = (opt.renderDpi >= 72 && opt.renderDpi <= 600) ? opt.renderDpi : 200.0;
-      for (size_t i = 0; i < recs.size() && i < boxes.size(); ++i) {
-        std::string txt = trimUtf8(recs[i].text);
-        if (txt.empty() || recs[i].score < 0.35) continue;
-        TextLine tl;
-        tl.box = boxes[i];
-        tl.fontSize = std::clamp(boxes[i].h() * 72.0 / effDpi, 8.0, 24.0);
-        tl.text = std::move(txt);
-        ocrLines.push_back(std::move(tl));
-      }
+
+      TextLine tl;
+      tl.box = rb;
+      tl.fontSize = std::clamp(rb.h() * 72.0 / effDpi, 8.0, 26.0);
+      tl.text = std::move(txt);
+      analyzeTextLineVisuals(ocrBgr, visualBgr, effDpi, tl);
+      if (isRedSealText(rb, tl.hexColor)) continue;
+      ocrLines.push_back(std::move(tl));
     }
   }
 
-  // 4) Process graphic / chart regions (CV chart extraction + MinerU2.5-Pro VLM neural chart fallback)
+  // -------------------------------------------------------------------------
+  // Stage 6: Neural Formula Recognition (Display OMML + Inline OMML Stitching!)
+  // -------------------------------------------------------------------------
+  std::vector<RectD> consumedFormulaRects;
+  std::vector<TextLine> inlineFormulaLines;
+  for (const OrderedRect& freg : formulaRegions) {
+    if (cancel && cancel->load()) throw Cancelled();
+    const RectD& fr = freg.rect;
+    bool inTable = false;
+    for (const auto& trc : confirmedTableRects) {
+      if (rectOverlapRatio(fr, trc) > 0.35) {
+        inTable = true;
+        break;
+      }
+    }
+    if (inTable) continue;
+
+    // Guard against PP-DocLayoutV4 false-positive `inline_formula` detections on ordinary
+    // titles or plain code/parameter strings (e.g. "/Rotate = 270)" inside a page heading),
+    // which otherwise trigger a 60s FormulaNet decoder loop and emit a spurious image.
+    const bool isInline = (freg.label == "inline_formula");
+    bool coveredByOcr = false;
+    if (isInline) {
+      bool insideHeading = false;
+      for (const auto& treg : semanticTextRegions) {
+        if ((treg.label == "doc_title" || treg.label == "paragraph_title" ||
+             treg.label == "figure_title") &&
+            rectOverlapRatio(fr, treg.rect) > 0.45) {
+          insideHeading = true;
+          break;
+        }
+      }
+      if (insideHeading) continue;
+
+      bool coveredByCleanPlainText = false;
+      for (size_t oi = 0; oi < ocrLines.size(); ++oi) {
+        const auto& tl = ocrLines[oi];
+        if (rectOverlapRatio(fr, tl.box) > 0.55 || rectOverlapRatio(tl.box, fr) > 0.55) {
+          coveredByOcr = true;
+          // If OCR already read clean text containing CJK or a 4+ letter English word (like
+          // "Rotate", "CropBox", "PDF") inside a single-line box, keep the clean OCR text.
+          int alphaRun = 0, maxAlphaRun = 0;
+          bool hasCjk = false;
+          for (size_t k = 0; k < tl.text.size(); ++k) {
+            const unsigned char c = static_cast<unsigned char>(tl.text[k]);
+            if (c >= 0xE0) {
+              hasCjk = true;
+              alphaRun = 0;
+            } else if ((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z')) {
+              ++alphaRun;
+              maxAlphaRun = std::max(maxAlphaRun, alphaRun);
+            } else {
+              alphaRun = 0;
+            }
+          }
+          if ((hasCjk || maxAlphaRun >= 4) && tl.box.h() < fr.h() * 1.8) {
+            coveredByCleanPlainText = true;
+            break;
+          }
+        }
+      }
+      if (coveredByCleanPlainText) continue;
+    }
+
+    const int pad = 4;
+    const int x0 = std::clamp(static_cast<int>(std::floor(fr.x0)) - pad, 0, W - 1);
+    const int y0 = std::clamp(static_cast<int>(std::floor(fr.y0)) - pad, 0, H - 1);
+    const int x1 = std::clamp(static_cast<int>(std::ceil(fr.x1)) + pad, x0 + 1, W);
+    const int y1 = std::clamp(static_cast<int>(std::ceil(fr.y1)) + pad, y0 + 1, H);
+    if (x1 - x0 < 12 || y1 - y0 < 10) continue;
+    cv::Mat crop = ocrBgr(cv::Rect(x0, y0, x1 - x0, y1 - y0)).clone();
+
+    std::string latex;
+    if (getLazyFormulaModel) {
+      if (FormulaRecModel* formulaModel = getLazyFormulaModel()) {
+        try {
+          StageTimer ft("run_formula");
+          std::string rawLatex = formulaModel->recognize(crop);
+          if (isSaneFormulaLatex(rawLatex)) latex = std::move(rawLatex);
+        } catch (...) {
+          latex.clear();
+        }
+      }
+    }
+
+    // If an inline_formula failed/hallucinated and OCR already covers it, keep OCR text
+    // instead of breaking the line with a bogus display-equation fallback image.
+    if (isInline && latex.empty() && coveredByOcr) continue;
+
+    // Check if this formula sits inline on the same vertical row as adjacent OCR text lines.
+    if (isInline && !latex.empty()) {
+      bool hasSiblingTextOnLine = false;
+      for (const auto& tl : ocrLines) {
+        if (rectOverlapRatio(tl.box, fr) > 0.45) continue;
+        const double dy = std::fabs(tl.box.cy() - fr.cy());
+        if (dy <= std::max(fr.h(), tl.box.h()) * 0.75) {
+          hasSiblingTextOnLine = true;
+          break;
+        }
+      }
+      if (hasSiblingTextOnLine) {
+        TextLine fl;
+        fl.box = fr;
+        fl.fontSize = std::clamp(fr.h() * 72.0 / effDpi, 8.5, 16.0);
+        fl.text = latex;
+        fl.readingOrder = freg.readingOrder;
+        fl.runs.push_back({latex, fl.fontSize, false, false, false, "", /*isFormula=*/true});
+        inlineFormulaLines.push_back(std::move(fl));
+        consumedFormulaRects.push_back(fr);
+        continue;
+      }
+    }
+
+    // Capture any companion right-margin equation number (e.g. "(1)") for display formulas.
+    if (!latex.empty()) {
+      for (const auto& fnum : formulaNumberRegions) {
+        if (std::fabs(fnum.rect.cy() - fr.cy()) <= std::max(fr.h(), fnum.rect.h()) * 0.85 &&
+            fnum.rect.x0 >= fr.x1 - 8.0) {
+          for (const auto& tl : ocrLines) {
+            if (rectOverlapRatio(tl.box, fnum.rect) > 0.45 && !tl.text.empty()) {
+              std::string numTxt = trimUtf8(tl.text);
+              if (!numTxt.empty() && numTxt.front() == '(' && numTxt.back() == ')') {
+                numTxt = numTxt.substr(1, numTxt.size() - 2);
+              }
+              if (!numTxt.empty() && countCodepoints(numTxt) <= 10) {
+                latex += " \\tag{" + numTxt + "}";
+              }
+              consumedFormulaRects.push_back(fnum.rect);
+              break;
+            }
+          }
+          break;
+        }
+      }
+    }
+
+    const double widthIn = std::clamp((fr.w() / static_cast<double>(W)) * 6.0, 0.8, 5.8);
+    const double heightIn = std::clamp(
+        widthIn * (static_cast<double>(crop.rows) / std::max(1.0, static_cast<double>(crop.cols))),
+        0.3, 2.5);
+    DocBlock blk;
+    blk.kind = DocBlock::Kind::Formula;
+    blk.formula.latex = std::move(latex);
+    blk.formula.display = true;
+    blk.formula.widthIn = widthIn;
+    blk.formula.heightIn = heightIn;
+    encodeMatToPng(visualBgr(cv::Rect(x0, y0, x1 - x0, y1 - y0)), blk.formula.fallbackPng);
+    pageRes.items.push_back({fr.y0, fr.x0, fr, std::move(blk), freg.readingOrder});
+    consumedFormulaRects.push_back(fr);
+  }
+
+  // -------------------------------------------------------------------------
+  // Stage 7: Graphic & Raster Chart Reconstruction (Normalized to PDF-Point Scale!)
+  // -------------------------------------------------------------------------
+  const double pxToPt = 72.0 / effDpi;
+  std::vector<RectD> consumedGraphicRects;
   for (const OrderedRect& oreg : graphicRegions) {
-    const RectD& gr = oreg.rect;
+    RectD gr = oreg.rect;
+    // Slightly pad `chart` bounds so tight PP-DocLayoutV4 boxes don't clip axis ticks/legends,
+    // without encroaching onto tables or non-chart semantic headings/captions.
+    if (oreg.label == "chart") {
+      RectD padded = {std::max(0.0, gr.x0 - 24.0), std::max(0.0, gr.y0 - 20.0),
+                      std::min(static_cast<double>(W), gr.x1 + 20.0),
+                      std::min(static_cast<double>(H), gr.y1 + 24.0)};
+      auto clampAway = [&](const RectD& obs) {
+        if (!rectsOverlap(padded, obs, 0.0)) return;
+        if (obs.y1 <= gr.y0 + 4.0) padded.y0 = std::max(padded.y0, obs.y1 + 1.0);
+        else if (obs.y0 >= gr.y1 - 4.0) padded.y1 = std::min(padded.y1, obs.y0 - 1.0);
+        else if (obs.x1 <= gr.x0 + 4.0) padded.x0 = std::max(padded.x0, obs.x1 + 1.0);
+        else if (obs.x0 >= gr.x1 - 4.0) padded.x1 = std::min(padded.x1, obs.x0 - 1.0);
+      };
+      for (const auto& trc : confirmedTableRects) clampAway(trc);
+      for (const auto& treg : semanticTextRegions) {
+        if (treg.label == "figure_title" || treg.label == "paragraph_title" ||
+            treg.label == "doc_title" || treg.label == "text") {
+          clampAway(treg.rect);
+        }
+      }
+      if (padded.w() >= gr.w() * 0.85 && padded.h() >= gr.h() * 0.85) gr = padded;
+    }
+
     const int x0 = std::clamp(static_cast<int>(std::floor(gr.x0)), 0, W - 1);
     const int y0 = std::clamp(static_cast<int>(std::floor(gr.y0)), 0, H - 1);
     const int x1 = std::clamp(static_cast<int>(std::ceil(gr.x1)), x0 + 1, W);
     const int y1 = std::clamp(static_cast<int>(std::ceil(gr.y1)), y0 + 1, H);
-    cv::Mat crop = pageBgr(cv::Rect(x0, y0, x1 - x0, y1 - y0));
-    const double widthIn = std::clamp((gr.w() / static_cast<double>(W)) * 6.2, 2.2, 6.1);
+    cv::Mat crop = visualBgr(cv::Rect(x0, y0, x1 - x0, y1 - y0));
+    const double widthIn = std::clamp((gr.w() / static_cast<double>(W)) * 6.2, 1.8, 6.1);
     double heightIn =
         widthIn * (static_cast<double>(crop.rows) / std::max(1.0, static_cast<double>(crop.cols)));
-    heightIn = std::clamp(heightIn, 1.4, 5.2);
-
-    std::vector<TextLine> regionLabels;
-    for (const auto& tl : ocrLines) {
-      if (rectOverlapRatio(tl.box, gr) > 0.45) regionLabels.push_back(tl);
-    }
+    heightIn = std::clamp(heightIn, 1.0, 5.2);
 
     if (opt.tryEditableCharts && (oreg.label == "chart" || !usedLayoutModel)) {
-      DocChart ch = tryExtractEditableChart(gr, regionLabels, {}, crop, widthIn, heightIn, false);
-      if (ch.confidence < 0.55 && vlmChartEngine && oreg.label == "chart") {
-        DocChart vlmCh;
-        vlmCh.widthIn = widthIn;
-        vlmCh.heightIn = heightIn;
-        if (vlmChartEngine->extractChart(crop, vlmCh, cancel) && vlmCh.confidence >= 0.55) {
-          ch = std::move(vlmCh);
+      std::vector<TextLine> regionLabels;
+      for (const auto& tl : ocrLines) {
+        if (rectOverlapRatio(tl.box, gr) > 0.45) regionLabels.push_back(tl);
+      }
+      // Run a fast local OCR pass on the chart crop when whole-page OCR missed small axis ticks.
+      if (regionLabels.size() < 8 && ocrPipe && crop.cols >= 80 && crop.rows >= 60) {
+        try {
+          OcrPipeline::RunOptions cropt;
+          cropt.isPdfPage = true;
+          cropt.pdfDetLimit = 1280;
+          cropt.enable2dTiling = false;
+          auto cboxes = ocrPipe->run(crop, nullptr, cancel, nullptr, cropt);
+          if (cboxes.size() > regionLabels.size()) {
+            regionLabels.clear();
+            for (const auto& ob : cboxes) {
+              const std::string t = trimUtf8(ob.text);
+              if (t.empty() || ob.score < 0.35) continue;
+              TextLine tl;
+              tl.box = {gr.x0 + ob.rect.x1, gr.y0 + ob.rect.y1,
+                        gr.x0 + ob.rect.x2, gr.y0 + ob.rect.y2};
+              tl.fontSize = std::clamp((ob.rect.y2 - ob.rect.y1) * pxToPt, 7.0, 20.0);
+              tl.text = t;
+              regionLabels.push_back(std::move(tl));
+            }
+          }
+        } catch (const Cancelled&) {
+          throw;
+        } catch (...) {
+        }
+      }
+
+      // Convert chart region and labels to PDF-point coordinates so every geometric tolerance
+      // inside tryExtractEditableChart (swatch size, axis distance, legend matching) is exact!
+      const RectD grPt = {gr.x0 * pxToPt, gr.y0 * pxToPt, gr.x1 * pxToPt, gr.y1 * pxToPt};
+      std::vector<TextLine> labelsPt;
+      labelsPt.reserve(regionLabels.size());
+      for (const auto& tl : regionLabels) {
+        TextLine lp = tl;
+        lp.box = {tl.box.x0 * pxToPt, tl.box.y0 * pxToPt, tl.box.x1 * pxToPt, tl.box.y1 * pxToPt};
+        labelsPt.push_back(std::move(lp));
+      }
+      const bool hasAxes = detectRasterChartAxes(crop);
+      DocChart ch = tryExtractEditableChart(grPt, labelsPt, {}, crop, widthIn, heightIn, hasAxes);
+      if (ch.confidence < 0.55 && oreg.label == "chart" && getLazyVlmChartEngine) {
+        if (mineru::VlmEngine* vlm = getLazyVlmChartEngine()) {
+          DocChart vlmCh;
+          vlmCh.widthIn = widthIn;
+          vlmCh.heightIn = heightIn;
+          if (vlm->extractChart(crop, vlmCh, cancel) && vlmCh.confidence >= 0.55) {
+            ch = std::move(vlmCh);
+          }
         }
       }
       if (ch.confidence >= 0.55) {
         DocBlock blk;
         blk.kind = DocBlock::Kind::Chart;
         blk.chart = std::move(ch);
-        outItems.push_back({gr.y0, gr.x0, gr, std::move(blk), oreg.readingOrder});
+        pageRes.items.push_back({gr.y0, gr.x0, gr, std::move(blk), oreg.readingOrder});
+        consumedGraphicRects.push_back(gr);
         continue;
       }
     }
+
     DocBlock blk;
     blk.kind = DocBlock::Kind::Image;
     encodeMatToPng(crop, blk.image.pngBytes);
@@ -2557,80 +4379,406 @@ void processRasterPage(const cv::Mat& pageBgrIn, const DocConvertOptions& opt,
     blk.image.pixelH = crop.rows;
     blk.image.widthIn = widthIn;
     blk.image.heightIn = heightIn;
-    outItems.push_back({gr.y0, gr.x0, gr, std::move(blk), oreg.readingOrder});
+    pageRes.items.push_back({gr.y0, gr.x0, gr, std::move(blk), oreg.readingOrder});
+    consumedGraphicRects.push_back(gr);
   }
 
-  // 5) Remaining OCR lines outside tables, formulas & graphics:
-  //    Group semantically by PP-DocLayoutV4 text/title/caption regions (preserving neural
-  //    reading order) and fall back to buildParagraphBlocks for any uncovered lines.
+  // -------------------------------------------------------------------------
+  // Stage 8: Pixel Typography Calibration + Column-Aware Semantic Paragraph Assembly
+  // -------------------------------------------------------------------------
+  std::vector<RectD> blockedForRules;
+  for (const auto& r : confirmedTableRects) blockedForRules.push_back(r);
+  for (const auto& r : consumedGraphicRects) blockedForRules.push_back(r);
+  const auto dividerRules = detectPageHorizontalRules(visualBgr, blockedForRules);
+
   std::vector<TextLine> bodyLines;
-  for (const auto& tl : ocrLines) {
-    if (isStandalonePageNumberLine(tl, static_cast<double>(W), static_cast<double>(H))) continue;
+  for (auto& tl : ocrLines) {
+    if (isStandalonePageNumberLine(tl, static_cast<double>(W), static_cast<double>(H))) {
+      pageRes.hadStandalonePageNum = true;
+      continue;
+    }
     bool covered = false;
-    for (const auto& oreg : graphicRegions) {
-      if (rectOverlapRatio(tl.box, oreg.rect) > 0.45) {
+    for (const auto& fr : consumedFormulaRects) {
+      if (rectOverlapRatio(tl.box, fr) > 0.45) {
         covered = true;
         break;
       }
     }
-    if (!covered) bodyLines.push_back(tl);
-  }
-
-  if (usedLayoutModel && !semanticTextRegions.empty() && !bodyLines.empty()) {
-    std::vector<char> lineUsed(bodyLines.size(), 0);
-    for (const OrderedRect& treg : semanticTextRegions) {
-      std::vector<TextLine> regLines;
-      for (size_t i = 0; i < bodyLines.size(); ++i) {
-        if (lineUsed[i]) continue;
-        if (rectOverlapRatio(bodyLines[i].box, treg.rect) > 0.45) {
-          regLines.push_back(bodyLines[i]);
-          lineUsed[i] = 1;
+    if (!covered) {
+      for (const auto& gr : consumedGraphicRects) {
+        if (rectOverlapRatio(tl.box, gr) > 0.45) {
+          covered = true;
+          break;
         }
       }
-      if (regLines.empty()) continue;
-      std::sort(regLines.begin(), regLines.end(), [](const TextLine& a, const TextLine& b) {
-        if (std::fabs(a.box.y0 - b.box.y0) > 6.0) return a.box.y0 < b.box.y0;
-        return a.box.x0 < b.box.x0;
-      });
-      std::string joined;
-      double sumFont = 0.0;
-      for (size_t i = 0; i < regLines.size(); ++i) {
-        if (i > 0) joined += (treg.label == "doc_title" || treg.label == "paragraph_title") ? " " : "";
-        joined += regLines[i].text;
-        sumFont += regLines[i].fontSize;
+    }
+    if (covered) continue;
+
+    // Track margin header/footer text for multi-page running-header/footer promotion.
+    bool isMarginHdr = false, isMarginFtr = false;
+    for (const auto& mh : marginHeaderRegions) {
+      if (rectOverlapRatio(tl.box, mh.rect) > 0.50) {
+        isMarginHdr = true;
+        break;
       }
-      DocBlock blk;
-      blk.kind = DocBlock::Kind::Paragraph;
-      blk.para.text = std::move(joined);
-      blk.para.fontSizePt = std::clamp(sumFont / static_cast<double>(regLines.size()), 9.0, 22.0);
-      if (treg.label == "doc_title") {
-        blk.para.headingLevel = 1;
-        blk.para.bold = true;
-        blk.para.align = CellAlign::Center;
-      } else if (treg.label == "paragraph_title") {
-        blk.para.headingLevel = 2;
-        blk.para.bold = true;
-      } else if (treg.label == "figure_title") {
-        blk.para.align = CellAlign::Center;
-        blk.para.fontSizePt = 9.5;
-      } else if (treg.label == "footnote") {
-        blk.para.fontSizePt = 8.5;
-      } else {
-        blk.para.justify = true;
+    }
+    for (const auto& mf : marginFooterRegions) {
+      if (rectOverlapRatio(tl.box, mf.rect) > 0.50) {
+        isMarginFtr = true;
+        break;
       }
-      outItems.push_back({treg.rect.y0, treg.rect.x0, treg.rect, std::move(blk),
-                          treg.readingOrder});
     }
-    std::vector<TextLine> leftover;
-    for (size_t i = 0; i < bodyLines.size(); ++i) {
-      if (!lineUsed[i]) leftover.push_back(bodyLines[i]);
+    if (isMarginHdr) {
+      pageRes.topMarginTexts.push_back(tl.text);
+      continue;
     }
-    if (!leftover.empty()) {
-      buildParagraphBlocks(leftover, static_cast<double>(W), outItems);
+    if (isMarginFtr) {
+      pageRes.botMarginTexts.push_back(tl.text);
+      continue;
     }
-  } else {
-    buildParagraphBlocks(bodyLines, static_cast<double>(W), outItems);
+
+    // Attach best semantic hint & readingOrder from PP-DocLayoutV4.
+    double bestOv = 0.40;
+    for (const auto& treg : semanticTextRegions) {
+      const double ov = rectOverlapRatio(tl.box, treg.rect);
+      if (ov > bestOv) {
+        bestOv = ov;
+        tl.semanticLabel = treg.label;
+        tl.readingOrder = treg.readingOrder;
+      }
+    }
+    bodyLines.push_back(std::move(tl));
   }
+  for (auto& fl : inlineFormulaLines) bodyLines.push_back(std::move(fl));
+
+  if (!bodyLines.empty()) {
+    // Page-wide character-weighted body font size & relative stroke-width bold calibration.
+    std::vector<double> wFs;
+    wFs.reserve(bodyLines.size() * 4);
+    for (const auto& l : bodyLines) {
+      const size_t wt = std::clamp<size_t>(countCodepoints(l.text), 1, 24);
+      for (size_t w = 0; w < wt; ++w) wFs.push_back(l.fontSize);
+    }
+    std::sort(wFs.begin(), wFs.end());
+    const double pageBodyFs = wFs[wFs.size() / 2];
+
+    std::vector<double> bodyStrokes, bodyFills;
+    for (const auto& l : bodyLines) {
+      if (l.relStroke > 0.0 && std::fabs(l.fontSize - pageBodyFs) <= pageBodyFs * 0.22 &&
+          l.semanticLabel != "doc_title" && l.semanticLabel != "paragraph_title") {
+        bodyStrokes.push_back(l.relStroke);
+        bodyFills.push_back(l.inkFill);
+      }
+    }
+    if (bodyStrokes.size() >= 3) {
+      std::sort(bodyStrokes.begin(), bodyStrokes.end());
+      std::sort(bodyFills.begin(), bodyFills.end());
+      const double medStroke = bodyStrokes[bodyStrokes.size() / 2];
+      const double medFill = bodyFills[bodyFills.size() / 2];
+      int boldBodyCnt = 0, totalBodyCnt = 0;
+      for (const auto& l : bodyLines) {
+        if (std::fabs(l.fontSize - pageBodyFs) <= pageBodyFs * 0.22) {
+          ++totalBodyCnt;
+          if (l.relStroke >= medStroke * 1.24 && l.inkFill >= medFill * 1.12) ++boldBodyCnt;
+        }
+      }
+      const double strokeMult = (totalBodyCnt >= 5 && boldBodyCnt * 10 >= totalBodyCnt * 6) ? 1.38 : 1.24;
+      for (auto& l : bodyLines) {
+        if (l.relStroke > 0.0 && l.relStroke >= medStroke * strokeMult &&
+            l.inkFill >= medFill * 1.10) {
+          l.bold = true;
+        }
+      }
+    }
+
+    // Page-wide median vertical line gap between horizontally overlapping consecutive lines.
+    std::vector<TextLine> ySorted = bodyLines;
+    std::sort(ySorted.begin(), ySorted.end(), [](const TextLine& a, const TextLine& b) {
+      if (std::fabs(a.box.y0 - b.box.y0) > 4.0) return a.box.y0 < b.box.y0;
+      return a.box.x0 < b.box.x0;
+    });
+    std::vector<double> gaps;
+    for (size_t k = 1; k < ySorted.size(); ++k) {
+      const double g = ySorted[k].box.y0 - ySorted[k - 1].box.y1;
+      const double lh = std::max(10.0, ySorted[k - 1].box.h());
+      if (g >= -lh * 0.15 && g <= lh * 2.2 &&
+          ySorted[k].box.x0 < ySorted[k - 1].box.x1 && ySorted[k].box.x1 > ySorted[k - 1].box.x0) {
+        gaps.push_back(std::max(0.0, g));
+      }
+    }
+    double pageMedGap = std::max(6.0, (pageBodyFs * effDpi / 72.0) * 0.50);
+    if (!gaps.empty()) {
+      std::sort(gaps.begin(), gaps.end());
+      pageMedGap = std::clamp(gaps[gaps.size() / 2], 3.0, pageMedGap * 2.4);
+    }
+
+    // Segment bodyLines into horizontal bands around center-crossing lines and wide obstacles
+    // ONLY when genuine side-by-side two-column pairs exist; on single-column pages keep all
+    // lines between wide obstacles in ONE unified band so bodyLeft/bodyRight and paragraph
+    // wrapping never split across arbitrary width thresholds.
+    auto isFullSpanLine = [&](const TextLine& l) {
+      return l.box.x0 < W * 0.45 && l.box.x1 > W * 0.55;
+    };
+    auto flushLineBand = [&](std::vector<TextLine>& band) {
+      if (band.empty()) return;
+      std::vector<double> edges;
+      for (const auto& l : band) {
+        edges.push_back(l.box.x0);
+        edges.push_back(l.box.x1);
+      }
+      std::sort(edges.begin(), edges.end());
+      double bestSplit = -1.0;
+      double bestGutter = 0.0;
+      for (size_t i = 0; i + 1 < edges.size(); ++i) {
+        const double mid = 0.5 * (edges[i] + edges[i + 1]);
+        if (mid < W * 0.36 || mid > W * 0.64) continue;
+        bool crosses = false;
+        int lCnt = 0, rCnt = 0;
+        double maxL = -1e18, minR = 1e18;
+        for (const auto& l : band) {
+          if (l.box.x0 < mid - 2.0 && l.box.x1 > mid + 2.0) {
+            crosses = true;
+            break;
+          }
+          if (l.box.cx() < mid) {
+            ++lCnt;
+            maxL = std::max(maxL, l.box.x1);
+          } else {
+            ++rCnt;
+            minR = std::min(minR, l.box.x0);
+          }
+        }
+        if (!crosses && lCnt >= 2 && rCnt >= 2) {
+          const double g = minR - maxL;
+          if (g >= std::max(14.0, W * 0.015) && g > bestGutter) {
+            bestGutter = g;
+            bestSplit = mid;
+          }
+        }
+      }
+      if (bestSplit > 0.0) {
+        std::vector<TextLine> leftLines, rightLines;
+        for (auto& l : band) {
+          if (l.box.cx() < bestSplit) leftLines.push_back(std::move(l));
+          else rightLines.push_back(std::move(l));
+        }
+        buildScannedParagraphBlocks(std::move(leftLines), 0.0, bestSplit, static_cast<double>(W),
+                                    static_cast<double>(H), pageBodyFs, pageMedGap, dividerRules,
+                                    pageRes.items);
+        buildScannedParagraphBlocks(std::move(rightLines), bestSplit, static_cast<double>(W),
+                                    static_cast<double>(W), static_cast<double>(H), pageBodyFs,
+                                    pageMedGap, dividerRules, pageRes.items);
+      } else {
+        buildScannedParagraphBlocks(std::move(band), 0.0, static_cast<double>(W),
+                                    static_cast<double>(W), static_cast<double>(H), pageBodyFs,
+                                    pageMedGap, dividerRules, pageRes.items);
+      }
+      band.clear();
+    };
+
+    // Collect vertical intervals of full-width non-text obstacles (wide tables/graphics/formulas)
+    // so text above and below a wide table never merges across the table.
+    std::vector<double> fullSpanBarriers;
+    for (const auto& it : pageRes.items) {
+      if (it.box.w() >= W * 0.52 && it.box.x0 < W * 0.44 && it.box.x1 > W * 0.56) {
+        fullSpanBarriers.push_back(it.box.cy());
+      }
+    }
+    std::sort(fullSpanBarriers.begin(), fullSpanBarriers.end());
+    size_t barrierIdx = 0;
+
+    auto hasHorizontalPeer = [&](size_t idx) -> bool {
+      const auto& a = ySorted[idx];
+      const double ah = std::max(10.0, a.box.h());
+      for (size_t k = 0; k < ySorted.size(); ++k) {
+        if (k == idx) continue;
+        const auto& b = ySorted[k];
+        if (std::fabs(b.box.cy() - a.box.cy()) > std::max(ah, b.box.h()) * 0.9) continue;
+        if (b.box.x0 >= a.box.x1 + 12.0 || a.box.x0 >= b.box.x1 + 12.0) {
+          // Confirm the peer sits on the opposite side of the page center.
+          if ((a.box.cx() < W * 0.5 && b.box.cx() > W * 0.5) ||
+              (b.box.cx() < W * 0.5 && a.box.cx() > W * 0.5)) {
+            return true;
+          }
+        }
+      }
+      return false;
+    };
+    auto hasRuleBetween = [&](double yTop, double yBot, double xMin, double xMax) -> bool {
+      for (const auto& dr : dividerRules) {
+        if (dr.y > yTop - 2.0 && dr.y < yBot + 2.0 && dr.x0 < xMax && dr.x1 > xMin) return true;
+      }
+      return false;
+    };
+
+    bool pageHasTwoColPairs = false;
+    {
+      int pairCnt = 0;
+      for (size_t li = 0; li < ySorted.size(); ++li) {
+        if (!isFullSpanLine(ySorted[li]) && hasHorizontalPeer(li)) ++pairCnt;
+      }
+      pageHasTwoColPairs = (pairCnt >= 4);
+    }
+
+    std::vector<TextLine> curBand;
+    bool curBandIsFullSpan = false;
+    for (size_t li = 0; li < ySorted.size(); ++li) {
+      auto& l = ySorted[li];
+      while (barrierIdx < fullSpanBarriers.size() && l.box.y0 > fullSpanBarriers[barrierIdx]) {
+        flushLineBand(curBand);
+        curBandIsFullSpan = false;
+        ++barrierIdx;
+      }
+      if (!pageHasTwoColPairs) {
+        curBand.push_back(std::move(l));
+        continue;
+      }
+      if (isFullSpanLine(l)) {
+        if (!curBand.empty() && !curBandIsFullSpan) {
+          flushLineBand(curBand);
+        }
+        curBand.push_back(std::move(l));
+        curBandIsFullSpan = true;
+      } else {
+        if (!curBand.empty() && curBandIsFullSpan) {
+          const auto& prev = curBand.back();
+          const double gap = l.box.y0 - prev.box.y1;
+          const double lh = std::max(10.0, prev.box.h());
+          const bool isTitleOrList =
+              (l.semanticLabel == "doc_title" || l.semanticLabel == "paragraph_title" ||
+               startsWithSectionPrefix(l.text) || startsWithListMarker(l.text));
+          const bool sameLeft = std::fabs(l.box.x0 - prev.box.x0) <= lh * 3.0;
+          const bool tightGap = (gap >= -lh * 0.3 && gap <= std::max(lh * 1.15, pageMedGap * 1.45));
+          const bool noRule = !hasRuleBetween(prev.box.y1, l.box.y0,
+                                              std::min(prev.box.x0, l.box.x0),
+                                              std::max(prev.box.x1, l.box.x1));
+          const bool prevNotDone = !endsWithSentencePunct(prev.text) || sameLeft;
+          if (!isTitleOrList && sameLeft && tightGap && noRule && prevNotDone &&
+              !hasHorizontalPeer(li)) {
+            curBand.push_back(std::move(l));
+            // A short trailing tail line closes that full-width paragraph: flush immediately
+            // so any subsequent two-column section starts a clean narrow band!
+            flushLineBand(curBand);
+            curBandIsFullSpan = false;
+            continue;
+          }
+          flushLineBand(curBand);
+          curBandIsFullSpan = false;
+        }
+        curBand.push_back(std::move(l));
+      }
+    }
+    flushLineBand(curBand);
+  }
+
+  // Record overall content bounding box on this page for automatic Word margin inference.
+  for (const auto& it : pageRes.items) {
+    if (it.box.w() <= 0.0 || it.box.h() <= 0.0) continue;
+    if (!pageRes.hasContentBox) {
+      pageRes.contentBox = it.box;
+      pageRes.hasContentBox = true;
+    } else {
+      pageRes.contentBox = rectUnion(pageRes.contentBox, it.box);
+    }
+  }
+  return pageRes;
+}
+
+// Attempts to merge a continuation table at the start of the next page into the trailing
+// table of the previous page (deduplicating repeated column headers via pdf_merge_detail).
+bool tryMergeDocTablesAcrossPages(DocTable& prevTbl, const DocTable& nextTbl, bool stripNoise) {
+  if (prevTbl.grid.empty() || nextTbl.grid.empty()) return false;
+  PdfPageTable acc;
+  acc.grid = prevTbl.grid;
+  acc.spans = prevTbl.spans;
+  acc.colPx = prevTbl.colPx;
+  acc.rowPx = prevTbl.rowPx;
+  pdf_merge_detail::ensureRectangular(&acc);
+
+  PdfPageTable cand;
+  cand.grid = nextTbl.grid;
+  cand.spans = nextTbl.spans;
+  cand.colPx = nextTbl.colPx;
+  cand.rowPx = nextTbl.rowPx;
+  pdf_merge_detail::ensureRectangular(&cand);
+
+  if (acc.grid.empty() || cand.grid.empty()) return false;
+  const size_t accCols = acc.grid[0].size();
+  const size_t candCols = cand.grid[0].size();
+  if (accCols < 2 || candCols < 2) return false;
+  if (accCols != candCols) {
+    if (!pdf_merge_detail::alignMinorColumnDrift(acc.grid, &cand)) return false;
+  }
+
+  if (stripNoise) pdf_merge_detail::stripTrailingNoiseRows(&acc);
+
+  // Deduplicate ONLY genuine repeated header rows of `acc` (row 0, plus row 1 when row 0 is a
+  // multi-row header span or single-cell title banner) — never match `cand` data rows against
+  // `acc` data rows (which could drop sequential numbered rows like EQ-013/EQ-014 matching EQ-001).
+  int accHeaderRows = 1;
+  if (acc.grid.size() >= 2) {
+    int r0Filled = 0;
+    for (const auto& c : acc.grid[0]) {
+      if (!trimUtf8(c).empty()) ++r0Filled;
+    }
+    bool r0HasMultiRowSpan = false;
+    if (!acc.spans.empty()) {
+      for (const auto& sp : acc.spans[0]) {
+        if (sp.rowspan > 1) {
+          r0HasMultiRowSpan = true;
+          break;
+        }
+      }
+    }
+    if (r0Filled <= 1 || r0HasMultiRowSpan) accHeaderRows = 2;
+  }
+
+  int startRow = 0;
+  const int candRows = static_cast<int>(cand.grid.size());
+  if (stripNoise) {
+    while (startRow < candRows && pdf_merge_detail::isPageNoiseRow(cand.grid[static_cast<size_t>(startRow)])) {
+      ++startRow;
+    }
+  }
+  int skippedHeaders = 0;
+  while (startRow < candRows && skippedHeaders < accHeaderRows) {
+    const auto& cr = cand.grid[static_cast<size_t>(startRow)];
+    bool matched = false;
+    for (int ar = 0; ar < accHeaderRows && ar < static_cast<int>(acc.grid.size()); ++ar) {
+      if (pdf_merge_detail::rowsMatchAsHeader(acc.grid[static_cast<size_t>(ar)], cr)) {
+        matched = true;
+        break;
+      }
+    }
+    if (!matched) break;
+    ++startRow;
+    ++skippedHeaders;
+  }
+
+  // Require either a repeated header match OR identical column count with non-empty data rows.
+  if (skippedHeaders == 0 && accCols != candCols) return false;
+  if (startRow >= candRows) return false;
+
+  // Reject merging two unrelated tables that have completely different column headers!
+  if (skippedHeaders == 0 && pdf_merge_detail::looksLikeHeaderRow(cand.grid[static_cast<size_t>(startRow)])) {
+    bool headerMatches = false;
+    for (int ar = 0; ar < accHeaderRows && ar < static_cast<int>(acc.grid.size()); ++ar) {
+      if (pdf_merge_detail::rowsMatchAsHeader(acc.grid[static_cast<size_t>(ar)],
+                                              cand.grid[static_cast<size_t>(startRow)])) {
+        headerMatches = true;
+        break;
+      }
+    }
+    if (!headerMatches) return false;
+  }
+
+  pdf_merge_detail::appendRowsToTable(&acc, cand, startRow, static_cast<int>(cand.grid.size()));
+  prevTbl.grid = std::move(acc.grid);
+  prevTbl.spans = std::move(acc.spans);
+  prevTbl.colPx = std::move(acc.colPx);
+  prevTbl.rowPx = std::move(acc.rowPx);
+  prevTbl.aligns.clear();
+  return true;
 }
 
 }  // namespace
@@ -2647,40 +4795,137 @@ DocWriteStats convertDocumentToDocx(const std::string& inputPath, const std::str
     if (cancel && cancel->load()) throw Cancelled();
   };
 
-  const int effRenderDpi = (opt.renderDpi >= 72 && opt.renderDpi <= 600) ? opt.renderDpi : 200;
+  const int baseRenderDpi = (opt.renderDpi >= 72 && opt.renderDpi <= 600) ? opt.renderDpi : 200;
+  // For scanned / OCR PDF pages, upgrade default 200 DPI to 240 DPI (A4 -> ~1984x2806 px) for
+  // crisp small CJK glyphs, subscripts, formulas, and chart axis ticks while fitting cleanly
+  // into single-pass high-res DBNet (limitSideLen=1600) without vertical-seam tiling.
+  const int scannedRenderDpi =
+      (baseRenderDpi >= 180 && baseRenderDpi < 240) ? 240 : baseRenderDpi;
   DocConvertOptions effOpt = opt;
-  effOpt.renderDpi = effRenderDpi;
+  effOpt.renderDpi = baseRenderDpi;
 
   RichDocument doc;
-  std::unique_ptr<DetModel> detModel;
-  std::unique_ptr<RecModel> recModel;
+  std::unique_ptr<OcrPipeline> ocrPipeline;
   std::unique_ptr<ClsModel> docOriModel;
   std::unique_ptr<LayoutDetModel> layoutModel;
-  std::unique_ptr<TextlineOriModel> textlineOriModel;
   std::unique_ptr<FormulaRecModel> formulaModel;
+  bool formulaInitAttempted = false;
   std::unique_ptr<mineru::VlmEngine> vlmChartEngine;
+  bool vlmChartInitAttempted = false;
   std::unique_ptr<Recognizer> tableRec;
+  bool tableRecInitAttempted = false;
   bool rasterModelsInit = false;
-  auto resolveOptSub = [&](const std::string& explicitDir, const char* defSub) -> std::string {
+  EngineOptions cachedAuxOpt;
+  std::string cachedHighAccRec;
+
+  auto resolveOptSub = [&](const std::string& explicitDir, const char* defSub,
+                           bool requireYml = false) -> std::string {
     if (!explicitDir.empty()) return explicitDir;
     if (!dirs.preferDeepLearning || dirs.modelsRoot.empty()) return {};
     std::string p = dirs.modelsRoot;
     if (!p.empty() && p.back() != '/' && p.back() != '\\') p.push_back('/');
     p += defSub;
     const DWORD attr = GetFileAttributesW((widenUtf8(p) + L"\\model.onnx").c_str());
-    return (attr != INVALID_FILE_ATTRIBUTES && (attr & FILE_ATTRIBUTE_DIRECTORY) == 0) ? p : std::string{};
+    if (attr == INVALID_FILE_ATTRIBUTES || (attr & FILE_ATTRIBUTE_DIRECTORY) != 0) return {};
+    if (requireYml) {
+      const DWORD yAttr = GetFileAttributesW((widenUtf8(p) + L"\\inference.yml").c_str());
+      if (yAttr == INVALID_FILE_ATTRIBUTES || (yAttr & FILE_ATTRIBUTE_DIRECTORY) != 0) return {};
+    }
+    return p;
   };
+
+  auto ensureOptModel = [&](const std::string& modelDir) -> bool {
+    if (modelDir.empty()) return false;
+    if (!provision) return true;
+    std::string perr;
+    if (!provision(modelDir, perr)) {
+      checkCancel();
+      return false;
+    }
+    checkCancel();
+    return true;
+  };
+
+  auto getLazyFormulaModel = [&]() -> FormulaRecModel* {
+    if (formulaInitAttempted) return formulaModel.get();
+    formulaInitAttempted = true;
+    const std::string effFormulaDir = dirs.formulaRec;
+    if (!effFormulaDir.empty() && ensureOptModel(effFormulaDir)) {
+      try {
+        StageTimer lt("load_formula");
+        formulaModel = std::make_unique<FormulaRecModel>(effFormulaDir, cachedAuxOpt);
+      } catch (const std::exception& e) {
+        TR_LOG_WARN("docx", "optional formulaRec model load failed: %s", e.what());
+      } catch (...) {
+      }
+    }
+    return formulaModel.get();
+  };
+
+  auto getLazyTableRec = [&]() -> Recognizer* {
+    if (tableRecInitAttempted) return tableRec.get();
+    tableRecInitAttempted = true;
+    if (!dirs.det.empty() || dirs.useTencentOcr || dirs.useCloudOcr ||
+        isMinerUVlmAlgorithm(dirs.tableAlgorithm)) {
+      ModelDirs tableDirs = dirs;
+      tableDirs.cleanup = ImageCleanupConfig{};
+      // Pages are already oriented and layout-segmented by processRasterPage: skip nested
+      // docOri / layoutDet reloads inside table crops (faster & avoids double-cropping).
+      tableDirs.docOri.clear();
+      tableDirs.layoutDet.clear();
+      tableDirs.enhance.autoOrient = false;
+      if (tableDirs.highAccRec.empty() && !cachedHighAccRec.empty() &&
+          cachedHighAccRec != tableDirs.rec) {
+        tableDirs.highAccRec = cachedHighAccRec;
+      }
+      tableRec = std::make_unique<Recognizer>(tableDirs, provision, /*multiTable=*/true);
+    }
+    return tableRec.get();
+  };
+
+  auto getLazyVlmChartEngine = [&]() -> mineru::VlmEngine* {
+    if (vlmChartInitAttempted) return vlmChartEngine.get();
+    vlmChartInitAttempted = true;
+    if (!effOpt.tryEditableCharts || !dirs.preferDeepLearning || dirs.modelsRoot.empty()) {
+      return nullptr;
+    }
+    // Avoid slow CPU VLM stalls on low-RAM hosts unless user explicitly configured a VLM server/GPU.
+    const bool explicitVlm = !dirs.vlm.serverUrl.empty() || dirs.vlm.device == VlmDevice::Gpu;
+    if (!explicitVlm) {
+      MEMORYSTATUSEX ms{};
+      ms.dwLength = sizeof(ms);
+      if (GlobalMemoryStatusEx(&ms) &&
+          !vlm_policy::hasEnoughRamForOpportunisticVlm(ms.ullAvailPhys)) {
+        return nullptr;
+      }
+    }
+    VlmOptions vlmOpts = dirs.vlm;
+    std::string vlmErr;
+    if (mineru::resolveVlmModelFiles(dirs.modelsRoot, vlmOpts, vlmErr) &&
+        mineru::checkVlmRuntime(dirs.modelsRoot, vlmOpts, vlmErr)) {
+      try {
+        const int cpuThreads = std::max(1, detectHardwareProfile().perfCores);
+        vlmChartEngine = std::make_unique<mineru::VlmEngine>(vlmOpts, dirs.modelsRoot, cpuThreads);
+      } catch (...) {
+        vlmChartEngine.reset();
+      }
+    }
+    return vlmChartEngine.get();
+  };
+
   auto ensureRasterModels = [&]() {
     if (rasterModelsInit) return;
     checkCancel();
     rasterModelsInit = true;
     if (dirs.preferDeepLearning) {
       NeuralModelPaths np;
-      np.uvdoc = resolveOptSub(dirs.uvdoc, "UVDoc");
-      np.superRes = resolveOptSub(dirs.superRes, "RealESRGAN_x4v3");
-      np.watermarkDet = resolveOptSub(dirs.watermarkDet, "WatermarkDet_YOLO11");
-      np.lama = resolveOptSub(dirs.lama, "LaMa");
+      np.uvdoc = dirs.uvdoc;
+      np.superRes = dirs.superRes;
+      np.watermarkDet = dirs.watermarkDet;
+      np.lama = dirs.lama;
       setNeuralServicePaths(np);
+    } else {
+      setNeuralServicePaths(NeuralModelPaths{});
     }
     auto ensureReqModel = [&](const std::string& modelDir) {
       if (modelDir.empty() || !provision) return;
@@ -2691,86 +4936,68 @@ DocWriteStats convertDocumentToDocx(const std::string& inputPath, const std::str
       }
       checkCancel();
     };
-    auto ensureOptModel = [&](const std::string& modelDir) -> bool {
-      if (modelDir.empty()) return false;
-      if (!provision) return true;
-      std::string perr;
-      if (!provision(modelDir, perr)) {
-        checkCancel();
-        return false;
-      }
-      checkCancel();
-      return true;
-    };
-    EngineOptions eopt;
-    eopt.device = (dirs.ocrDevice == OcrDevice::Cpu)
-                      ? PaddleDevice::Cpu
-                      : (dirs.ocrDevice == OcrDevice::Gpu ? PaddleDevice::Gpu : PaddleDevice::Auto);
-    eopt.gpuId = dirs.ocrGpuId;
+
+    const HardwareProfile hw = detectHardwareProfile();
+    EngineOptions detOpt;
+    detOpt.device = (dirs.ocrDevice == OcrDevice::Cpu)
+                        ? PaddleDevice::Cpu
+                        : (dirs.ocrDevice == OcrDevice::Gpu ? PaddleDevice::Gpu : PaddleDevice::Auto);
+    detOpt.gpuId = dirs.ocrGpuId;
+    detOpt.enableOnednn = true;
+    detOpt.onednnCacheCapacity = hw.onednnCacheCapacity;
+    detOpt.threads = hw.tableBranchThreads;
+
+    EngineOptions recOpt = detOpt;
+    recOpt.enableOnednn = false;
+    recOpt.threads = 1;
+
+    EngineOptions auxOpt = detOpt;
+    auxOpt.enableOnednn = false;
+    cachedAuxOpt = auxOpt;
+
+    const std::string effHighAccRec =
+        !dirs.highAccRec.empty()
+            ? dirs.highAccRec
+            : (!resolveOptSub("", "PP-OCRv6_medium_rec", true).empty()
+                   ? resolveOptSub("", "PP-OCRv6_medium_rec", true)
+                   : resolveOptSub("", "PP-OCRv5_server_rec", true));
+    cachedHighAccRec = effHighAccRec;
+
     if (!dirs.det.empty() && !dirs.rec.empty()) {
       ensureReqModel(dirs.det);
       ensureReqModel(dirs.rec);
-      detModel = std::make_unique<DetModel>(dirs.det, eopt);
-      recModel = std::make_unique<RecModel>(dirs.rec, eopt);
+      const int recWorkers =
+          (detOpt.device != PaddleDevice::Cpu && ortCudaEpAvailable(detOpt.gpuId))
+              ? 1
+              : std::max(1, hw.recWorkers);
+      ocrPipeline = std::make_unique<OcrPipeline>(
+          dirs.det, dirs.rec, /*reuseModels=*/true, detOpt, recOpt, recWorkers,
+          std::max(1600, hw.detHighResLimit), /*refine=*/true);
+      if (!dirs.textlineOri.empty() && ensureOptModel(dirs.textlineOri)) {
+        ocrPipeline->setTextlineOriDir(dirs.textlineOri);
+      }
+      if (!effHighAccRec.empty() && effHighAccRec != dirs.rec) {
+        ocrPipeline->setHighAccRecDir(effHighAccRec);
+      }
     }
+
     if (!dirs.docOri.empty() && ensureOptModel(dirs.docOri)) {
       try {
-        docOriModel = std::make_unique<ClsModel>(dirs.docOri, eopt);
+        StageTimer lt("load_doc_ori");
+        docOriModel = std::make_unique<ClsModel>(dirs.docOri, auxOpt);
       } catch (const std::exception& e) {
         TR_LOG_WARN("docx", "optional docOri model load failed: %s", e.what());
       } catch (...) {
-        TR_LOG_WARN("docx", "optional docOri model load failed (unknown exception)");
       }
     }
-    // Prefer PP-DocLayoutV4 (25 classes + pointer-network reading order) when installed.
-    std::string effLayoutDir = resolveOptSub("", "PP-DocLayoutV4");
-    if (effLayoutDir.empty()) effLayoutDir = dirs.layoutDet;
-    if (!effLayoutDir.empty() && ensureOptModel(effLayoutDir)) {
+    if (!dirs.layoutDet.empty() && ensureOptModel(dirs.layoutDet)) {
       try {
-        layoutModel = std::make_unique<LayoutDetModel>(effLayoutDir, eopt);
+        StageTimer lt("load_layout");
+        layoutModel = std::make_unique<LayoutDetModel>(dirs.layoutDet, auxOpt);
       } catch (const std::exception& e) {
         TR_LOG_WARN("docx", "optional layoutDet model load failed: %s", e.what());
       } catch (...) {
-        TR_LOG_WARN("docx", "optional layoutDet model load failed (unknown exception)");
       }
-    }
-    const std::string effTextlineOri = resolveOptSub(dirs.textlineOri, "PP-LCNet_x1_0_textline_ori");
-    if (!effTextlineOri.empty() && ensureOptModel(effTextlineOri)) {
-      try {
-        textlineOriModel = std::make_unique<TextlineOriModel>(effTextlineOri, eopt);
-      } catch (const std::exception& e) {
-        TR_LOG_WARN("docx", "optional textlineOri model load failed: %s", e.what());
-      } catch (...) {
-      }
-    }
-    const std::string effFormulaDir = resolveOptSub(dirs.formulaRec, "PP-FormulaNet_plus-M");
-    if (!effFormulaDir.empty() && ensureOptModel(effFormulaDir)) {
-      try {
-        formulaModel = std::make_unique<FormulaRecModel>(effFormulaDir, eopt);
-      } catch (const std::exception& e) {
-        TR_LOG_WARN("docx", "optional formulaRec model load failed: %s", e.what());
-      } catch (...) {
-      }
-    }
-    if (effOpt.tryEditableCharts && dirs.preferDeepLearning && !dirs.modelsRoot.empty()) {
-      VlmOptions vlmOpts = dirs.vlm;
-      std::string vlmErr;
-      if (mineru::resolveVlmModelFiles(dirs.modelsRoot, vlmOpts, vlmErr) &&
-          mineru::checkVlmRuntime(dirs.modelsRoot, vlmOpts, vlmErr)) {
-        try {
-          const int cpuThreads = std::max(1, detectHardwareProfile().perfCores);
-          vlmChartEngine = std::make_unique<mineru::VlmEngine>(vlmOpts, dirs.modelsRoot, cpuThreads);
-        } catch (...) {
-          vlmChartEngine.reset();
-        }
-      }
-    }
-    if (!dirs.det.empty() || dirs.useTencentOcr || dirs.useCloudOcr ||
-        isMinerUVlmAlgorithm(dirs.tableAlgorithm)) {
-      ModelDirs tableDirs = dirs;
-      tableDirs.cleanup = ImageCleanupConfig{};  // pageBgr is already cleaned if active
-      // Respect caller's tableAlgorithm (defaults to Auto: wired -> built-in -> VLM fallback)
-      tableRec = std::make_unique<Recognizer>(tableDirs, provision, /*multiTable=*/true);
     }
   };
 
@@ -2822,8 +5049,7 @@ DocWriteStats convertDocumentToDocx(const std::string& inputPath, const std::str
       }
     } docGuard{rawDoc};
 
-    // Lightweight multi-page pre-pass to cache electronic PDF text lines and detect
-    // repeating running headers/footers in the top/bottom 11% margin zones.
+    // Lightweight multi-page pre-pass for electronic PDF text lines & running headers/footers.
     struct CachedPdfPageText {
       bool loaded = false;
       double pageW = 595.0;
@@ -2880,11 +5106,27 @@ DocWriteStats convertDocumentToDocx(const std::string& inputPath, const std::str
       }
     }
 
+    struct AssembledPage {
+      std::vector<PageBlockItem> items;
+      double pageW = 595.28;
+      double pageH = 841.89;
+      double pageWPt = 595.28;
+      double pageHPt = 841.89;
+      bool isScanned = false;
+      bool hasContentBox = false;
+      RectD contentBox{};
+      bool hadPageNumbers = false;
+      std::vector<std::string> topMarginTexts;
+      std::vector<std::string> botMarginTexts;
+    };
+    std::vector<AssembledPage> assembledPages;
+    assembledPages.reserve(pages.size());
+
     for (size_t pi = 0; pi < pages.size(); ++pi) {
       checkCancel();
       const int page0 = pages[pi];
       const int page1 = page0 + 1;
-      const int basePct = 10 + static_cast<int>((pi * 80) / std::max<size_t>(1, pages.size()));
+      const int basePct = 10 + static_cast<int>((pi * 78) / std::max<size_t>(1, pages.size()));
       report(basePct, L"正在解析第 " + std::to_wstring(page1) + L" / " +
                           std::to_wstring(totalPages) + L" 页（文字、表格与图表）...");
       const bool cleanupThisPage =
@@ -2898,6 +5140,7 @@ DocWriteStats convertDocumentToDocx(const std::string& inputPath, const std::str
       std::vector<VectorBar> vectorBars;
       std::vector<AxisRuleSeg> axisLines;
       std::vector<PdfPageExtractedTable> extractedTables;
+      bool hasFullPageScanImage = false;
       double pageW = 595.28;
       double pageH = 841.89;
       double pageWPt = 595.28;
@@ -2923,17 +5166,27 @@ DocWriteStats convertDocumentToDocx(const std::string& inputPath, const std::str
           const Affine2D ident;
           for (int oi = 0; oi < objCount; ++oi) {
             inspectPdfObjectRecursive(FPDFPage_GetObject(page, oi), ident, ptd, pageW, pageH,
-                                      imageRects, vectorGraphicRects, vectorBars, axisLines, 0);
+                                      imageRects, vectorGraphicRects, vectorBars, axisLines, 0,
+                                      &hasFullPageScanImage);
           }
           FPDF_ClosePage(page);
         }
       }
 
-      std::vector<PageBlockItem> pageItems;
+      size_t totalPdfChars = 0;
+      for (const auto& tl : pdfLines) totalPdfChars += countCodepoints(tl.text);
+      const bool fakeScanTextLayer = (hasFullPageScanImage && totalPdfChars < 45);
+
+      AssembledPage ap;
+      ap.pageW = pageW;
+      ap.pageH = pageH;
+      ap.pageWPt = pageWPt;
+      ap.pageHPt = pageHPt;
 
       // Electronic PDF path when textLayer is enabled, no pixel cleanup is active on this page,
-      // and the page carries a meaningful text layer.
-      if (effOpt.pdf.textLayer && !cleanupThisPage && pdfLines.size() >= 4) {
+      // and the page carries a genuine non-stub text layer.
+      if (effOpt.pdf.textLayer && !cleanupThisPage && !fakeScanTextLayer && pdfLines.size() >= 4) {
+        std::vector<PageBlockItem>& pageItems = ap.items;
         // 1) Emit per-page native tables paired 1-to-1 with exact geometric display bounding boxes
         std::vector<RectD> tableRects;
         tableRects.reserve(extractedTables.size());
@@ -2956,8 +5209,7 @@ DocWriteStats convertDocumentToDocx(const std::string& inputPath, const std::str
           blk.table.widthRatio = (tblFrac >= 0.72) ? 1.0 : std::clamp(tblFrac / 0.76, 0.65, 1.0);
           pageItems.push_back({trc.y0, trc.x0, trc, std::move(blk)});
         }
-        // 2) Cluster vector graphic regions outside table areas (kept separate from pure embedded images
-        //    so embedded photos/diagrams are NEVER padded into surrounding headings or captions).
+        // 2) Cluster vector graphic regions outside table areas
         std::vector<RectD> vectorClusters;
         for (const auto& r : vectorGraphicRects) {
           bool inTbl = false;
@@ -2979,7 +5231,6 @@ DocWriteStats convertDocumentToDocx(const std::string& inputPath, const std::str
             }
           }
           if (!inTbl) {
-            // Skip page header/footer rules and section divider rules
             const double ny = al.box.cy() / pageH;
             if (al.horiz && al.box.w() > pageW * 0.72 && (ny < 0.14 || ny > 0.88)) continue;
             vectorClusters.push_back(al.box);
@@ -2987,7 +5238,6 @@ DocWriteStats convertDocumentToDocx(const std::string& inputPath, const std::str
           }
         }
         clusterGraphicRectsAvoidTables(vectorClusters, 18.0, tableRects);
-        // Absorb nearby small legend swatches (e.g., pie/line legend to the right or top of a chart)
         std::vector<RectD> mainChartRects;
         for (const auto& r : vectorClusters) {
           if (r.w() < 65.0 || r.h() < 45.0) continue;
@@ -3020,7 +5270,6 @@ DocWriteStats convertDocumentToDocx(const std::string& inputPath, const std::str
           }
         }
 
-        // Pure embedded images (not overlapping tables or vector charts) keep their EXACT bounds
         std::vector<RectD> pureImageRects;
         std::vector<bool> chartHasEmbeddedImage(mainChartRects.size(), false);
         for (const auto& ir : imageRects) {
@@ -3055,7 +5304,7 @@ DocWriteStats convertDocumentToDocx(const std::string& inputPath, const std::str
         cv::Mat pageBgr;
         if (!expandedCharts.empty() || !pureImageRects.empty()) {
           std::wstring rwhy;
-          pdfDoc.renderPageBgr(page0, effRenderDpi, 3200, &pageBgr, &rwhy, cancel);
+          pdfDoc.renderPageBgr(page0, baseRenderDpi, 3200, &pageBgr, &rwhy, cancel);
         }
 
         auto cropPageRegion = [&](const RectD& r) -> cv::Mat {
@@ -3069,7 +5318,6 @@ DocWriteStats convertDocumentToDocx(const std::string& inputPath, const std::str
           return pageBgr(cv::Rect(x0, y0, x1 - x0, y1 - y0));
         };
 
-        // Emit pure embedded images with exact bounds (no padding, no chart misdetection)
         for (const auto& ir : pureImageRects) {
           cv::Mat cropBgr = cropPageRegion(ir);
           if (cropBgr.empty()) continue;
@@ -3090,7 +5338,6 @@ DocWriteStats convertDocumentToDocx(const std::string& inputPath, const std::str
         for (size_t gi = 0; gi < expandedCharts.size(); ++gi) {
           const RectD& gr = expandedCharts[gi];
           cv::Mat cropBgr = cropPageRegion(gr);
-
           const double widthIn = std::clamp((gr.w() / pageW) * 6.2, 2.0, 6.1);
           const double heightIn =
               std::clamp(widthIn * (gr.h() / std::max(1.0, gr.w())), 1.2, 5.2);
@@ -3138,8 +5385,6 @@ DocWriteStats convertDocumentToDocx(const std::string& inputPath, const std::str
             }
           }
 
-          // Guard against turning decorative page banners, info cards, or table-overlapping
-          // vector backgrounds into static PNG screenshots that swallow editable PDF text.
           if (!chartHasEmbeddedImage[gi]) {
             bool overlapsTbl = false;
             for (const auto& trc : tableRects) {
@@ -3172,7 +5417,7 @@ DocWriteStats convertDocumentToDocx(const std::string& inputPath, const std::str
           }
         }
 
-        // 3) Remaining text lines outside exact table boxes, pure images & consumed chart boxes => headings & paragraphs
+        // 3) Remaining text lines outside exact table boxes, pure images & consumed chart boxes
         std::vector<TextLine> bodyLines;
         for (const auto& tl : pdfLines) {
           bool covered = false;
@@ -3220,39 +5465,219 @@ DocWriteStats convertDocumentToDocx(const std::string& inputPath, const std::str
         }
         buildParagraphBlocks(bodyLines, pageW, pageItems);
       } else {
-        // Scanned / forced-OCR / interactive-cleaned PDF page: render and run raster pipeline
+        // Scanned / forced-OCR / interactive-cleaned PDF page: render at high DPI & run full OCR pipeline
+        ap.isScanned = true;
         cv::Mat pageBgr;
         std::wstring rwhy;
-        if (pdfDoc.renderPageBgr(page0, effRenderDpi, 3200, &pageBgr, &rwhy, cancel) &&
+        double origWpt = 595.28, origHpt = 841.89;
+        pdfDoc.getPageSizePt(page0, &origWpt, &origHpt);
+        const int maxEdge = (opt.pdf.maxLongEdgePx > 0) ? opt.pdf.maxLongEdgePx : 4200;
+        const PdfRenderPlan plan = computePdfRenderPlan(origWpt, origHpt, scannedRenderDpi, maxEdge);
+        if (pdfDoc.renderPageBgr(page0, scannedRenderDpi, maxEdge, &pageBgr, &rwhy, cancel) &&
             !pageBgr.empty()) {
           if (cleanupThisPage) {
             pageBgr = applyImageCleanup(pageBgr, dirs.cleanup, /*applyCrop=*/true);
           }
           ensureRasterModels();
-          processRasterPage(pageBgr, effOpt, detModel.get(), recModel.get(), docOriModel.get(),
-                            layoutModel.get(), textlineOriModel.get(), formulaModel.get(),
-                            vlmChartEngine.get(), tableRec.get(), dirs.preferDeepLearning,
-                            cancel, pageItems);
-          pageW = static_cast<double>(pageBgr.cols);
-          pageH = static_cast<double>(pageBgr.rows);
-          pageWPt = (pageW * 72.0) / static_cast<double>(effRenderDpi);
-          pageHPt = (pageH * 72.0) / static_cast<double>(effRenderDpi);
+          DocConvertOptions scanOpt = effOpt;
+          scanOpt.renderDpi = std::max(72, plan.effectiveDpi);
+          RasterPageResult rres = processRasterPage(
+              pageBgr, scanOpt, ocrPipeline.get(), docOriModel.get(), layoutModel.get(),
+              getLazyFormulaModel, getLazyVlmChartEngine, getLazyTableRec, dirs.preferDeepLearning,
+              cancel);
+          ap.items = std::move(rres.items);
+          ap.pageW = rres.pageW;
+          ap.pageH = rres.pageH;
+          ap.pageWPt = (rres.pageW * 72.0) / static_cast<double>(scanOpt.renderDpi);
+          ap.pageHPt = (rres.pageH * 72.0) / static_cast<double>(scanOpt.renderDpi);
+          ap.hasContentBox = rres.hasContentBox;
+          ap.contentBox = rres.contentBox;
+          ap.hadPageNumbers = rres.hadStandalonePageNum;
+          ap.topMarginTexts = std::move(rres.topMarginTexts);
+          ap.botMarginTexts = std::move(rres.botMarginTexts);
+        }
+      }
+      assembledPages.push_back(std::move(ap));
+    }
+
+    // -----------------------------------------------------------------------
+    // Multi-Page Scanned Document Post-Processing:
+    //   1) Infer Word page margins from median scanned content bounds
+    //   2) Promote repeating running headers/footers & page numbers to native Word hdr/ftr
+    //   3) Stitch cross-page continuation tables & split paragraphs seamlessly
+    // -----------------------------------------------------------------------
+    std::vector<double> leftMars, rightMars, topMars, botMars;
+    std::map<std::string, std::pair<int, std::string>> scanHdrCounts, scanFtrCounts;
+    int scannedPageCount = 0;
+    int pagesWithPageNum = 0;
+
+    for (const auto& ap : assembledPages) {
+      if (!ap.isScanned) continue;
+      ++scannedPageCount;
+      if (ap.hadPageNumbers) ++pagesWithPageNum;
+      if (ap.hasContentBox && ap.pageW > 1.0 && ap.pageH > 1.0) {
+        const double lIn = (ap.contentBox.x0 / ap.pageW) * (ap.pageWPt / 72.0);
+        const double rIn = ((ap.pageW - ap.contentBox.x1) / ap.pageW) * (ap.pageWPt / 72.0);
+        const double tIn = (ap.contentBox.y0 / ap.pageH) * (ap.pageHPt / 72.0);
+        const double bIn = ((ap.pageH - ap.contentBox.y1) / ap.pageH) * (ap.pageHPt / 72.0);
+        if (lIn >= 0.25 && lIn <= 1.8) leftMars.push_back(lIn);
+        if (rIn >= 0.25 && rIn <= 1.8) rightMars.push_back(rIn);
+        if (tIn >= 0.25 && tIn <= 1.8) topMars.push_back(tIn);
+        if (bIn >= 0.25 && bIn <= 1.8) botMars.push_back(bIn);
+      }
+      std::set<std::string> seenTop, seenBot;
+      for (const auto& txt : ap.topMarginTexts) {
+        const std::string key = normalizeRunningMarginText(txt);
+        if (!key.empty() && seenTop.insert(key).second) {
+          ++scanHdrCounts[key].first;
+          if (scanHdrCounts[key].second.empty()) scanHdrCounts[key].second = txt;
+        }
+      }
+      for (const auto& txt : ap.botMarginTexts) {
+        const std::string key = normalizeRunningMarginText(txt);
+        if (!key.empty() && seenBot.insert(key).second) {
+          ++scanFtrCounts[key].first;
+          if (scanFtrCounts[key].second.empty()) scanFtrCounts[key].second = txt;
+        }
+      }
+      // Also check top-11% / bottom-11% single-line paragraphs for repeating headers/footers.
+      for (const auto& it : ap.items) {
+        if (it.block.kind != DocBlock::Kind::Paragraph || it.block.para.headingLevel > 0) continue;
+        if (it.box.h() > ap.pageH * 0.05) continue;
+        const double cy = it.box.cy();
+        const std::string key = normalizeRunningMarginText(it.block.para.text);
+        if (key.empty()) continue;
+        if (cy < ap.pageH * 0.10 && seenTop.insert(key).second) {
+          ++scanHdrCounts[key].first;
+          if (scanHdrCounts[key].second.empty()) scanHdrCounts[key].second = it.block.para.text;
+        } else if (cy > ap.pageH * 0.90 && seenBot.insert(key).second) {
+          ++scanFtrCounts[key].first;
+          if (scanFtrCounts[key].second.empty()) scanFtrCounts[key].second = it.block.para.text;
+        }
+      }
+    }
+
+    if (scannedPageCount > 0) {
+      auto pickMedMargin = [](std::vector<double>& v, double fallback) {
+        if (v.empty()) return fallback;
+        std::sort(v.begin(), v.end());
+        return std::clamp(v[v.size() / 2], 0.50, 1.05);
+      };
+      doc.marginLeftIn = pickMedMargin(leftMars, 0.78);
+      doc.marginRightIn = pickMedMargin(rightMars, 0.78);
+      doc.marginTopIn = pickMedMargin(topMars, 0.75);
+      doc.marginBottomIn = pickMedMargin(botMars, 0.75);
+    }
+
+    if (scannedPageCount >= 2) {
+      const int minRep = std::max(2, (scannedPageCount + 1) / 2);
+      std::set<std::string> stripTopKeys, stripBotKeys;
+      int bestHdrCnt = 0, bestFtrCnt = 0;
+      for (const auto& kv : scanHdrCounts) {
+        if (kv.second.first >= minRep) {
+          stripTopKeys.insert(kv.first);
+          if (kv.second.first > bestHdrCnt) {
+            bestHdrCnt = kv.second.first;
+            doc.headerText = kv.second.second;
+          }
+        }
+      }
+      for (const auto& kv : scanFtrCounts) {
+        if (kv.second.first >= minRep) {
+          stripBotKeys.insert(kv.first);
+          if (kv.second.first > bestFtrCnt) {
+            bestFtrCnt = kv.second.first;
+            doc.footerText = kv.second.second;
+          }
+        }
+      }
+      if (pagesWithPageNum >= minRep) doc.showPageNumbers = true;
+
+      if (!stripTopKeys.empty() || !stripBotKeys.empty()) {
+        for (auto& ap : assembledPages) {
+          if (!ap.isScanned) continue;
+          std::vector<PageBlockItem> kept;
+          kept.reserve(ap.items.size());
+          for (auto& it : ap.items) {
+            bool drop = false;
+            if (it.block.kind == DocBlock::Kind::Paragraph && it.block.para.headingLevel == 0 &&
+                it.box.h() <= ap.pageH * 0.05) {
+              const double cy = it.box.cy();
+              const std::string key = normalizeRunningMarginText(it.block.para.text);
+              if (!key.empty() && ((cy < ap.pageH * 0.10 && stripTopKeys.count(key) > 0) ||
+                                   (cy > ap.pageH * 0.90 && stripBotKeys.count(key) > 0))) {
+                drop = true;
+              }
+            }
+            if (!drop) kept.push_back(std::move(it));
+          }
+          ap.items = std::move(kept);
+        }
+      }
+    }
+
+    // Emit assembled pages into `doc.blocks` with cross-page table & paragraph stitching.
+    for (size_t pi = 0; pi < assembledPages.size(); ++pi) {
+      auto& ap = assembledPages[pi];
+      std::vector<DocBlock> pageBlocks;
+      emitPageItemsWithColumns(ap.items, ap.pageW, ap.pageH, /*enableTrueTwoCol=*/ap.isScanned,
+                               pageBlocks);
+      if (pi == 0) {
+        doc.pageWidthPt = ap.pageWPt;
+        doc.pageHeightPt = ap.pageHPt;
+        for (auto& b : pageBlocks) doc.blocks.push_back(std::move(b));
+        continue;
+      }
+
+      const auto& prevAp = assembledPages[pi - 1];
+      const bool samePageGeom =
+          (std::fabs(ap.pageWPt - prevAp.pageWPt) <= 36.0 &&
+           std::fabs(ap.pageHPt - prevAp.pageHPt) <= 36.0);
+      bool mergedAcrossBreak = false;
+
+      if (ap.isScanned && prevAp.isScanned && samePageGeom && !doc.blocks.empty() &&
+          !pageBlocks.empty()) {
+        // Case A: Cross-page continuation table merge (when pdf.mergePages is enabled).
+        if (effOpt.pdf.mergePages && doc.blocks.back().kind == DocBlock::Kind::Table &&
+            pageBlocks.front().kind == DocBlock::Kind::Table) {
+          if (tryMergeDocTablesAcrossPages(doc.blocks.back().table, pageBlocks.front().table,
+                                           effOpt.pdf.stripPageNoise)) {
+            pageBlocks.erase(pageBlocks.begin());
+            mergedAcrossBreak = true;
+          }
+        }
+        // Case B: Cross-page split body sentence continuation (prev page ended mid-sentence
+        // without terminal punctuation; next page begins directly with unindented body prose).
+        else if (doc.blocks.back().kind == DocBlock::Kind::Paragraph &&
+                 pageBlocks.front().kind == DocBlock::Kind::Paragraph) {
+          auto& prevP = doc.blocks.back().para;
+          const auto& nextP = pageBlocks.front().para;
+          if (prevP.headingLevel == 0 && nextP.headingLevel == 0 &&
+              prevP.align == CellAlign::Left && nextP.align == CellAlign::Left &&
+              nextP.firstLineChars <= 0.05 && nextP.leftIndentChars <= 0.05 &&
+              !startsWithListMarker(nextP.text) && !isCaptionLine(nextP.text) &&
+              countCodepoints(prevP.text) >= 16 && !endsWithSentencePunct(prevP.text) &&
+              std::fabs(prevP.fontSizePt - nextP.fontSizePt) <= 1.5) {
+            TextLine fakeNxt;
+            fakeNxt.text = nextP.text;
+            fakeNxt.runs = nextP.runs;
+            fakeNxt.fontSize = nextP.fontSizePt;
+            fakeNxt.bold = nextP.bold;
+            smartJoinParagraphText(prevP.text, prevP.runs, fakeNxt, prevP.fontSizePt);
+            pageBlocks.erase(pageBlocks.begin());
+            mergedAcrossBreak = true;
+          }
         }
       }
 
-      if (pi == 0) {
-        doc.pageWidthPt = pageWPt;
-        doc.pageHeightPt = pageHPt;
-      } else {
+      if (!mergedAcrossBreak) {
         DocBlock pb;
         pb.kind = DocBlock::Kind::PageBreak;
-        pb.nextPageWidthPt = pageWPt;
-        pb.nextPageHeightPt = pageHPt;
+        pb.nextPageWidthPt = ap.pageWPt;
+        pb.nextPageHeightPt = ap.pageHPt;
         doc.blocks.push_back(std::move(pb));
       }
-
-      sortPageItemsReadingOrder(pageItems, pageW);
-      for (auto& item : pageItems) doc.blocks.push_back(std::move(item.block));
+      for (auto& b : pageBlocks) doc.blocks.push_back(std::move(b));
     }
   } else {
     // Standalone complex image (screenshot / scanned document with text + tables + charts)
@@ -3265,19 +5690,26 @@ DocWriteStats convertDocumentToDocx(const std::string& inputPath, const std::str
     if (dirs.cleanup.isActive()) {
       bgr = applyImageCleanup(bgr, dirs.cleanup, /*applyCrop=*/true);
     }
-    if (bgr.cols > bgr.rows * 1.15) {
+    report(30, L"正在分析版面（文字、表格与图表）...");
+    ensureRasterModels();
+    // Estimate effective DPI for standalone full-page images (defaulting to ~200 DPI for A4).
+    DocConvertOptions imgOpt = effOpt;
+    const int longSide = std::max(bgr.cols, bgr.rows);
+    if (longSide >= 2800) imgOpt.renderDpi = 280;
+    else if (longSide >= 1900) imgOpt.renderDpi = 200;
+    else if (longSide >= 1200) imgOpt.renderDpi = 150;
+    else imgOpt.renderDpi = 120;
+
+    RasterPageResult rres = processRasterPage(
+        bgr, imgOpt, ocrPipeline.get(), docOriModel.get(), layoutModel.get(),
+        getLazyFormulaModel, getLazyVlmChartEngine, getLazyTableRec, dirs.preferDeepLearning,
+        cancel);
+    if (rres.pageW > rres.pageH * 1.15) {
       doc.pageWidthPt = 841.89;
       doc.pageHeightPt = 595.28;
     }
-    report(30, L"正在分析版面（文字、表格与图表）...");
-    ensureRasterModels();
-    std::vector<PageBlockItem> pageItems;
-    processRasterPage(bgr, effOpt, detModel.get(), recModel.get(), docOriModel.get(),
-                      layoutModel.get(), textlineOriModel.get(), formulaModel.get(),
-                      vlmChartEngine.get(), tableRec.get(), dirs.preferDeepLearning,
-                      cancel, pageItems);
-    sortPageItemsReadingOrder(pageItems, static_cast<double>(bgr.cols));
-    for (auto& item : pageItems) doc.blocks.push_back(std::move(item.block));
+    emitPageItemsWithColumns(rres.items, rres.pageW, rres.pageH, /*enableTrueTwoCol=*/true,
+                             doc.blocks);
   }
 
   checkCancel();

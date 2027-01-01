@@ -145,14 +145,19 @@ def discover_cases(include_ocr: bool) -> list[dict[str, Any]]:
                     "min_charts": min_chart,
                 })
         if include_ocr:
-            for fname in ("06_纯扫描页_高分栅格PDF.pdf", "07_纯图片_整页文档截图.png"):
+            ocr_specs = [
+                ("06_纯扫描页_高分栅格PDF.pdf", [], 2, 0),
+                ("07_纯图片_整页文档截图.png", [], 1, 0),
+                ("05_矢量图表_柱折饼综合.pdf", ["--pdf-force-ocr"], 0, 3),
+            ]
+            for fname, extra, min_tbl, min_chart in ocr_specs:
                 p = suite_dir / fname
                 if p.is_file():
                     cases.append({
                         "path": p,
-                        "extra_args": [],
-                        "min_tables": 0,
-                        "min_charts": 0,
+                        "extra_args": extra,
+                        "min_tables": min_tbl,
+                        "min_charts": min_chart,
                     })
 
     if not cases and include_ocr:
@@ -198,7 +203,8 @@ def main() -> int:
 
     for case in cases:
         src: pathlib.Path = case["path"]
-        dst = out_dir / f"{src.stem}.docx"
+        suffix = "_ocr" if "--pdf-force-ocr" in case["extra_args"] else ""
+        dst = out_dir / f"{src.stem}{suffix}.docx"
         if dst.exists():
             dst.unlink()
         t0 = time.perf_counter()

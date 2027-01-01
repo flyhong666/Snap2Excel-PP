@@ -63,6 +63,7 @@ struct DocRun {
   bool italic = false;
   bool underline = false;
   std::string hexColor;  // optional 6-char RGB hex without '#', e.g. "1F4E79"
+  bool isFormula = false;  // true => `text` is LaTeX rendered as inline Word OMML (<m:oMath>)
 };
 
 struct DocParagraph {
@@ -78,6 +79,15 @@ struct DocParagraph {
   double spaceBeforePt = -1.0;   // >= 0 overrides default before-paragraph spacing
   double spaceAfterPt = -1.0;    // >= 0 overrides default after-paragraph spacing
   double lineSpacingMult = 0.0;  // > 0 overrides default line spacing multiplier
+  bool keepWithNext = false;     // true => emit <w:keepNext/> + <w:keepLines/> (prevents orphan headings)
+  std::string bottomBorderHex;   // optional 6-char RGB hex for horizontal divider rule under paragraph
+  double bottomBorderPt = 0.0;   // border thickness in points (e.g. 1.5pt for header divider rule)
+};
+
+enum class TableBorderStyle {
+  FullGrid = 0,    // Standard wired table with full inner & outer borders
+  ThreeLine = 1,   // Academic booktabs: thick top/bottom + thin header separator, no vertical rules
+  Borderless = 2,  // Wireless / space-aligned table with subtle light horizontal guides
 };
 
 struct DocTable {
@@ -87,6 +97,8 @@ struct DocTable {
   std::vector<double> colPx;
   std::vector<double> rowPx;
   double widthRatio = 1.0;  // table width relative to page printable width (0.45..1.0)
+  TableBorderStyle borderStyle = TableBorderStyle::FullGrid;
+  std::string headerFillHex;  // optional 6-char RGB hex override for header row shading
 };
 
 struct DocBlock {
@@ -97,6 +109,8 @@ struct DocBlock {
     Chart = 3,
     PageBreak = 4,
     Formula = 5,
+    SectionColumns = 6,  // continuous section break switching column count (1, 2, or 3)
+    ColumnBreak = 7,     // explicit column break inside a multi-column section
   };
   Kind kind = Kind::Paragraph;
   DocParagraph para;
@@ -106,6 +120,8 @@ struct DocBlock {
   DocFormula formula;
   double nextPageWidthPt = 0.0;   // optional next-page width for PageBreak section switching
   double nextPageHeightPt = 0.0;  // optional next-page height for PageBreak section switching
+  int nextColumnCount = 1;        // column count after SectionColumns (1..3)
+  int colSpaceTwips = 425;        // gutter spacing in twips between columns (~0.3 in)
 };
 
 struct RichDocument {
@@ -116,6 +132,9 @@ struct RichDocument {
   double marginBottomIn = 0.85;
   double marginLeftIn = 0.85;
   double marginRightIn = 0.85;
+  std::string headerText;        // optional running page header (emits word/header1.xml only when non-empty)
+  std::string footerText;        // optional running page footer (emits word/footer1.xml only when non-empty)
+  bool showPageNumbers = false;  // true => emit automatic Word PAGE/NUMPAGES field in footer
   std::vector<DocBlock> blocks;
 };
 struct DocWriteStats {

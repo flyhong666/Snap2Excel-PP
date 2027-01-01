@@ -514,7 +514,8 @@ class Recognizer {
 
   // Recognizes tables directly from an in-memory BGR Mat without temporary disk I/O.
   std::vector<TableResult> runMat(const cv::Mat& bgr, const ProgressFn& progress = nullptr,
-                                  const std::atomic<bool>* cancel = nullptr) const;
+                                  const std::atomic<bool>* cancel = nullptr,
+                                  bool isPdfPage = false) const;
 
   // Frees every predictor held by a reuseModels instance (det/rec/cls/structure/cell/vlm).
   // Safe to call between runs; the next run() reloads them. No-op otherwise.

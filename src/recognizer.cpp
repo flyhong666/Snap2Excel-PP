@@ -2966,13 +2966,14 @@ void applyWatermarkTextFilter(std::vector<TableResult>& tables, const std::strin
 }  // namespace
 
 std::vector<TableResult> Recognizer::runMat(const cv::Mat& bgr, const ProgressFn& progress,
-                                            const std::atomic<bool>* cancel) const {
+                                            const std::atomic<bool>* cancel,
+                                            bool isPdfPage) const {
   if (bgr.empty()) return {};
   if (!impl_->dirs.useTencentOcr && !isMinerUVlmAlgorithm(impl_->dirs.tableAlgorithm)) {
     const std::wstring runtimeError = checkLocalRuntime();
     if (!runtimeError.empty()) throw std::runtime_error(narrowUtf8(runtimeError));
   }
-  std::vector<TableResult> out = impl_->runImage(bgr, progress, cancel, /*isPdfPage=*/false);
+  std::vector<TableResult> out = impl_->runImage(bgr, progress, cancel, isPdfPage);
   applyWatermarkTextFilter(out, impl_->dirs.watermarkTextFilter);
   return out;
 }
